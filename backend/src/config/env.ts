@@ -12,6 +12,7 @@ export interface AppConfig {
   databaseUrl: string;
   llmBaseUrl: string;
   llmModel: string;
+  llmThinking: boolean;
   llmTimeoutMs: number;
   embeddingDim: number;
   embeddingModelDir: string;
@@ -39,6 +40,10 @@ export function loadAppConfig(): AppConfig {
       'postgresql://jst:jst_local_dev@127.0.0.1:5432/jst_v2',
     llmBaseUrl: process.env.LLM_BASE_URL || 'http://127.0.0.1:8080/v1',
     llmModel: process.env.LLM_MODEL || 'qwen3-1.7b-q4_k_m',
+    llmThinking:
+      process.env.LLM_THINKING !== undefined
+        ? process.env.LLM_THINKING === 'true'
+        : aiProfile === 'original',
     llmTimeoutMs: Number(process.env.LLM_TIMEOUT_MS || 180000),
     embeddingDim: Number(process.env.EMBEDDING_DIM || defaultDim),
     embeddingModelDir: path.resolve(

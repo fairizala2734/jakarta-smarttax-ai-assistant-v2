@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory = $true)]
-  [ValidateSet("lite", "original")]
+  [ValidateSet("lite", "original", "original-nothink")]
   [string]$Profile
 )
 
@@ -14,6 +14,17 @@ if (-not (Test-Path $envPath)) {
 $updates = if ($Profile -eq "original") {
   @{
     AI_PROFILE          = "original"
+    LLM_THINKING        = "true"
+    LLM_BASE_URL        = "http://127.0.0.1:8080/v1"
+    LLM_MODEL           = "gemma-4-e4b-it"
+    EMBEDDING_DIM       = "1024"
+    EMBEDDING_MODEL_DIR = "./models/bge-m3-onnx"
+    RERANKER_MODEL_DIR  = "./models/bge-reranker-v2-m3-onnx"
+  }
+} elseif ($Profile -eq "original-nothink") {
+  @{
+    AI_PROFILE          = "original"
+    LLM_THINKING        = "false"
     LLM_BASE_URL        = "http://127.0.0.1:8080/v1"
     LLM_MODEL           = "gemma-4-e4b-it"
     EMBEDDING_DIM       = "1024"
@@ -23,6 +34,7 @@ $updates = if ($Profile -eq "original") {
 } else {
   @{
     AI_PROFILE          = "lite"
+    LLM_THINKING        = "false"
     LLM_BASE_URL        = "http://127.0.0.1:8080/v1"
     LLM_MODEL           = "qwen3-1.7b-q4_k_m"
     EMBEDDING_DIM       = "384"

@@ -83,8 +83,11 @@ export class LlmClientService {
           stream: true,
           temperature: options?.temperature ?? 0.2,
           max_tokens: options?.maxTokens ?? 1024,
-          repeat_penalty: 1.15,
-          ...(cfg.aiProfile === 'lite' || options?.disableThinking
+          repeat_penalty: cfg.aiProfile === 'lite' ? 1.2 : 1.15,
+          ...(cfg.aiProfile === 'lite'
+            ? { frequency_penalty: 0.3, presence_penalty: 0.2 }
+            : {}),
+          ...(!cfg.llmThinking || options?.disableThinking
             ? { chat_template_kwargs: { enable_thinking: false }, reasoning_effort: 'none' }
             : {}),
         }),
