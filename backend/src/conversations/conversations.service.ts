@@ -1,0 +1,247 @@
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  OnModuleInit,
+} from '@nestjs/common';
+import { Pool } from 'pg';
+import { PG_POOL } from '../db/database.module';
+import { BossService } from '../db/boss.service';
+
+export interface HistorySessionDto {
+  id: string;
+  title: string;
+  theme?: string;
+  pinned?: boolean;
+  saved?: boolean;
+  updatedAt?: number;
+  messageCount?: number;
+  preview?: string;
+  messagesLoaded?: boolean;
+  messages?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface HistoryPayloadDto {
+  revision?: number;
+  activeSessionId?: string | null;
+  sessions: HistorySessionDto[];
+}
+
+@Injectable()
+export class ConversationsService implements OnModuleInit {
+  private readonly logger = new Logger(ConversationsService.name);
+
+  constructor(
+    @Inject(PG_POOL) private readonly pool: Pool,
+    private readonly bossService: BossService,
+  ) {}
+
+  async onModuleInit(): Promise<void> {
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS account_history_state (
+        account_id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL DEFAULT 0,
+        active_session_id TEXT,
+        sessions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
+    if (this.bossService.isReady()) {
+      await this.bossService
+        .getClient()
+        .work('room-memory-summarize', async (jobs) => {
+          for (const job of jobs) {
+            const data = job.data as {
+              roomId?: string;
+              userMessage?: string;
+              assistantMessage?: string;
+            };
+            if (!data?.roomId) continue;
+            await this.updateRoomMemory(
+              data.roomId,
+              data.userMessage || '',
+              data.assistantMessage || '',
+            );
+          }
+        });
+      this.logger.log('pg-boss worker registered for room-memory-summarize');
+    }
+  }
+
+  private async ensureAccount(accountId: string) {
+    await this.pool.query(
+      `INSERT INTO account_history_state (account_id, revision, active_session_id, sessions_json)
+       VALUES ($1, 0, NULL, '[]'::jsonb)
+       ON CONFLICT (account_id) DO NOTHING`,
+      [accountId],
+    );
+  }
+
+  async getHistory(accountId: string, includeMessages: boolean) {
+    await this.ensureAccount(accountId);
+    const res = await this.pool.query<{
+      revision: number;
+      active_session_id: string | null;
+      sessions_json: HistorySessionDto[];
+    }>(
+      `SELECT revision, active_session_id, sessions_json
+       FROM account_history_state WHERE account_id = $1`,
+      [accountId],
+    );
+    const row = res.rows[0];
+    const sessions = Array.isArray(row?.sessions_json) ? row.sessions_json : [];
+
+    const mapped = includeMessages
+      ? sessions.map((s) => ({
+          ...s,
+          messagesLoaded: true,
+          messages: Array.isArray(s.messages) ? s.messages : [],
+        }))
+      : sessions.map((s) => {
+          const msgs = Array.isArray(s.messages) ? s.messages : [];
+          const lastText =
+            msgs.length > 0
+              ? String((msgs[msgs.length - 1] as { content?: string })?.content || '').slice(
+                  0,
+                  120,
+                )
+              : '';
+          return {
+            ...s,
+            messageCount: msgs.length,
+            preview: s.preview || lastText,
+            messagesLoaded: false,
+            messages: [],
+          };
+        });
+
+    return {
+      revision: row?.revision ?? 0,
+      activeSessionId: row?.active_session_id ?? null,
+      sessions: mapped,
+    };
+  }
+
+  async getRoom(accountId: string, roomId: string) {
+    const full = await this.getHistory(accountId, true);
+    const room = full.sessions.find((s) => s.id === roomId) ?? {
+      id: roomId,
+      title: 'Percakapan Baru',
+      messages: [],
+      messagesLoaded: true,
+    };
+    return {
+      revision: full.revision,
+      session: {
+        ...room,
+        messages: Array.isArray(room.messages) ? room.messages : [],
+        messagesLoaded: true,
+      },
+    };
+  }
+
+  async patchHistory(accountId: string, payload: HistoryPayloadDto) {
+    await this.ensureAccount(accountId);
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const curRes = await client.query<{
+        revision: number;
+        sessions_json: HistorySessionDto[];
+      }>(
+        `SELECT revision, sessions_json FROM account_history_state WHERE account_id = $1 FOR UPDATE`,
+        [accountId],
+      );
+      const current = curRes.rows[0];
+      const expectedRev = Number(payload.revision ?? 0);
+
+      if (current.revision !== expectedRev) {
+        await client.query('ROLLBACK');
+        throw new ConflictException({
+          code: 'history_revision_conflict',
+          message: 'Riwayat telah berubah di sesi lain.',
+          current_revision: current.revision,
+        });
+      }
+
+      const existingMap = new Map(
+        (Array.isArray(current.sessions_json) ? current.sessions_json : []).map((s) => [
+          s.id,
+          s,
+        ]),
+      );
+
+      const mergedSessions = (Array.isArray(payload.sessions) ? payload.sessions : []).map(
+        (incoming) => {
+          const prev = existingMap.get(incoming.id);
+          // Never overwrite stored messages when incoming omits `messages` (unloaded room in historyTransport)
+          // or explicitly marks messagesLoaded === false.
+          if ((incoming.messages === undefined || incoming.messagesLoaded === false) && prev?.messages) {
+            return { ...incoming, messages: prev.messages, messagesLoaded: true };
+          }
+          return incoming;
+        },
+      );
+
+      const nextRev = current.revision + 1;
+      await client.query(
+        `UPDATE account_history_state
+         SET revision = $1, active_session_id = $2, sessions_json = $3::jsonb, updated_at = NOW()
+         WHERE account_id = $4`,
+        [
+          nextRev,
+          payload.activeSessionId ?? null,
+          JSON.stringify(mergedSessions),
+          accountId,
+        ],
+      );
+
+      await client.query('COMMIT');
+      return { revision: nextRev };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async deleteRoom(accountId: string, roomId: string) {
+    await this.ensureAccount(accountId);
+    const full = await this.getHistory(accountId, true);
+    const filtered = full.sessions.filter((s) => s.id !== roomId);
+    return this.patchHistory(accountId, {
+      revision: full.revision,
+      activeSessionId:
+        full.activeSessionId === roomId ? filtered[0]?.id ?? null : full.activeSessionId,
+      sessions: filtered,
+    });
+  }
+
+  private async updateRoomMemory(
+    roomId: string,
+    userMessage: string,
+    assistantMessage: string,
+  ): Promise<void> {
+    // Only persist to room_memories if roomId is a valid UUID
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(roomId);
+    if (!isUuid) return;
+
+    const summary = `Tanya: ${userMessage.slice(0, 180)} | Jawab: ${assistantMessage.slice(0, 260)}`;
+    await this.pool.query(
+      `INSERT INTO conversations (id, title) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
+      [roomId, userMessage.slice(0, 80) || 'Percakapan'],
+    );
+    await this.pool.query(
+      `INSERT INTO room_memories (conversation_id, summary_text, facts_json, updated_at)
+       VALUES ($1, $2, $3::jsonb, NOW())
+       ON CONFLICT (conversation_id)
+       DO UPDATE SET summary_text = EXCLUDED.summary_text, facts_json = EXCLUDED.facts_json, updated_at = NOW()`,
+      [roomId, summary, JSON.stringify({ updated_at: new Date().toISOString() })],
+    );
+  }
+}

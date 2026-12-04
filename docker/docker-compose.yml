@@ -1,0 +1,22 @@
+﻿services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: jst-v2-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-jst}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jst_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-jst_v2}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - jst_v2_pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-jst} -d ${POSTGRES_DB:-jst_v2}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  jst_v2_pgdata:

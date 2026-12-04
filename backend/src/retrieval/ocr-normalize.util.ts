@@ -1,0 +1,47 @@
+/**
+ * High-precision, non-destructive OCR normalization applied right before passing
+ * retrieved chunk text to the LLM (leaves PostgreSQL raw_text & evidence spans untouched).
+ *
+ * Strictly targets unambiguous Indonesian legal/tax OCR artifacts verified in the corpus
+ * so valid numbers, terms, and formatting are never altered.
+ */
+
+function fixOcrDigits(raw: string): string {
+  return raw.replace(/[lI]/g, '1').replace(/[Oo]/g, '0');
+}
+
+export function normalizeOcrForDisplay(text: string): string {
+  if (!text) return '';
+  let out = text;
+
+  // 1. Unambiguous percent-sign OCR artifacts: 0/0, o/o, 0/o, O/O, %o (e.g. 7,50/0, 16,2%o, 2Oo/o, l,8o/o)
+  out = out.replace(
+    /\b([0-9lIOo]+(?:[.,][0-9lIOo]+)?)\s*(?:0\/0|o\/o|0\/o|O\/O|%o)\b/g,
+    (_, num: string) => `${fixOcrDigits(num)}%`,
+  );
+
+  // 2. Scanned slanted '%' misread as '7o' or 'Vo' (e.g. 17o (satu persen), 1007o, 207o, O,6Vo, 6Vo)
+  //    Guarded by lookahead to legal percentage contexts so normal tokens are never touched.
+  out = out.replace(
+    /\b([0-9lIOo]+(?:[.,][0-9lIOo]+)?)(?:7o|Vo)\b(?=\s*(?:\([^)]{2,40}persen\)|per\s+bulan|dari\b|[.,;]))/gi,
+    (_, num: string) => `${fixOcrDigits(num)}%`,
+  );
+
+  // 3. Unambiguous split/garbled Indonesian tax & legal terms observed in scanned PDFs
+  out = out
+    .replace(/\bPBB\s+-P2\b/g, 'PBB-P2')
+    .replace(/\bNJO\s+PTKP\b/g, 'NJOPTKP')
+    .replace(/\bS\s+TPD\b/g, 'STPD')
+    .replace(/\bSPPI'(?=\s|$|[.,;])/g, 'SPPT')
+    .replace(/\bSPPI\b(?=\s+(?:tahun|PBB))/gi, 'SPPT')
+    .replace(/\bSPIPD\b/g, 'SPTPD')
+    .replace(/\bPeinberitahuan\b/g, 'Pemberitahuan')
+    .replace(/\bpeinberitahuan\b/g, 'pemberitahuan')
+    .replace(/\bper\s+mohonan\b/g, 'permohonan')
+    .replace(/\bPer\s+mohonan\b/g, 'Permohonan')
+    .replace(/\bJu\s+al\b/g, 'Jual')
+    .replace(/\bha1\b/g, 'hal')
+    .replace(/BANGUI[}\]]JAN/gi, 'BANGUNAN');
+
+  return out;
+}

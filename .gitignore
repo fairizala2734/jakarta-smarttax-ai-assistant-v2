@@ -1,0 +1,17 @@
+﻿node_modules/
+dist/
+.next/
+.env
+.env.local
+staging/*
+!staging/.gitkeep
+models/*
+!models/.gitkeep
+*.log
+*.pid
+
+bin/
+*.gguf
+*.onnx
+
+*.tsbuildinfo
