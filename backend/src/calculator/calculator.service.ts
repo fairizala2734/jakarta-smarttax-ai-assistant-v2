@@ -162,12 +162,20 @@ export class CalculatorService {
       /\b(?:pembebasan|pengurangan|keringanan)\s*(?:sebesar\s*)?(\d+(?:[.,]\d+)?)\s*(?:%|persen)/i,
     );
 
-    let inferredNjkp = '100';
+    let inferredNjkp = '40';
     if (njkpMatch) {
       inferredNjkp = njkpMatch[1].replace(',', '.');
-    } else if (/\b(?:non[ -]?hunian|selain\s+hunian|ruko|komersial|kantor|gedung|toko|gudang)\b/i.test(query)) {
+    } else if (
+      /\b(?:non[ -]?hunian|selain\s+hunian|tanah\s+kosong|lahan\s+kosong|kavling|ruko|rumah\s+toko|komersial|kantor|gedung|toko|gudang)\b/i.test(
+        query,
+      )
+    ) {
       inferredNjkp = '60';
-    } else if (/\b(?:hunian|rumah\s+tinggal|rumahku|rumah\s+saya|apartemen|rusun)\b/i.test(query)) {
+    } else if (
+      /\b(?:hunian|rumah\s+tinggal|tempat\s+tinggal|dihuni|rumah(?:ku|nya)?|rumah\s+saya|rumah\s+tapak|apartemen|rusun)\b/i.test(
+        query,
+      )
+    ) {
       inferredNjkp = '40';
     }
 
@@ -184,7 +192,7 @@ export class CalculatorService {
 
     const result = this.calculatePbb(input);
     const asksRegulation =
-      /\b(?:resmi|aturan|pasal|menurut|berdasarkan|regulasi|perda|pergub|uu|sumber|rujukan|syarat)\b/i.test(
+      /\b(?:resmi|aturan(?:nya)?|peraturan(?:nya)?|dasar\s+hukum(?:nya)?|pasal(?:nya)?|menurut|berdasarkan|regulasi|perda|pergub|kepgub|uu\b|hkpd|sumber|rujukan|syarat)\b/i.test(
         query,
       );
 

@@ -50,6 +50,16 @@ describe('CalculatorService (decimal.js)', () => {
     expect(res.total).toBe('0');
     expect(res.bulan_terlambat).toBe(24);
   });
+
+  it('infers 40% hunian for "tempat tinggal sendiri" and detects "aturannya" legal basis request', () => {
+    const det = calc.tryExtractAndCalculate(
+      'Rumahnya buat tempat tinggal sendiri, NJOP-nya Rp 4,2 miliar. Tolong hitungin kira-kira PBB setahunnya berapa dan sebutin dasar aturannya ya.',
+    );
+    expect(det).not.toBeNull();
+    expect(det!.result.njkp_persen).toBe('40');
+    expect(det!.result.pokok).toBe('8280000');
+    expect(det!.inputOnly).toBe(false);
+  });
 });
 
 describe('Sequential Citations & Pasal Boost', () => {

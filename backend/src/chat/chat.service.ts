@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnApplicationBootstrap, Optional } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { Response } from 'express';
 import { Pool } from 'pg';
@@ -46,10 +46,10 @@ const COMPACT_RAG_SYSTEM_PROMPT =
   'Jika membuat daftar bernomor, gunakan nomor berurutan 1., 2., 3., dst., jangan mengulang angka 1. ' +
   'Tulis angka dan persen secara normal (mis. 0,5% atau 100%), bukan format LaTeX seperti $0,5\\%$. ' +
   'Pertahankan perbedaan tarif, persentase dasar perhitungan, dan nilai NJOP. ' +
-  'Sertakan nomor pasal dan nomor ayat yang menaungi kalimat sumber. ' +
+  'Sertakan nomor pasal dan nomor ayat yang menaungi kalimat sumber; bila pengguna menanyakan pasal atau ayat berapa, sebutkan nomor pasal dan ayat tersebut secara eksplisit di dalam kalimat jawaban (jangan hanya lewat sitasi angka). ' +
   'Nomor rujukan yang disebut di tengah kalimat tidak menentukan nomor ayat kalimat tersebut. ' +
   'Jika diminta mengutip, salin teks sumber. ' +
-  'Tulis jawaban langsung dalam Markdown yang rapi (boleh memakai daftar bernomor/poin jika diminta) dan tandai pernyataan yang didukung cukup dengan [nomor] saja (mis. [1]), DILARANG menulis "[Referensi: [1] ...]" atau kata "nomor kutipan". ' +
+  'Tulis jawaban langsung dalam Markdown yang rapi (boleh memakai daftar bernomor/poin jika diminta) dan tandai pernyataan yang didukung cukup dengan [nomor] saja (mis. [1]), DILARANG menulis nama dokumen di dalam kurung siku (seperti "[PERATURAN ...]") atau kata "[Referensi: ...]". ' +
   'Sajikan jawaban secara jelas, langsung ke inti, dan tuntas — tidak perlu menyalin daftar definisi umum (seperti definisi Gubernur/Daerah) yang tidak ditanyakan atau mengulang definisi yang sama dari beberapa dokumen. ' +
   'Gunakan dokumen yang diminta pengguna; sumber lain tidak membuktikan isi dokumen itu. ' +
   'Jika kutipan kosong atau tidak mendukung permintaan, jelaskan keterbatasan secara alami tanpa memberi klaim hukum. ' +
@@ -123,7 +123,7 @@ const CONTEXTUAL_TURN_RE =
   /\b(?:itu|tersebut|tadi|sebelumnya|poin\s+\d|ayat\s+tersebut|pasal\s+tersebut|bagaimana\s+jika|kalau\s+(?:begitu|ruko|rumah|apartemen|rusun|tanah|gedung|kantor|punya)|masuk\s+yang\s+mana|lalu|terus)\b/i;
 
 const INCOMPLETE_CALC_RE =
-  /\b(?:bisa\s+bantu\s+(?:menghitung(?:kan)?|hitung(?:in|kan)?|itung(?:in)?)|tolong\s+(?:menghitung(?:kan)?|hitung(?:in|kan)?|itung(?:in)?|simulasikan)|mau\s+(?:menghitung(?:kan)?|hitung|itung|simulasi)|bantu\s+(?:aku\s+|saya\s+)?(?:menghitung(?:kan)?|ngitung|hitung(?:in|kan)?|itung(?:in)?))\b/i;
+  /\b(?:(?:bisa\s+bantu|tolong|mau|ingin|pengen|bantu(?:\s+(?:aku|saya))?)\s+(?:[\w-]+\s+){0,4}(?:menghitung(?:kan)?|ngitung|hitung(?:in|kan)?|itung(?:in)?|simulasi(?:kan)?|estimasi|perkiraan))\b/i;
 
 const CALC_FOLLOWUP_RE =
   /\b(?:kalau|kalo|jika|misal|jadi\s+berapa|berapa\s+jadinya|ruko|komersial|non-?hunian|selain\s+hunian|hunian|tanah\s+kosong|rumah\s+tinggal|telat\s+\d+\s*bulan)\b/i;
@@ -142,7 +142,7 @@ interface SemanticDecision {
 }
 
 @Injectable()
-export class ChatService {
+export class ChatService implements OnApplicationBootstrap {
   private readonly logger = new Logger(ChatService.name);
 
   constructor(
@@ -154,6 +154,39 @@ export class ChatService {
     private readonly bossService: BossService,
     @Optional() private readonly structuredContextService?: StructuredContextService,
   ) {}
+
+  onApplicationBootstrap(): void {
+    // Non-blocking startup warmup: compiles Vulkan/CUDA GPU shaders, ONNX arenas,
+    // and preloads structured artifacts so the very first user prompt is already < 1s.
+    if (process.env.NODE_ENV === 'test' || process.env.VITEST) return;
+    setTimeout(() => {
+      void this.runStartupWarmup();
+    }, 500);
+  }
+
+  private async runStartupWarmup(): Promise<void> {
+    const t0 = Date.now();
+    try {
+      await Promise.allSettled([
+        this.structuredContextService?.buildPromptNotes('PBB-P2', 'PBB-P2', []),
+        this.hybridSearchService.search('PBB-P2 DKI Jakarta', 'PBB-P2', 1),
+        (async () => {
+          const release = await this.inferenceQueueService.acquire();
+          try {
+            await this.llmClientService.completeShort(
+              [{ role: 'user', content: 'ok' }],
+              { maxTokens: 4, temperature: 0, timeoutMs: 30_000 },
+            );
+          } finally {
+            release();
+          }
+        })(),
+      ]);
+      this.logger.log(`Auto-warmup selesai dalam ${Date.now() - t0}ms (LLM + ONNX + StructuredContext)`);
+    } catch (err) {
+      this.logger.warn(`Auto-warmup dilewati: ${String(err)}`);
+    }
+  }
 
   private writeEvent(res: Response, evt: Record<string, unknown>) {
     if (!res.writableEnded) {
@@ -346,6 +379,15 @@ export class ChatService {
         maxTokens: budget.socialMaxTokens,
         disableThinking: true,
       });
+      const SOCIAL_META_PREFIX_RE =
+        /^\s*(?:teresponsi(?:nya)?|respons(?:nya)?|balasan(?:nya)?|jawaban(?:nya)?)\s*:\s*/i;
+      let prefixBuf = '';
+      let prefixFlushed = false;
+      const emitSocialDelta = (text: string) => {
+        if (!text) return;
+        rawAnswer += text;
+        this.writeEvent(res, { type: 'token', delta: text });
+      };
       while (true) {
         const step = await stream.next();
         if (step.done) {
@@ -358,9 +400,21 @@ export class ChatService {
           if (firstTokenMs === null) {
             firstTokenMs = Date.now() - params.startedAt;
           }
-          rawAnswer += chunk.content;
-          this.writeEvent(res, { type: 'token', delta: chunk.content });
+          if (!prefixFlushed) {
+            prefixBuf += chunk.content;
+            if (prefixBuf.includes('\n') || prefixBuf.length >= 24) {
+              const cleaned = prefixBuf.replace(SOCIAL_META_PREFIX_RE, '');
+              prefixBuf = '';
+              prefixFlushed = true;
+              emitSocialDelta(cleaned);
+            }
+          } else {
+            emitSocialDelta(chunk.content);
+          }
         }
+      }
+      if (!prefixFlushed && prefixBuf) {
+        emitSocialDelta(prefixBuf.replace(SOCIAL_META_PREFIX_RE, ''));
       }
       if (llmMs === 0) llmMs = Date.now() - llmStart;
     } finally {
@@ -529,8 +583,14 @@ export class ChatService {
       // 3. Auto-deteksi Kalkulator PBB-P2 deterministik — angka dihitung eksak oleh decimal.js,
       // lalu disajikan 100% secara natural oleh LLM (tanpa template kaku) tanpa LLM menghitung ulang.
       let detectedCalc = this.calculatorService.tryExtractAndCalculate(query);
+      const isPolicyOrNewNjopQuery =
+        /\bnjop\b/i.test(query) ||
+        /\b(?:bebas|pembebasan|pengurangan|keringanan|syarat|kriteria|apakah\s+bisa|boleh|berhak)\b/i.test(
+          query,
+        );
       if (
         !detectedCalc &&
+        !isPolicyOrNewNjopQuery &&
         query.length <= 140 &&
         CALC_FOLLOWUP_RE.test(query) &&
         !hasRequestedDocument(query) &&
@@ -547,7 +607,11 @@ export class ChatService {
           }
         }
       }
-      if (detectedCalc && detectedCalc.inputOnly) {
+      const asksLegalBasisWithCalc =
+        /\b(?:dasar\s+hukum(?:nya)?|aturan(?:nya)?|peraturan(?:nya)?|pasal(?:nya)?|ayat|pergub|perda|kepgub|uu\b|hkpd|kenapa|mengapa)\b/i.test(
+          query,
+        );
+      if (detectedCalc && detectedCalc.inputOnly && !asksLegalBasisWithCalc) {
         this.writeEvent(res, { type: 'status', text: 'Menghitung simulasi…' });
         const fmtRp = (v: string) =>
           `Rp ${Number(v).toLocaleString('id-ID', { maximumFractionDigits: 2 })}`;
@@ -584,11 +648,11 @@ export class ChatService {
             role: 'system',
             content:
               'Anda adalah asisten Jakarta SmartTax untuk PBB-P2 DKI Jakarta yang ramah dan komunikatif. ' +
-              'Angka simulasi di bawah ini sudah dihitung akurat oleh sistem kalkulator. ' +
-              'Langsung awali dengan 1 kalimat pengantar singkat yang natural dan ramah (tanpa sapaan waktu), ' +
-              'lanjutkan dengan daftar bullet rincian lengkap seluruh komponen dari data sistem dalam Markdown yang rapi, ' +
-              'lalu tutup dengan 1 kalimat pendek bahwa ini simulasi berdasarkan data yang dimasukkan dan tagihan resmi mengacu pada SPPT PBB-P2. ' +
-              'Salin semua nominal Rupiah, persentase, dan kepanjangan NJOPTKP persis seperti pada data sistem tanpa menghitung ulang atau mengubah angka.',
+              'Angka simulasi di bawah ini sudah dihitung eksak oleh kalkulator sistem. ' +
+              'Langsung jawab inti perhitungannya secara natural, luwes, dan mudah dipahami sesuai gaya pertanyaan pengguna ' +
+              '(DILARANG mengulang sapaan pembuka seperti "Halo", "Selamat pagi/siang/sore" atau memperkenalkan diri ulang "saya asisten Jakarta SmartTax..."). ' +
+              'Pastikan seluruh angka Rupiah dan persentase yang disebutkan persis sama dengan data sistem tanpa menghitung ulang atau mengubah angka, ' +
+              'dan sertakan catatan singkat bahwa ini adalah simulasi sementara tagihan resmi mengacu pada SPPT PBB-P2.',
           },
           {
             role: 'user',
@@ -700,8 +764,8 @@ export class ChatService {
                   `Anda adalah asisten Jakarta SmartTax untuk ${domain} DKI Jakarta yang ramah dan komunikatif. ` +
                   'Pengguna ingin melakukan simulasi perhitungan PBB-P2 tetapi belum menyebutkan nominal NJOP. ' +
                   'Balas dengan bahasa percakapan sehari-hari yang natural, hangat, dan selaras dengan nada pengguna (tanpa daftar bernomor kaku seperti "1) ... 2) ... 3) ..."). ' +
-                  'Sampaikan bahwa Anda siap membantu menghitung simulasinya, lalu tanyakan secara mengalir nominal total NJOP objek, jenis pemanfaatannya (hunian atau non-hunian), serta apakah ada keterlambatan pembayaran beserta jumlah bulannya. ' +
-                  'DILARANG mengarang angka contoh perhitungan atau menyebut nama peraturan apa pun. Cukup 2-3 kalimat singkat bahasa Indonesia.',
+                  'Sampaikan bahwa Anda siap membantu menghitung simulasinya, lalu tanyakan secara mengalir HANYA 3 informasi ini: nominal total NJOP objek, jenis pemanfaatannya (hunian atau selain hunian), serta apakah ada keterlambatan pembayaran beserta jumlah bulannya (jika ada). ' +
+                  'DILARANG menanyakan hal di luar PBB-P2 (seperti harga jual, biaya sewa, listrik, air, atau durasi tinggal), DILARANG mengarang angka contoh perhitungan, dan DILARANG menyebut nama peraturan apa pun. Cukup 2-3 kalimat singkat bahasa Indonesia.',
               },
               { role: 'user', content: `${query}${noThinkSuffix}` },
             ],
@@ -868,6 +932,9 @@ export class ChatService {
             }
           }
         }
+        if (detectedCalc && asksLegalBasisWithCalc) {
+          retrievalQuery = `${retrievalQuery} Pergub 17 tahun 2024 persentase NJOP 40% hunian 60% selain hunian tanah kosong`;
+        }
         const searchResult = await this.hybridSearchService.search(
           retrievalQuery,
           domain,
@@ -994,9 +1061,9 @@ export class ChatService {
             : []),
         ].join(' | ');
         userBody +=
-          `DATA PERHITUNGAN SISTEM (SUDAH FINAL & AKURAT): ${calcData}\n` +
-          `ATURAN MUTLAK: Sajikan angka hasil perhitungan sistem di atas persis apa adanya secara natural, lalu jelaskan dasar hukumnya dari kutipan bernomor [1], [2], dst. ` +
-          `DILARANG membuat rumus perhitungan sendiri, DILARANG menggunakan blok LaTeX ($$), dan DILARANG membantah atau mengubah nominal hasil perhitungan sistem.\n\n`;
+          `Hasil simulasi kalkulator (gunakan rincian dan angka eksak ini dalam jawaban tanpa menulis label atau tag sistem apa pun): ${calcData}\n` +
+          `Sajikan rincian perhitungan di atas secara natural, lalu jelaskan dasar hukumnya dari kutipan bernomor [1], [2], dst. ` +
+          `Jangan menghitung ulang, jangan pakai blok LaTeX ($$), dan jangan mengubah nominal hasil simulasi.\n\n`;
       }
       const structuredNotes = this.structuredContextService
         ? await this.structuredContextService.buildPromptNotes(query, domain, contextHits)
@@ -1086,9 +1153,9 @@ export class ChatService {
           }
           const chunk = step.value;
           if (chunk.type === 'thinking') {
-            if (cfg.aiProfile !== 'lite') {
-              this.writeEvent(res, { type: 'thinking', delta: chunk.content });
-            }
+            // Internal reasoning stays hidden from end-user UI; model still reasons
+            // internally when LLM_THINKING=true before streaming the final answer.
+            continue;
           } else {
             if (!writingStageSent) {
               writingStageSent = true;
