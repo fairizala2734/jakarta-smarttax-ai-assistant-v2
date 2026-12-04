@@ -85,7 +85,8 @@ export function normalizeLegalQuery(input: string): string {
     .replace(/\bbrp\b/gi, 'berapa')
     .replace(/\bitungin\b/gi, 'hitung')
     .replace(/\b(?:dapet|dpt)\b/gi, 'dapat')
-    .replace(/\b(?:thn|th)\.?\s*(?=\d{4}\b)/gi, 'tahun ');
+    .replace(/\b(?:thn|th)\.?\s*(?=\d{4}\b)/gi, 'tahun ')
+    .replace(/\b(?:uu|undang[ -]undang)\s+hkpd\s+(?:no\.?|nomor)?\s*1\s+(?:tahun\s+)?2022\b/gi, 'uu 1 tahun 2022');
   const replacements: Array<[string, string]> = [
     ['peraturan gubernur', 'pergub'],
     ['peraturan daerah', 'perda'],

@@ -27,6 +27,12 @@ export function normalizeOcrForDisplay(text: string): string {
     (_, num: string) => `${fixOcrDigits(num)}%`,
   );
 
+  // 2b. Dotted currency/number groups with OCR 'O'/'o' instead of '0' (e.g. Rp2.000.OOO.000,00, Rp650.000.OOO,00)
+  out = out.replace(
+    /\b(Rp\.?\s*\d{1,3}(?:\.[0-9Oo]{3})+(?:,[0-9Oo]{2})?)\b/g,
+    (match: string) => match.replace(/[Oo]/g, '0'),
+  );
+
   // 3. Unambiguous split/garbled Indonesian tax & legal terms observed in scanned PDFs
   out = out
     .replace(/\bPBB\s+-P2\b/g, 'PBB-P2')

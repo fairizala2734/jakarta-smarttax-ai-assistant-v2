@@ -23,10 +23,10 @@ describe('normalizeOcrForDisplay (safe corpus OCR cleanup)', () => {
   it('fixes verified split/garbled Indonesian tax terms', () => {
     expect(
       normalizeOcrForDisplay(
-        "Besaran PBB -P2 setelah dikurangi NJO PTKP dalam SPPI' tahun 2024, S TPD, SPIPD, Surat Peinberitahuan, surat per mohonan, Nilai Ju al, dalam ha1 ini BANGUI}JAN.",
+        "Besaran PBB -P2 setelah dikurangi NJO PTKP dalam SPPI' tahun 2024, S TPD, SPIPD, Surat Peinberitahuan, surat per mohonan, Nilai Ju al, dalam ha1 ini BANGUI}JAN, batas Rp2.000.OOO.000,00 dan Rp650.000.OOO,00.",
       ),
     ).toBe(
-      'Besaran PBB-P2 setelah dikurangi NJOPTKP dalam SPPT tahun 2024, STPD, SPTPD, Surat Pemberitahuan, surat permohonan, Nilai Jual, dalam hal ini BANGUNAN.',
+      'Besaran PBB-P2 setelah dikurangi NJOPTKP dalam SPPT tahun 2024, STPD, SPTPD, Surat Pemberitahuan, surat permohonan, Nilai Jual, dalam hal ini BANGUNAN, batas Rp2.000.000.000,00 dan Rp650.000.000,00.',
     );
   });
 

@@ -83,17 +83,24 @@ export class HybridSearchService implements OnApplicationBootstrap {
 
   onApplicationBootstrap(): void {
     if (!this.embeddingService.isReady()) return;
-    void this.backfillMissingEmbeddings()
-      .then((res) => {
-        if (res.total_missing > 0) {
-          this.logger.log(
-            `Startup embedding backfill finished: ${res.embedded}/${res.total_missing} chunks in ${res.duration_ms}ms`,
+    const timer = setTimeout(() => {
+      void this.backfillMissingEmbeddings()
+        .then((res) => {
+          if (res.total_missing > 0) {
+            this.logger.log(
+              `Startup embedding backfill finished: ${res.embedded}/${res.total_missing} chunks in ${res.duration_ms}ms`,
+            );
+          }
+        })
+        .catch((err) => {
+          this.logger.warn(
+            `Startup embedding backfill skipped/failed: ${String(err)}`,
           );
-        }
-      })
-      .catch((err) => {
-        this.logger.warn(`Startup embedding backfill skipped/failed: ${String(err)}`);
-      });
+        });
+    }, 2000);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
   }
 
   async backfillMissingEmbeddings(): Promise<{
@@ -153,6 +160,8 @@ export class HybridSearchService implements OnApplicationBootstrap {
         );
         embedded++;
       }
+      // Yield between batches so concurrent chat/rerank requests never stutter
+      await new Promise((r) => setTimeout(r, 80));
     }
 
     const durationMs = Date.now() - start;
@@ -510,11 +519,22 @@ export class HybridSearchService implements OnApplicationBootstrap {
 
     const asksSanctionRate =
       !docPattern &&
-      /\b(?:denda|telat|terlambat|keterlambatan|sanksi\s+(?:bunga|administratif))\b/i.test(
+      /\b(?:denda|telat|terlambat|keterlambatan|sanksi\s+(?:bunga|administratif)|angsuran|mencicil|cicil|ditunda|penundaan)\b/i.test(
         normQuery,
       ) &&
       !/\b(?:pembebasan|penghapusan)\s+sanksi\b/i.test(normQuery);
     const asksKeberatan = !docPattern && /\bkeberatan\b/i.test(normQuery);
+    const asksKelebihan =
+      !docPattern &&
+      /\b(?:kelebihan\s+pembayaran|kelebihan\s+bayar|lebih\s+bayar|restitusi|bayar\s+dua\s+kali|double\s+bayar|bayar\s+ganda)\b/i.test(
+        normQuery,
+      );
+    const asksServiceSyarat =
+      !docPattern &&
+      /\b(?:syarat|persyaratan|dokumen|berkas)\b/i.test(normQuery) &&
+      /\b(?:pendaftaran|mendaftarkan|daftar|pemecahan|pecah\s+sertifikat|pembatalan|pembetulan|mutasi|objek\s+(?:pbb-?p2\s+)?baru|sppt)\b/i.test(
+        normQuery,
+      );
 
     if (asksSanctionRate) {
       const sanctionRes = await this.pool.query<RawRow>(
@@ -542,6 +562,54 @@ export class HybridSearchService implements OnApplicationBootstrap {
       });
     }
 
+    if (asksKelebihan) {
+      const kelebihanRes = await this.pool.query<RawRow>(
+        `SELECT
+          c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+          c.page_number, c.legal_path, c.content,
+          d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+          1.0::float AS score
+         FROM document_chunks c
+         JOIN documents d ON d.id = c.document_id
+         WHERE d.status = 'active'
+           AND d.theme_code = $1
+           AND d.title ~* 'kelebihan pembayaran'
+         ORDER BY
+           CASE WHEN d.title ~* 'Nomor 86 Tahun 2020' THEN 0 ELSE 1 END,
+           CASE WHEN COALESCE(c.legal_path, '') ~* '^pasal\\s+1\\b' THEN 1 ELSE 0 END,
+           c.page_number ASC,
+           c.chunk_index ASC
+         LIMIT 6`,
+        [domain],
+      );
+      kelebihanRes.rows.forEach((r, idx) => {
+        const h = upsert(r);
+        h.scores.final += 1.4 / (rrfK + idx + 1);
+      });
+    }
+
+    if (asksServiceSyarat) {
+      const syaratRes = await this.pool.query<RawRow>(
+        `SELECT
+          c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+          c.page_number, c.legal_path, c.content,
+          d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+          1.0::float AS score
+         FROM document_chunks c
+         JOIN documents d ON d.id = c.document_id
+         WHERE d.status = 'active'
+           AND d.theme_code = $1
+           AND d.title ~* 'persyaratan administrasi pelayanan'
+         ORDER BY c.page_number ASC, c.chunk_index ASC
+         LIMIT 6`,
+        [domain],
+      );
+      syaratRes.rows.forEach((r, idx) => {
+        const h = upsert(r);
+        h.scores.final += 1.1 / (rrfK + idx + 1);
+      });
+    }
+
     const allCandidates = Array.from(map.values()).filter((h) =>
       documentMatches(query, h.title),
     );
@@ -550,14 +618,26 @@ export class HybridSearchService implements OnApplicationBootstrap {
 
     const asksExemption =
       !docPattern && /\b(?:pembebasan|keringanan|pengurangan)\b/i.test(normQuery);
+    const asksSummary =
+      /\b(?:ringkas|rangkum|poin-poin|poin\s+utama|poin\s+inti|inti\s+dari|fungsi\s+utama|bandingkan)\b/i.test(
+        normQuery,
+      );
+    const asksDef =
+      /\b(?:apa\s+itu|pengertian|definisi|yang\s+dimaksud|pasal\s+1\b)\b/i.test(
+        normQuery,
+      );
 
     for (const hit of poolCandidates) {
       hit.scores.pasal_boost = pasalMatchScore(hit.content, hit.legal_path, pasals);
       hit.scores.passage_boost = Math.max(0, passageScore(query, hit.content, hit.title));
       const titleLower = hit.title.toLowerCase();
+      const isRepealedPerda16 =
+        !docPattern &&
+        /peraturan\s+daerah\s+nomor\s+16\s+tahun\s+2011/.test(titleLower);
+
       if (!docPattern) {
         // Gentle recency preference: current 2024-2026 regulations outrank older 2012-2022 stimulus/SEs
-        // Skip recency penalty for active procedural/sanction regs (e.g. Pergub 115/2017 Keberatan, PP 35/2023)
+        // Skip recency penalty for active procedural/sanction regs (e.g. Pergub 115/2017 Keberatan, Pergub 86/2020 Kelebihan, PP 35/2023)
         if (/\b202[4-9]\b/.test(titleLower)) {
           if (!asksSanctionRate || /nomor\s+1\s+tahun\s+2024/.test(titleLower)) {
             hit.scores.passage_boost += 6;
@@ -565,17 +645,37 @@ export class HybridSearchService implements OnApplicationBootstrap {
         } else if (/\b(?:201\d|202[0-2])\b/.test(titleLower)) {
           const isActiveKeberatanReg =
             asksKeberatan && /keberatan\s+pajak\s+daerah/.test(titleLower);
-          if (!isActiveKeberatanReg) {
+          const isActiveKelebihanReg =
+            asksKelebihan && /kelebihan\s+pembayaran/.test(titleLower);
+          if (!isActiveKeberatanReg && !isActiveKelebihanReg) {
             hit.scores.passage_boost = Math.max(0, hit.scores.passage_boost - 3);
-            const asksDef = /\b(?:apa\s+itu|pengertian|definisi|yang\s+dimaksud|pasal\s+1\b)\b/i.test(normQuery);
             if (!asksDef && /^pasal\s+1\b/i.test((hit.legal_path || '').trim())) {
               hit.scores.passage_boost = Math.max(0, hit.scores.passage_boost - 6);
             }
           }
         }
+        if (isRepealedPerda16) {
+          hit.scores.passage_boost -= 12;
+        }
+      }
+      if (
+        asksSummary &&
+        !asksDef &&
+        /^pasal\s+1\b/i.test((hit.legal_path || '').trim())
+      ) {
+        hit.scores.passage_boost -= 6;
       }
       if (asksKeberatan && /keberatan\s+pajak\s+daerah/.test(titleLower)) {
         hit.scores.passage_boost += 10;
+      }
+      if (asksKelebihan && /kelebihan\s+pembayaran/.test(titleLower)) {
+        hit.scores.passage_boost += 12;
+      }
+      if (
+        asksServiceSyarat &&
+        /persyaratan\s+administrasi\s+pelayanan/.test(titleLower)
+      ) {
+        hit.scores.passage_boost += 12;
       }
       if (asksExemption) {
         if (titleLower.includes('pembebasan') || titleLower.includes('keringanan')) {
@@ -603,8 +703,39 @@ export class HybridSearchService implements OnApplicationBootstrap {
         const logit = rerankScores.get(hit.chunk_id);
         if (logit !== undefined) {
           hit.scores.rerank_logit = Number(logit.toFixed(4));
+          const repealedPenalty =
+            !docPattern &&
+            /peraturan\s+daerah\s+nomor\s+16\s+tahun\s+2011/i.test(hit.title)
+              ? -2.5
+              : 0;
+          const legalPathTrim = (hit.legal_path || '').trim();
+          const summaryAdjust =
+            asksSummary && !asksDef
+              ? /^pasal\s+1\b/i.test(legalPathTrim)
+                ? -3.5
+                : /^pasal\s+[23]\b/i.test(legalPathTrim)
+                  ? 1.5
+                  : 0
+              : 0;
+          const kelebihanAdjust =
+            asksKelebihan &&
+            /nomor\s+86\s+tahun\s+2020/i.test(hit.title) &&
+            !/^pasal\s+1\b/i.test(legalPathTrim)
+              ? 2.5
+              : 0;
+          const syaratAdjust =
+            asksServiceSyarat &&
+            /persyaratan\s+administrasi\s+pelayanan/i.test(hit.title)
+              ? 2.5
+              : 0;
           hit.scores.final =
-            logit + hit.scores.pasal_boost * 0.35 + hit.scores.passage_boost * 0.1;
+            logit +
+            hit.scores.pasal_boost * 0.35 +
+            hit.scores.passage_boost * 0.1 +
+            repealedPenalty +
+            summaryAdjust +
+            kelebihanAdjust +
+            syaratAdjust;
         }
       }
       toRerank.sort((a, b) => b.scores.final - a.scores.final);

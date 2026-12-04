@@ -172,9 +172,9 @@ export function matchServicesAndForms(
     const label = item.service_name || item.title || 'Layanan PBB-P2';
     const summary = (item.summary || '').trim().slice(0, 220);
     const reqs = Array.isArray(item.requirements) && item.requirements.length
-      ? ` Syarat: ${item.requirements.slice(0, 4).join('; ')}.`
+      ? ` Syarat: ${item.requirements.slice(0, 6).join('; ')}.`
       : '';
-    return `Prosedur layanan (${label}): ${summary}${reqs}`.trim();
+    return `Informasi layanan ${label}: ${summary}${reqs}`.trim();
   });
 
   const rankedForms = forms
