@@ -193,7 +193,7 @@ const LITE_STRATEGY: ProfileStrategy = {
   router: {
     enableUniversalRouter: true,
     maxTokens: 110,
-    timeoutMs: 18_000,
+    timeoutMs: 90_000,
   },
   prompts: {
     ragSystemPrompt: LITE_RAG_SYSTEM_PROMPT,
