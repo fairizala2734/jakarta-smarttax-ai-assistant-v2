@@ -116,15 +116,15 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
 
     suggestions: [],
   },
-  PBJT: {
-    code: "PBJT",
-    shortLabel: "PBJT",
-    label: "PBJT (Restoran, Hotel, Parkir, Hiburan)",
-    desc: "Makanan & Minuman, Perhotelan, Parkir, Hiburan & Listrik",
-    iconColor: "#ffb224",
-    greeting: "Bahas apa seputar PBJT?",
-    subtitle: "Tanyakan seputar aturan & ketentuan PBJT.",
-    placeholder: "Tanyakan apa saja seputar PBJT DKI Jakarta...",
+  REKLAME: {
+    code: "REKLAME",
+    shortLabel: "Pajak Reklame",
+    label: "Pajak Reklame",
+    desc: "SKPD Videotron LED, Billboard, NSR & Kawasan Kendali Ketat",
+    iconColor: "#ff63b5",
+    greeting: "Bahas apa seputar Pajak Reklame?",
+    subtitle: "Tanyakan seputar aturan & ketentuan Pajak Reklame.",
+    placeholder: "Tanyakan apa saja seputar Pajak Reklame DKI Jakarta...",
 
 
 
@@ -144,15 +144,15 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
 
     suggestions: [],
   },
-  REKLAME: {
-    code: "REKLAME",
-    shortLabel: "Reklame",
-    label: "Pajak Reklame",
-    desc: "SKPD Videotron LED, Billboard, NSR & Kawasan Kendali Ketat",
-    iconColor: "#ff63b5",
-    greeting: "Bahas apa seputar Reklame?",
-    subtitle: "Tanyakan seputar aturan & ketentuan Reklame.",
-    placeholder: "Tanyakan apa saja seputar Pajak Reklame DKI Jakarta...",
+  PBJT: {
+    code: "PBJT",
+    shortLabel: "PBJT",
+    label: "PBJT (Restoran, Hotel, Parkir, Hiburan)",
+    desc: "Makanan & Minuman, Perhotelan, Parkir, Hiburan & Listrik",
+    iconColor: "#ffb224",
+    greeting: "Bahas apa seputar PBJT?",
+    subtitle: "Tanyakan seputar aturan & ketentuan PBJT.",
+    placeholder: "Tanyakan apa saja seputar PBJT DKI Jakarta...",
 
 
 
@@ -160,13 +160,13 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
   },
   PAT: {
     code: "PAT",
-    shortLabel: "Air Tanah",
+    shortLabel: "PAT",
     label: "Pajak Air Tanah (PAT)",
     desc: "Pajak Air Tanah dan dokumen terkait",
     iconColor: "#19d4f4",
-    greeting: "Bahas apa seputar Air Tanah?",
-    subtitle: "Tanyakan seputar aturan & ketentuan Air Tanah.",
-    placeholder: "Tanyakan apa saja seputar Pajak Air Tanah DKI Jakarta...",
+    greeting: "Bahas apa seputar PAT?",
+    subtitle: "Tanyakan seputar aturan & ketentuan Pajak Air Tanah (PAT).",
+    placeholder: "Tanyakan apa saja seputar Pajak Air Tanah (PAT) DKI Jakarta...",
 
 
 
