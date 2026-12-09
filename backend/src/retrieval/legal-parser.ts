@@ -14,6 +14,7 @@ const TAX_QUERY_ALIASES: Array<[RegExp, string]> = [
     /\b(?:pajak\s+(?:rumah|tanah)|pbb(?:[ -]?p2)?)\b/i,
     'PBB-P2 Pajak Bumi dan Bangunan Perdesaan dan Perkotaan',
   ],
+  [/\bapartemen\b/i, 'rumah susun satuan rumah susun'],
   [
     /\bpajak\s+(?:restoran|makan(?:an)?|kafe|cafe)\b/i,
     'PBJT Makanan dan/atau Minuman',
@@ -32,15 +33,15 @@ const TAX_QUERY_ALIASES: Array<[RegExp, string]> = [
     'sanksi administratif berupa bunga keterlambatan pembayaran pajak daerah per bulan maksimal 24 bulan',
   ],
   [
-    /\b(?:pembebasan\s+(?:pbb|100%)|batas\s+njop)\b/i,
-    'pembebasan pokok PBB-P2 100% hunian NJOP sampai dengan Rp2.000.000.000 Pergub 16 tahun 2024',
+    /\b(?:pembebasan\s+(?:pbb\b|pokok\b|100%)|bebas\s+(?:pbb\b|100%|pajak\b)|di\s*bawah\s*[25]\s*m(?:iliar)?\b|batas\s+njop\b)/i,
+    'pembebasan pokok PBB-P2 100% rumah tapak NJOP sampai Rp2.000.000.000 rumah susun Rp650.000.000 1 objek NJOP terbesar Kepgub 339 tahun 2026 Pergub 16 tahun 2024',
   ],
   [
     /\b(?:njkp|persentase\s+(?:njkp|njop)|tanah\s+kosong)\b/i,
-    'persentase nilai jual objek pajak NJOP hunian 40% selain hunian 60% Pergub 17 tahun 2024',
+    'persentase nilai jual objek pajak NJOP hunian 40% selain hunian 60% tanah kosong dikategorikan selain hunian Pasal 3 ayat 2 Pergub 17 tahun 2024',
   ],
   [
-    /\b(?:kelebihan\s+bayar|lebih\s+bayar|restitusi)\b/i,
+    /\b(?:kelebihan\s+bayar|lebih\s+bayar|restitusi|salah\s+transfer|bayar\s+dua\s+kali|double\s+bayar|bayar\s+ganda|balikin\s+uang)\b/i,
     'tata cara pengembalian kelebihan pembayaran pajak daerah Pergub 86 tahun 2020',
   ],
   [
@@ -170,9 +171,41 @@ export function normalizedTerms(input: string): Set<string> {
   return new Set(tokens.filter((t) => t.length > 1 && !STOP.has(t)));
 }
 
+export function stripNegatedRegulations(query: string): string {
+  const norm = normalizeLegalQuery(query || '');
+  const kinds = 'pergub|perda|kepgub|kepbapenda|pmk|pp|uu';
+  const negatedRe = new RegExp(
+    `\\b(?:kenapa\\s+(?:jadi|malah|muncul)|kok\\s+(?:jadi|malah)|bukan(?:\\s+(?:yang|tentang|soal))?|jangan(?:\\s+(?:bahas|jelas(?:in|kan)))?)\\s+(?:${kinds})\\s+(?:nomor\\s+|no\\.?\\s*)?\\d+(?:\\s+tahun\\s+\\d{4})?\\b`,
+    'gi',
+  );
+  const stripped = norm.replace(negatedRe, ' ').replace(/\s+/g, ' ').trim();
+  const anyDocRe = new RegExp(
+    `\\b(?:${kinds})\\s+(?:nomor\\s+|no\\.?\\s*)?\\d+(?:\\s+tahun\\s+\\d{4})?\\b`,
+    'i',
+  );
+  return anyDocRe.test(stripped) ? stripped : norm;
+}
+
+export function extractKindAndNumberWithoutYear(
+  query: string,
+): { kind: string; num: string } | null {
+  const norm = stripNegatedRegulations(query).toLowerCase();
+  const kinds = 'pergub|perda|kepgub|kepbapenda|pmk|pp|uu';
+  // Only trigger when there is NO 4-digit year attached to this regulation
+  const m =
+    norm.match(
+      new RegExp(`\\b(${kinds})\\s+(?:nomor|no\\.?)\\s*(\\d{1,4})\\b(?!\\s*(?:\\/|tahun|thn|th))`, 'i'),
+    ) ||
+    norm.match(
+      new RegExp(`\\b(${kinds})\\s+(\\d{1,4})\\b(?!\\s*(?:\\/|tahun|thn|th|\\d))`, 'i'),
+    );
+  if (!m) return null;
+  return { kind: m[1].toLowerCase(), num: String(Number(m[2])) };
+}
+
 export function documentMatches(query: string, title: string): boolean {
   const kinds = 'pergub|perda|kepgub|kepbapenda|pmk|pp|uu';
-  const normQuery = normalizeLegalQuery(query).toLowerCase();
+  const normQuery = stripNegatedRegulations(query).toLowerCase();
   const normTitle = normalizeLegalQuery(title).toLowerCase();
 
   const regRe = new RegExp(
@@ -247,7 +280,7 @@ const LEGAL_ID_RE =
  * Splits explicit multi-regulation comparisons (2-6 regulations) into parallel sub-queries.
  */
 export function legalQueries(query: string): string[] {
-  const norm = normalizeLegalQuery(query).toLowerCase();
+  const norm = stripNegatedRegulations(query).toLowerCase();
   const seen = new Set<string>();
   const targets: Array<[string, string, string]> = [];
   for (const m of norm.matchAll(LEGAL_ID_RE)) {
@@ -414,6 +447,12 @@ export function passageScore(query: string, text: string, title: string): number
     } else if (/persentase\s+nilai\s+jual\s+objek\s+pajak/i.test(`${title} ${text}`)) {
       score += 4;
     }
+  }
+  if (
+    qFull.has('tarif') &&
+    /(?:tarif\s+pbb(?:-?p2)?\s+ditetapkan\s+sebesar|0,5\s*%|0,25\s*%)/i.test(text)
+  ) {
+    score += 12;
   }
   if (
     (qFull.has('kelebihan') || qFull.has('restitusi')) &&

@@ -1,11 +1,14 @@
 import { Inject, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { Pool } from 'pg';
 import { PG_POOL } from '../db/database.module';
+import { loadAppConfig } from '../config/env';
+import { getProfileStrategy } from '../config/profile-strategy';
 import { OnnxEmbeddingService } from './onnx-embedding.service';
 import { OnnxRerankerService } from './onnx-reranker.service';
 import {
   documentMatches,
   expandTaxQuery,
+  extractKindAndNumberWithoutYear,
   legalQueries,
   lexicalExpansions,
   normalizeLegalQuery,
@@ -14,6 +17,7 @@ import {
   requestedDocumentLabel,
   requestedPasals,
   stripDocumentFilter,
+  stripNegatedRegulations,
 } from './legal-parser';
 
 export interface SearchHit {
@@ -47,6 +51,78 @@ export interface SearchResponse {
   missing_requested_doc: string | null;
   timings_ms: { embed: number; sql: number; rerank: number; total: number };
   candidates_considered: number;
+}
+
+/**
+ * Extracts a regulation (number, 4-digit year) pair from free-form shorthand queries
+ * (e.g. "peraturan menkeu no71 tahun 2026", "aturan menkeu 71/26", "pgub 11 th 2026")
+ * without needing a static slang dictionary.
+ */
+export function extractNumberYearPair(
+  query: string,
+): { num: string; year: string } | null {
+  const text = (query || '').trim();
+  if (!text) return null;
+  const expandYear = (raw: string): string | null => {
+    if (raw.length === 4) {
+      const n = Number(raw);
+      return n >= 1990 && n <= 2035 ? raw : null;
+    }
+    if (raw.length === 2) {
+      const n = Number(raw);
+      return n >= 10 && n <= 35 ? `20${raw}` : null;
+    }
+    return null;
+  };
+  const m1 = text.match(
+    /\b(?:no\.?|nomor)\s*(\d{1,4})\s*(?:\/|(?:tahun|thn|th)\.?\s+)((?:19|20)\d{2}|\d{2})\b/i,
+  );
+  if (m1) {
+    const year = expandYear(m1[2]);
+    if (year) return { num: String(Number(m1[1])), year };
+  }
+  const m2 = text.match(/(?<!\/\s*)\b(\d{1,4})\s*\/\s*((?:19|20)\d{2}|\d{2})\b(?!\s*\/)/);
+  if (m2) {
+    const year = expandYear(m2[2]);
+    if (year && (m2[2].length === 4 || !/\b(?:tanggal|tgl)\b/i.test(text))) {
+      return { num: String(Number(m2[1])), year };
+    }
+  }
+  const m3 = text.match(
+    /\b([a-z.]{2,20})\s+(\d{1,4})\s+(?:tahun|thn|th)\.?\s+((?:19|20)\d{2})\b/i,
+  );
+  if (
+    m3 &&
+    !/^(?:juta|ribu|miliar|milyar|triliun|rp|rupiah|persen|pasal|ayat|bulan|hari|objek|rumah|unit|poin|tahap|pajak|pbb|njop|tarif|denda|bayar|selama)$/i.test(
+      m3[1],
+    )
+  ) {
+    const year = expandYear(m3[3]);
+    if (year) return { num: String(Number(m3[2])), year };
+  }
+  return null;
+}
+
+export interface CatalogDocumentItem {
+  document_id: string;
+  title: string;
+  year: number | null;
+  hierarchy_rank: number;
+  legal_status: string | null;
+  source_url: string | null;
+  pdf_url: string | null;
+  portal_label: string | null;
+  pdf_mode: string | null;
+}
+
+export interface DocumentCatalogResponse {
+  total_active: number;
+  filtered_count: number;
+  year_min: number | null;
+  year_max: number | null;
+  type_counts: Array<{ label: string; count: number }>;
+  items: CatalogDocumentItem[];
+  sql_ms: number;
 }
 
 interface RawRow {
@@ -346,10 +422,12 @@ export class HybridSearchService implements OnApplicationBootstrap {
 
     // 2. Hybrid SQL: pgvector HNSW + tsvector GIN + pg_trgm GIN + Pasal & Explicit Doc match
     const tSqlStart = Date.now();
-    const docRefMatch = normQuery.match(
+    const effectiveQuery = stripNegatedRegulations(query);
+    const effectiveNorm = effectiveQuery.toLowerCase();
+    const docRefMatch = effectiveNorm.match(
       /\b(pergub|perda|kepgub|kepbapenda|pmk|pp|uu)\s+(?:nomor\s+)?(\d+)\s+(?:tahun\s+)?(\d{4})\b/i,
     );
-    const isHkpdQuery = /\b(?:uu|undang[ -]undang)\s+hkpd\b/i.test(normQuery);
+    const isHkpdQuery = /\b(?:uu|undang[ -]undang)\s+hkpd\b/i.test(effectiveNorm);
     const fullKindMap: Record<string, string> = {
       pergub: 'peraturan gubernur',
       perda: 'peraturan daerah',
@@ -359,11 +437,59 @@ export class HybridSearchService implements OnApplicationBootstrap {
       pp: 'peraturan pemerintah',
       uu: 'undang-undang',
     };
+    // Use exact word-boundary regex so "Nomor 7 Tahun 2025" NEVER substring-matches 17, 27, 71, or 857
     const docPattern = docRefMatch
-      ? `%${fullKindMap[docRefMatch[1].toLowerCase()] || docRefMatch[1]}%${docRefMatch[2]}%${docRefMatch[3]}%`
+      ? `${fullKindMap[docRefMatch[1].toLowerCase()] || docRefMatch[1]}.*\\mNomor\\s+${Number(docRefMatch[2])}\\s+Tahun\\s+${docRefMatch[3]}\\M`
       : isHkpdQuery
-        ? '%undang-undang%1%2022%'
+        ? 'undang-?undang.*\\mNomor\\s+1\\s+Tahun\\s+2022\\M'
         : null;
+
+    // Zero-dictionary SQL fallback:
+    // (a) Year-less explicit doc like "pmk no7" -> latest active PMK Nomor 7 Tahun YYYY
+    // (b) Unstandardized shorthand like "aturan menkeu 71/26" -> Nomor + Tahun + pg_trgm similarity
+    let fuzzyDocId: string | null = null;
+    if (!docPattern) {
+      const kindNum = extractKindAndNumberWithoutYear(effectiveQuery);
+      if (kindNum) {
+        const fullKind = fullKindMap[kindNum.kind] || kindNum.kind;
+        const kindRes = await this.pool.query<{ id: string }>(
+          `SELECT id
+           FROM documents
+           WHERE status = 'active' AND theme_code = $1
+             AND title ~* $2
+           ORDER BY COALESCE((regexp_match(title, 'Tahun\\s+(\\d{4})', 'i'))[1]::int, 0) DESC
+           LIMIT 1`,
+          [domain, `${fullKind}.*\\mNomor\\s+${kindNum.num}\\s+Tahun\\s+\\d{4}\\M`],
+        );
+        if (kindRes.rows.length === 1) {
+          fuzzyDocId = kindRes.rows[0].id;
+        }
+      }
+      if (!fuzzyDocId) {
+        const pair = extractNumberYearPair(effectiveQuery);
+        if (pair) {
+          const fuzzyRes = await this.pool.query<{ id: string; sim: number }>(
+            `SELECT id, similarity(title, $3)::float AS sim
+             FROM documents
+             WHERE status = 'active' AND theme_code = $1
+               AND title ~* $2
+             ORDER BY sim DESC
+             LIMIT 2`,
+            [domain, `\\mNomor\\s+${pair.num}\\s+Tahun\\s+${pair.year}\\M`, effectiveQuery],
+          );
+          if (fuzzyRes.rows.length === 1) {
+            fuzzyDocId = fuzzyRes.rows[0].id;
+          } else if (
+            fuzzyRes.rows.length >= 2 &&
+            fuzzyRes.rows[0].sim >= 0.08 &&
+            fuzzyRes.rows[0].sim >= fuzzyRes.rows[1].sim + 0.03
+          ) {
+            fuzzyDocId = fuzzyRes.rows[0].id;
+          }
+        }
+      }
+    }
+    const hasExplicitDoc = Boolean(docPattern || fuzzyDocId);
 
     const [vecRows, ftsRows, trgmRows, pasalRows, docRows] = await Promise.all([
       queryVecLiteral
@@ -436,21 +562,33 @@ export class HybridSearchService implements OnApplicationBootstrap {
             .then((r) => r.rows)
         : Promise.resolve([] as RawRow[]),
 
-      docPattern && queryVecLiteral
+      (docPattern || fuzzyDocId) && queryVecLiteral
         ? this.pool
             .query<RawRow>(
-              `SELECT
-                c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
-                c.page_number, c.legal_path, c.content,
-                d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
-                (1 - (c.embedding <=> $1::vector))::float AS score
-               FROM document_chunks c
-               JOIN documents d ON d.id = c.document_id
-               WHERE d.status = 'active' AND d.theme_code = $2
-                 AND d.title ILIKE $3 AND c.embedding IS NOT NULL
-               ORDER BY c.embedding <=> $1::vector ASC
-               LIMIT 20`,
-              [queryVecLiteral, domain, docPattern],
+              fuzzyDocId
+                ? `SELECT
+                    c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+                    c.page_number, c.legal_path, c.content,
+                    d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+                    (1 - (c.embedding <=> $1::vector))::float AS score
+                   FROM document_chunks c
+                   JOIN documents d ON d.id = c.document_id
+                   WHERE d.status = 'active' AND d.theme_code = $2
+                     AND d.id = $3 AND c.embedding IS NOT NULL
+                   ORDER BY c.embedding <=> $1::vector ASC
+                   LIMIT 20`
+                : `SELECT
+                    c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+                    c.page_number, c.legal_path, c.content,
+                    d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+                    (1 - (c.embedding <=> $1::vector))::float AS score
+                   FROM document_chunks c
+                   JOIN documents d ON d.id = c.document_id
+                   WHERE d.status = 'active' AND d.theme_code = $2
+                     AND d.title ~* $3 AND c.embedding IS NOT NULL
+                   ORDER BY c.embedding <=> $1::vector ASC
+                   LIMIT 20`,
+              [queryVecLiteral, domain, fuzzyDocId ?? docPattern],
             )
             .then((r) => r.rows)
         : Promise.resolve([] as RawRow[]),
@@ -526,7 +664,17 @@ export class HybridSearchService implements OnApplicationBootstrap {
     const asksKeberatan = !docPattern && /\bkeberatan\b/i.test(normQuery);
     const asksKelebihan =
       !docPattern &&
-      /\b(?:kelebihan\s+pembayaran|kelebihan\s+bayar|lebih\s+bayar|restitusi|bayar\s+dua\s+kali|double\s+bayar|bayar\s+ganda)\b/i.test(
+      /\b(?:kelebihan\s+pembayaran|kelebihan\s+bayar|lebih\s+bayar|restitusi|bayar\s+dua\s+kali|double\s+bayar|bayar\s+ganda|salah\s+transfer|balikin\s+uang|kembalikan\s+uang)\b/i.test(
+        normQuery,
+      );
+    const asksPemindahbukuan = /\b(?:pemindahbukuan|pbk)\b/i.test(normQuery);
+    const asksTanahKosong =
+      !docPattern && /\btanah\s+kosong\b/i.test(normQuery);
+    const asksHistoricalYear = /\b20(?:1\d|2[0-3])\b/.test(query);
+    const asksExemption =
+      !hasExplicitDoc &&
+      !asksHistoricalYear &&
+      /\b(?:pembebasan\b|keringanan\b|pengurangan\b|bebas\s+(?:pbb\b|100%|pajak\b|pokok\b))/i.test(
         normQuery,
       );
     const asksServiceSyarat =
@@ -588,6 +736,31 @@ export class HybridSearchService implements OnApplicationBootstrap {
       });
     }
 
+    if (asksPemindahbukuan && !asksKelebihan && !docPattern) {
+      const pbkRes = await this.pool.query<RawRow>(
+        `SELECT
+          c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+          c.page_number, c.legal_path, c.content,
+          d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+          1.0::float AS score
+         FROM document_chunks c
+         JOIN documents d ON d.id = c.document_id
+         WHERE d.status = 'active'
+           AND d.theme_code = $1
+           AND d.title ~* 'pemindahbukuan'
+         ORDER BY
+           CASE WHEN d.title ~* 'Nomor 527 Tahun 2026' THEN 0 ELSE 1 END,
+           c.page_number ASC,
+           c.chunk_index ASC
+         LIMIT 4`,
+        [domain],
+      );
+      pbkRes.rows.forEach((r, idx) => {
+        const h = upsert(r);
+        h.scores.final += 1.3 / (rrfK + idx + 1);
+      });
+    }
+
     if (asksServiceSyarat) {
       const syaratRes = await this.pool.query<RawRow>(
         `SELECT
@@ -610,14 +783,63 @@ export class HybridSearchService implements OnApplicationBootstrap {
       });
     }
 
+    if (asksExemption) {
+      const currentExemptionRes = await this.pool.query<RawRow>(
+        `SELECT
+          c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+          c.page_number, c.legal_path, c.content,
+          d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+          1.0::float AS score
+         FROM document_chunks c
+         JOIN documents d ON d.id = c.document_id
+         WHERE d.status = 'active'
+           AND d.theme_code = $1
+           AND d.title ~* 'Nomor 339 Tahun 2026'
+         ORDER BY
+           CASE
+             WHEN c.content ~* '(pembebasan pokok|2\\.000\\.000\\.000|650\\.000\\.000)' THEN 0
+             WHEN c.content ~* '(pengurangan pokok|keringanan pokok)' THEN 1
+             ELSE 2
+           END,
+           c.chunk_index ASC
+         LIMIT 4`,
+        [domain],
+      );
+      currentExemptionRes.rows.forEach((r, idx) => {
+        const h = upsert(r);
+        h.scores.final += 1.3 / (rrfK + idx + 1);
+      });
+    }
+
+    if (asksTanahKosong) {
+      const tanahKosongRes = await this.pool.query<RawRow>(
+        `SELECT
+          c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+          c.page_number, c.legal_path, c.content,
+          d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+          1.0::float AS score
+         FROM document_chunks c
+         JOIN documents d ON d.id = c.document_id
+         WHERE d.status = 'active'
+           AND d.theme_code = $1
+           AND d.title ~* 'Nomor 17 Tahun 2024'
+           AND COALESCE(c.legal_path, '') ~* '^pasal\\s+[23]\\b'
+         ORDER BY c.chunk_index ASC
+         LIMIT 5`,
+        [domain],
+      );
+      tanahKosongRes.rows.forEach((r, idx) => {
+        const h = upsert(r);
+        h.scores.final += 1.3 / (rrfK + idx + 1);
+      });
+    }
+
     const allCandidates = Array.from(map.values()).filter((h) =>
-      documentMatches(query, h.title),
+      fuzzyDocId ? h.document_id === fuzzyDocId : documentMatches(query, h.title),
     );
     const poolCandidates =
       allCandidates.length > 0 ? allCandidates : Array.from(map.values());
 
-    const asksExemption =
-      !docPattern && /\b(?:pembebasan|keringanan|pengurangan)\b/i.test(normQuery);
     const asksSummary =
       /\b(?:ringkas|rangkum|poin-poin|poin\s+utama|poin\s+inti|inti\s+dari|fungsi\s+utama|bandingkan)\b/i.test(
         normQuery,
@@ -678,8 +900,20 @@ export class HybridSearchService implements OnApplicationBootstrap {
         hit.scores.passage_boost += 12;
       }
       if (asksExemption) {
-        if (titleLower.includes('pembebasan') || titleLower.includes('keringanan')) {
-          hit.scores.passage_boost += /\b202[4-9]\b/.test(titleLower) ? 14 : 4;
+        const isCurrentKebijakanPbb =
+          /kebijakan\s+pajak\s+bumi\s+dan\s+bangunan.*202[5-9]/.test(titleLower);
+        if (
+          isCurrentKebijakanPbb ||
+          titleLower.includes('pembebasan') ||
+          titleLower.includes('keringanan')
+        ) {
+          if (/\b202[5-9]\b/.test(titleLower)) {
+            hit.scores.passage_boost += 18;
+          } else if (/\b2024\b/.test(titleLower)) {
+            hit.scores.passage_boost += 10;
+          } else if (/\b(?:201\d|202[0-3])\b/.test(titleLower)) {
+            hit.scores.passage_boost -= 8;
+          }
         }
       }
       hit.scores.final +=
@@ -689,8 +923,10 @@ export class HybridSearchService implements OnApplicationBootstrap {
     poolCandidates.sort((a, b) => b.scores.final - a.scores.final);
     const toRerank = poolCandidates.slice(0, 20);
 
-    // 4. ONNX Reranker
+    // 4. ONNX Reranker (profile-isolated weights via ProfileStrategy)
+    const rw = getProfileStrategy(loadAppConfig().aiProfile).retrievalWeights;
     const tRerankStart = Date.now();
+    const protectedChunkIds = new Set<string>();
     if (this.rerankerService.isReady() && toRerank.length > 0) {
       const rerankScores = await this.rerankerService.rerank(
         query,
@@ -706,35 +942,81 @@ export class HybridSearchService implements OnApplicationBootstrap {
           const repealedPenalty =
             !docPattern &&
             /peraturan\s+daerah\s+nomor\s+16\s+tahun\s+2011/i.test(hit.title)
-              ? -2.5
+              ? rw.repealedPenalty
               : 0;
           const legalPathTrim = (hit.legal_path || '').trim();
+          const isPerda1CorePbb =
+            /peraturan\s+daerah\s+nomor\s+1\s+tahun\s+2024/i.test(hit.title) &&
+            /^pasal\s+(?:3[1-6])\b/i.test(legalPathTrim);
+          const isUuHkpdCorePbb =
+            /undang-?undang\s+nomor\s+1\s+tahun\s+2022/i.test(hit.title) &&
+            /^pasal\s+(?:3[89]|4[0-3])\b/i.test(legalPathTrim);
           const summaryAdjust =
             asksSummary && !asksDef
               ? /^pasal\s+1\b/i.test(legalPathTrim)
-                ? -3.5
-                : /^pasal\s+[23]\b/i.test(legalPathTrim)
-                  ? 1.5
+                ? rw.summaryPasal1Penalty
+                : isPerda1CorePbb || isUuHkpdCorePbb || /^pasal\s+[23]\b/i.test(legalPathTrim)
+                  ? rw.summarySubstantiveBoost
                   : 0
               : 0;
-          const kelebihanAdjust =
-            asksKelebihan &&
-            /nomor\s+86\s+tahun\s+2020/i.test(hit.title) &&
+          const kelebihanAdjust = asksKelebihan
+            ? /nomor\s+86\s+tahun\s+2020/i.test(hit.title) &&
+              !/^pasal\s+1\b/i.test(legalPathTrim)
+              ? rw.kelebihanBoost
+              : !asksPemindahbukuan && /pemindahbukuan/i.test(hit.title)
+                ? -2.0
+                : 0
+            : 0;
+          const isSubstantive339 =
+            /nomor\s+339\s+tahun\s+2026/i.test(hit.title) &&
+            /(?:pembebasan\s+pokok|2\.000\.000\.000|650\.000\.000|pengurangan\s+pokok|keringanan\s+pokok)/i.test(
+              hit.content,
+            );
+          const exemptionRecencyAdjust = asksExemption
+            ? isSubstantive339
+              ? 4.0
+              : /(?:pembebasan|keringanan)/i.test(hit.title) &&
+                  /\b(?:201\d|202[0-3])\b/.test(hit.title)
+                ? -3.5
+                : 0
+            : 0;
+          const tanahKosongAdjust =
+            asksTanahKosong &&
+            /nomor\s+17\s+tahun\s+2024/i.test(hit.title) &&
+            /^pasal\s+(?:2\s+ayat\s*\(1\)|3\s+ayat\s*\(2\))/i.test(legalPathTrim)
+              ? 3.0
+              : 0;
+          const pbkAdjust =
+            asksPemindahbukuan &&
+            !asksKelebihan &&
+            /pemindahbukuan/i.test(hit.title) &&
             !/^pasal\s+1\b/i.test(legalPathTrim)
-              ? 2.5
+              ? 2.8
               : 0;
           const syaratAdjust =
             asksServiceSyarat &&
             /persyaratan\s+administrasi\s+pelayanan/i.test(hit.title)
-              ? 2.5
+              ? rw.syaratBoost
               : 0;
+          if (
+            kelebihanAdjust > 0 ||
+            pbkAdjust > 0 ||
+            exemptionRecencyAdjust > 0 ||
+            tanahKosongAdjust > 0 ||
+            syaratAdjust > 0
+          ) {
+            protectedChunkIds.add(hit.chunk_id);
+          }
           hit.scores.final =
             logit +
-            hit.scores.pasal_boost * 0.35 +
-            hit.scores.passage_boost * 0.1 +
+            hit.scores.pasal_boost * rw.pasalBoostWeight +
+            hit.scores.passage_boost * rw.passageBoostWeight +
             repealedPenalty +
             summaryAdjust +
             kelebihanAdjust +
+            pbkAdjust +
+            exemptionRecencyAdjust +
+            tanahKosongAdjust +
             syaratAdjust;
         }
       }
@@ -742,11 +1024,12 @@ export class HybridSearchService implements OnApplicationBootstrap {
     }
     const rerankMs = Date.now() - tRerankStart;
 
-    // Filter out clearly irrelevant chunks (exact v1 Lite RERANK_MIN_LOGIT = -5.0)
+    // Filter out clearly irrelevant chunks (profile-isolated RERANK_MIN_LOGIT),
+    // while preserving chunks that received a positive targeted domain adjustment.
     const filtered = toRerank.filter((h) => {
-      if (h.scores.pasal_boost > 0) return true;
+      if (h.scores.pasal_boost > 0 || protectedChunkIds.has(h.chunk_id)) return true;
       if (h.scores.rerank_logit !== null) {
-        return h.scores.rerank_logit >= -5.0;
+        return h.scores.rerank_logit >= rw.rerankMinLogit;
       }
       return true;
     });
@@ -767,6 +1050,144 @@ export class HybridSearchService implements OnApplicationBootstrap {
         total: Date.now() - t0,
       },
       candidates_considered: poolCandidates.length,
+    };
+  }
+
+  /**
+   * Direct metadata catalog lookup for regulatory_discovery queries
+   * (e.g. "regulasi PBB-P2 terbaru apa aja", "aturan tahun 2026 apa saja").
+   * Sorts deterministically by regulation year DESC and legal hierarchy, enforcing LIMIT
+   * before sending compact verified metadata to the LLM.
+   */
+  async getDocumentCatalog(
+    domain = 'PBB-P2',
+    options?: {
+      yearFrom?: number | null;
+      yearTo?: number | null;
+      limit?: number;
+      hierarchyRank?: number | null;
+      hierarchyRanks?: number[] | null;
+    },
+  ): Promise<DocumentCatalogResponse> {
+    const t0 = Date.now();
+    const limit = Math.min(20, Math.max(1, options?.limit ?? 10));
+    const res = await this.pool.query<{
+      id: string;
+      title: string;
+      legal_status: string | null;
+      source_url: string | null;
+      pdf_url: string | null;
+      portal_label: string | null;
+      pdf_mode: string | null;
+    }>(
+      `SELECT id, title, legal_status, source_url, pdf_url, portal_label, pdf_mode
+       FROM documents
+       WHERE status = 'active' AND theme_code = $1`,
+      [domain],
+    );
+
+    const parseYear = (title: string): number | null => {
+      const m = title.match(/\btahun\s+(19\d{2}|20\d{2})\b/i) || title.match(/\b(20\d{2}|19\d{2})\b/);
+      return m ? Number(m[1]) : null;
+    };
+
+    const parseHierarchyRank = (title: string): number => {
+      const t = title.toLowerCase();
+      if (/^undang-?undang\b/.test(t)) return 1;
+      if (/^peraturan\s+pemerintah\b/.test(t)) return 2;
+      if (/^peraturan\s+daerah\b/.test(t)) return 3;
+      if (/^peraturan\s+menteri\b/.test(t)) return 4;
+      if (/^peraturan\s+gubernur\b/.test(t)) return 5;
+      if (/^keputusan\s+gubernur\b/.test(t)) return 6;
+      if (/^keputusan\s+kepala\s+badan\b/.test(t)) return 7;
+      if (/^surat\s+edaran\b/.test(t)) return 8;
+      if (/^instruksi\s+gubernur\b/.test(t)) return 9;
+      return 10;
+    };
+
+    const allItems: CatalogDocumentItem[] = res.rows.map((r) => ({
+      document_id: r.id,
+      title: r.title,
+      year: parseYear(r.title),
+      hierarchy_rank: parseHierarchyRank(r.title),
+      legal_status: r.legal_status,
+      source_url: r.source_url,
+      pdf_url: r.pdf_url,
+      portal_label: r.portal_label,
+      pdf_mode: r.pdf_mode,
+    }));
+
+    const years = allItems.map((x) => x.year).filter((y): y is number => y !== null);
+    const yearMin = years.length > 0 ? Math.min(...years) : null;
+    const yearMax = years.length > 0 ? Math.max(...years) : null;
+
+    let filtered = allItems;
+    if (options?.yearFrom) {
+      filtered = filtered.filter((x) => x.year !== null && x.year >= options.yearFrom!);
+    }
+    if (options?.yearTo) {
+      filtered = filtered.filter((x) => x.year !== null && x.year <= options.yearTo!);
+    }
+    if (options?.hierarchyRanks && options.hierarchyRanks.length > 0) {
+      const rankSet = new Set(options.hierarchyRanks);
+      filtered = filtered.filter((x) => rankSet.has(x.hierarchy_rank));
+    } else if (options?.hierarchyRank) {
+      filtered = filtered.filter((x) => x.hierarchy_rank === options.hierarchyRank);
+    }
+
+    filtered.sort((a, b) => {
+      const ya = a.year ?? 0;
+      const yb = b.year ?? 0;
+      if (yb !== ya) return yb - ya;
+      if (a.hierarchy_rank !== b.hierarchy_rank) return a.hierarchy_rank - b.hierarchy_rank;
+      return a.title.localeCompare(b.title, 'id');
+    });
+
+    const hierarchyLabels: Record<number, string> = {
+      1: 'Undang-Undang (UU)',
+      2: 'Peraturan Pemerintah (PP)',
+      3: 'Peraturan Daerah (Perda)',
+      4: 'Peraturan Menteri Keuangan (PMK)',
+      5: 'Peraturan Gubernur (Pergub)',
+      6: 'Keputusan Gubernur (Kepgub)',
+      7: 'Keputusan Kepala Badan (Kepbapenda)',
+      8: 'Surat Edaran (SE)',
+      9: 'Instruksi Gubernur (Ingub)',
+      10: 'Regulasi Lainnya',
+    };
+    const countByRank = new Map<number, number>();
+    for (const item of allItems) {
+      countByRank.set(item.hierarchy_rank, (countByRank.get(item.hierarchy_rank) ?? 0) + 1);
+    }
+    const typeCounts = Array.from(countByRank.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([rank, count]) => ({
+        label: hierarchyLabels[rank] || 'Regulasi Lainnya',
+        count,
+      }));
+
+    let selectedItems: CatalogDocumentItem[];
+    if (options?.hierarchyRanks && options.hierarchyRanks.length > 1) {
+      // Round-robin balanced sampling across requested regulation types so no requested type is starved
+      const perRank = Math.max(1, Math.ceil(limit / options.hierarchyRanks.length));
+      const picked: CatalogDocumentItem[] = [];
+      for (const rank of options.hierarchyRanks) {
+        const group = filtered.filter((x) => x.hierarchy_rank === rank).slice(0, perRank);
+        picked.push(...group);
+      }
+      selectedItems = picked.slice(0, Math.max(limit, options.hierarchyRanks.length * 2));
+    } else {
+      selectedItems = filtered.slice(0, limit);
+    }
+
+    return {
+      total_active: allItems.length,
+      filtered_count: filtered.length,
+      year_min: yearMin,
+      year_max: yearMax,
+      type_counts: typeCounts,
+      items: selectedItems,
+      sql_ms: Date.now() - t0,
     };
   }
 }

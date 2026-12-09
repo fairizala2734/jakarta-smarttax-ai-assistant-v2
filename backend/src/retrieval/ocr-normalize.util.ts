@@ -47,6 +47,8 @@ export function normalizeOcrForDisplay(text: string): string {
     .replace(/\bPer\s+mohonan\b/g, 'Permohonan')
     .replace(/\bJu\s+al\b/g, 'Jual')
     .replace(/\bha1\b/g, 'hal')
+    .replace(/\bbangun\s+an\b/gi, (m) => (m[0] === 'B' ? 'Bangunan' : 'bangunan'))
+    .replace(/\brettribusi\b/gi, (m) => (m[0] === 'R' ? 'Retribusi' : 'retribusi'))
     .replace(/BANGUI[}\]]JAN/gi, 'BANGUNAN');
 
   return out;
