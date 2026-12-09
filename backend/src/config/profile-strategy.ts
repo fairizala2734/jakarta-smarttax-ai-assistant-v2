@@ -173,7 +173,7 @@ const LITE_STRATEGY: ProfileStrategy = {
   sampling: {
     ragTemperature: 0.2,
     calcTemperature: 0.2,
-    socialTemperature: 0.3,
+    socialTemperature: 0.55,
     catalogTemperature: 0.2,
     routerTemperature: 0,
     repeatPenalty: 1.12,

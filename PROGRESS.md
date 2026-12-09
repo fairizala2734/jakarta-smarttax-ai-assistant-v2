@@ -1,18 +1,19 @@
 # Progress — Jakarta SmartTax AI Assistant v2.0
 
 ## 📍 LAST STATE
-- **Diperbarui:** 2026-12-09 15:04 WIB (Anti-Gravity Gemini)
-- **Fokus:** **Baseline profil `Lite` (`Qwen3-1.7B` CPU) TUNTAS & TERVERIFIKASI** — user mengonfirmasi uji ulang 3 polesan akhir (`Asisten AI Jakarta SmartTax`, rentang data terlama `2010–2026`, dan `tanah kosong = 60%`) **berhasil**. Seluruh limitasi stokastik resmi `Lite` (`1.7B`) telah terdokumentasi jelas.
-- **Branch & Repo:** `D:\jakarta-smarttax-ai-assistant-v2` (branch `main`, HEAD `7d9d02e`, object-format `sha256`, remote `https://github.com/fairizala2734/jakarta-smarttax-ai-assistant-v2.git`; perubahan lokal belum di-commit/push).
+- **Diperbarui:** 2026-12-09 15:16 WIB (Anti-Gravity Gemini)
+- **Fokus:** Sinkronisasi hasil laptop (`371f7ee`, benchmark & auto-detect thread CPU) + **2 perbaikan kecil** (`Pajak Reklame` pada pill/label UI di `frontend/src/app/page.tsx` & `smarttaxConfig.ts`, serta perbaikan bug `"jelasin singkat dong apa itu pbb-p2"` pada guard `isStandaloneTaxQuestion` / `introducesNewTaxTopic` & `TAX_DOMAIN_SIGNAL_RE.test(cleanPrev)` di `backend/src/chat/chat.service.ts`) — **`APPROVED`** oleh `jst-principal-advisor`.
+- **Branch & Repo:** `D:\jakarta-smarttax-ai-assistant-v2` (branch `main`, HEAD `371f7ee`, object-format `sha256`, remote `https://github.com/fairizala2734/jakarta-smarttax-ai-assistant-v2.git`; 3 file perubahan lokal belum di-commit/push).
 - **KM Collector:** Panel lokal `:8765` aktif di latar belakang (`task-1565`, tanpa scraping); cron watchdog dimatikan.
 - **Arsitektur v2.0 (dinyalakan/dimatikan manual oleh user):**
   - PostgreSQL 16 + `pgvector` (`jst-v2-postgres`, port `5432`) + **`122` dokumen aktif (`0` superseded) / `1.742 / 1.742` chunk ter-embed (`100%`)** + `km_structured_artifacts` (`44` legal_relations, `57` rules, `6` services, `4` forms, `2` tables).
   - Dual-profile `llama-server` (`:8080/v1`) + NestJS 11 (`:8020`) + Next.js 15 (`:3002`).
-- **Validasi Terkini (2026-12-09 11:45 WIB):**
-  - Backend `nest build`: **0 error**; Vitest: **45/45 lulus** (`7/7` file uji, `929 ms`, lolos guard ukuran 7 prompt Lite); uji web pengguna 3 polesan akhir: **BERHASIL**.
+- **Validasi Terkini (2026-12-09 15:15 WIB):**
+  - Backend `nest build`: **0 error**; Vitest: **45/45 lulus** (`7/7` file uji, `939 ms`); Frontend `tsc --noEmit`: **0 error**.
   - Review `jst-principal-advisor`: **`APPROVED`**.
 - **Next Step:**
-  1. Menunggu arahan user: **commit/push** baseline `Lite` yang sudah matang, menyusun PRD harian 9 Desember 2026, dan/atau lanjut pengujian & penyelarasan profil **`Original` (`Gemma 4 E4B` GPU)**.
+  1. User **restart Backend NestJS (`:8020`)** & refresh Frontend (`:3002`) untuk melihat pill **`Pajak Reklame`** dan menguji ulang `"jelasin singkat dong apa itu pbb-p2"`.
+  2. Lanjut sesuai arahan user (commit/push perbaikan kecil ini, PRD 9 Desember 2026, dan/atau evaluasi profil **`Original` `Gemma 4 E4B` GPU**).
 
 ---
 
@@ -193,3 +194,5 @@
   - **Catatan Handoff ke PC AI (`i7-14700F`):**
     - Perubahan yang di-commit & push untuk sinkronisasi ke **PC AI**: (1) `backend/src/config/profile-strategy.ts` (`LITE_PROFILE_STRATEGY.router.timeoutMs = 90_000`), (2) `scripts/start-llama-lite.ps1` (auto-detect core fisik/logical CPU → otomatis `-t 10 -tb 12` di PC AI, `-t 2 -tb 4` di laptop 2C/4T, plus override opsional `-Threads`/`-BatchThreads`), dan (3) catatan benchmark & keputusan arsitektur ini di `PROGRESS.md`.
     - **Keputusan arsitektur & baseline untuk laporan ke atasan / System Analyst (persiapan migrasi ke PC Server):** (a) default konfigurasi kode tetap mengacu ke **PC AI**; (b) `LLM_TIMEOUT_MS` (`180_000 ms`) dan warmup timeout (`30_000 ms`) **tetap dipertahankan** (tidak dihapus) sebagai pengaman anti-*deadlock* antrean inferensi saat Go-Live; (c) konkurensi `Lite` (`1` slot) dibiarkan dulu untuk tahap 1-user dev; (d) diperlukan *capacity planning* & *baseline* konfigurasi per target *concurrent users* (SLA, profil `original` GPU, `--parallel`, `maxConcurrent`, `AUTH_ENABLED=true`, reverse proxy timeout) bersama atasan / System Analyst sebelum migrasi ke PC Server.
+- Anti-Gravity Gemini — 2 perbaikan kecil pasca uji laptop (**`APPROVED`** oleh `jst-principal-advisor`): (1) `frontend/src/app/page.tsx` & `frontend/src/config/smarttaxConfig.ts` mengubah label pill `Reklame` → `Pajak Reklame`, `Air Tanah` → `PAT`, dan menyusun urutan kategori sesuai prioritas Bapenda/Penda 1 (`PBB-P2 → Pajak Reklame → BPHTB → PBJT → PAT`); (2) `backend/src/chat/chat.service.ts` menambahkan guard `isStandaloneTaxQuestion` / `introducesNewTaxTopic` pada `reformat_previous` & `isReuseFollowup` serta mensyaratkan `TAX_DOMAIN_SIGNAL_RE.test(cleanPrev)` sebelum menimpa `retrievalQuery`, memperbaiki bug `"jelasin singkat dong apa itu pbb-p2"` yang sebelumnya tertimpa turn sosial (`"kamu siapa ya"`) dan mengembalikan `insufficient_evidence`. Validasi: BE `nest build` **0 error**, Vitest **45/45 lulus** (`939 ms`), FE `tsc --noEmit` **0 error**. Berikutnya: user restart backend `:8020` & refresh frontend `:3002`.
+- Anti-Gravity Gemini — Optimasi koreksi sapaan waktu pada `streamSocialOrNavigation()` (`backend/src/chat/chat.service.ts` & `profile-strategy.ts`) (**`APPROVED`** oleh `jst-principal-advisor`): mendukung varian `malem`, memisahkan pertanyaan multi-fase (`"pagi siang atau sore?"`) & guard `isTimeGreetingOrCheck` (mencegah `"kopi pagi"` salah dianggap sapaan), menghilangkan efek *pink-elephant*, menaikkan `socialTemperature` Lite (`0,30 → 0,55`), membedakan pertanyaan waktu vs sapaan sambil menyamarkan hanya kata fase keliru (`[waktu lain]`), serta mencegah pengulangan perkenalan diri saat `hasPriorTurn`. Validasi: `nest build` **0 error**, Vitest **45/45 lulus** (`924 ms`). Berikutnya: user restart backend `:8020` & uji ulang sapaan waktu.

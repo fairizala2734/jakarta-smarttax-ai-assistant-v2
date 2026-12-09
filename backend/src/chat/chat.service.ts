@@ -811,11 +811,22 @@ export class ChatService implements OnApplicationBootstrap {
       const hasPriorTurn =
         Array.isArray(params.history) &&
         params.history.some((h) => h && h.role === 'assistant' && h.content);
-      const userTimeGreetingMatch = params.query.match(
-        /\b(?:selamat\s+)?(pagi|siang|sore|malam)\b/i,
+      const timePhaseMatches = Array.from(
+        params.query.matchAll(/\b(?:selamat\s+)?(pagi|siang|sore|malam|malem)\b/gi),
+      ).map((m) => (m[1].toLowerCase() === 'malem' ? 'malam' : m[1].toLowerCase()));
+      const uniquePhases = Array.from(new Set(timePhaseMatches));
+      const userTimePhase = uniquePhases.length === 1 ? uniquePhases[0] : null;
+      const isMultiPhaseTimeQuestion = uniquePhases.length >= 2;
+      const isTimeGreetingOrCheck =
+        /^\s*(?:(?:halo|hai|hi|hei|permisi|punten|ass?alamu'?alaikum)\s*,?\s*)?(?:selamat\s+)?(?:pagi|siang|sore|malam|malem)(?:\s+(?:min|admin|kak|bang|mas|mbak|pak|bu|bos|bro|gan|bot|ya|dong|semua))?\s*[!?.]*$/i.test(
+          params.query,
+        ) ||
+        /\b(?:bukannya|sekarang\s+(?:masih|udah|sudah)|hari\s+ini\s+(?:masih|udah|sudah))\b/i.test(
+          params.query,
+        );
+      const isTimeMismatch = Boolean(
+        isTimeGreetingOrCheck && userTimePhase && userTimePhase !== localTime.phase,
       );
-      const userTimePhase = userTimeGreetingMatch?.[1]?.toLowerCase() ?? null;
-      const isTimeMismatch = Boolean(userTimePhase && userTimePhase !== localTime.phase);
       const asksDataFreshness =
         /\b(?:update|terupdate|terbaru|ter\s*lama|ter\s*lampau|paling\s+lama|sampai\s+tahun|tahun\s+berapa\s+sampai|cakupan|data(?:mu|base)|basis\s+data)\b/i.test(
           params.query,
@@ -835,12 +846,21 @@ export class ChatService implements OnApplicationBootstrap {
           // Non-fatal fallback
         }
       }
+      const timeLeadInstruction = isTimeMismatch
+        ? `Sekarang sebenarnya sudah ${localTime.phase} (pukul ${localTime.clockLabel}). ` +
+          `Wajib sebutkan pukul ${localTime.clockLabel} dan koreksi dengan gaya santai serta variatif bahwa sekarang sudah ${localTime.phase}, lalu sapa "${localTime.greeting}!". ` +
+          (hasPriorTurn ? 'Jangan perkenalkan diri ulang. ' : '') +
+          '\n\n'
+        : isMultiPhaseTimeQuestion
+          ? `Waktu perangkat nyata sekarang adalah ${localTime.phase} (pukul ${localTime.clockLabel}). Jawab langsung dengan ramah bahwa sekarang sudah ${localTime.phase} (${localTime.clockLabel}) lalu sapa "${localTime.greeting}!".\n\n`
+          : '';
       const socialPrompt =
+        timeLeadInstruction +
         `${strategy.prompts.socialSystemBase} Fokus aktif: ${themeLabel}. ` +
         dbCoverageFact +
-        (isTimeMismatch
-          ? `PERHATIAN WAKTU: Pengguna menyebut "${userTimePhase}", padahal waktu perangkat SEBENARNYA sekarang adalah pukul ${localTime.clockLabel} (${localTime.phase}). WAJIB koreksi dengan santai dan ramah bahwa sekarang sebenarnya masih ${localTime.phase} (${localTime.clockLabel}) — sapa balik "${localTime.greeting}" dan DILARANG membalas "Selamat ${userTimePhase}"! `
-          : hasPriorTurn && !userTimeGreetingMatch
+        (isTimeMismatch || isMultiPhaseTimeQuestion
+          ? ''
+          : hasPriorTurn && uniquePhases.length === 0
             ? `Percakapan sudah berjalan (${localTime.clockLabel} ${localTime.phase}): langsung tanggapi atau persilakan pengguna dengan hangat tanpa mengulang sapaan waktu (mis. "Silakan, mau tanya apa soal PBB-P2?"). `
             : `Waktu perangkat nyata: ${localTime.clockLabel} (${localTime.phase}, sapaan tepat: "${localTime.greeting}"). Jika pengguna menyapa, balas ramah sesuai waktu ini; jika bertanya waktu sekarang, sebutkan pukul ${localTime.clockLabel} (${localTime.phase}). `) +
         (params.isRepair
@@ -848,9 +868,20 @@ export class ChatService implements OnApplicationBootstrap {
           : '');
       // Do NOT attach prior assistant messages or "Label: ..." wrappers to small 1.7B models
       // (prevents verbatim echoing and "Teresponsinya:" label leaks).
+      // On time mismatch, mask only the wrong phase word so 1.7B keeps the user's nuance/question without echoing the wrong greeting.
+      const maskedTimeQuery = params.query.replace(
+        /\b(?:pagi|siang|sore|malam|malem)\b/gi,
+        '[waktu lain]',
+      );
+      const isAskingAboutTime = /\?|bukannya|sekarang/i.test(params.query);
+      const socialUserContent = isTimeMismatch
+        ? isAskingAboutTime
+          ? `Pengguna bertanya: "${maskedTimeQuery}". Jawab dengan santai bahwa sekarang sebenarnya sudah ${localTime.phase} pukul ${localTime.clockLabel}, lalu tawarkan bantuan PBB-P2 secara natural.${params.noThinkSuffix}`
+          : `Pengguna menyapa: "${maskedTimeQuery}". Koreksi dengan santai dan ramah bahwa sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}, lalu sapa "${localTime.greeting}!" secara natural.${params.noThinkSuffix}`
+        : `${params.query}${params.noThinkSuffix}`;
       messages = [
         { role: 'system', content: socialPrompt },
-        { role: 'user', content: `${params.query}${params.noThinkSuffix}` },
+        { role: 'user', content: socialUserContent },
       ];
     }
 
@@ -1406,12 +1437,18 @@ export class ChatService implements OnApplicationBootstrap {
           hasRequestedDocument(query) ||
           Boolean(extractNumberYearPair(query)) ||
           Boolean(extractKindAndNumberWithoutYear(query));
+        const isStandaloneTaxQuestion =
+          hasSpecificDocRef ||
+          /\b(?:apa\s+(?:itu|yang\s+dimaksud)|bagaimana\s+cara|cara\s+(?:urus|ngurus|daftar|ajukan|ngajuin)|syarat|berapa\s+(?:tarif|denda|batas|persen))\b/i.test(
+            query,
+          ) ||
+          (TAX_DOMAIN_SIGNAL_RE.test(query) && query.trim().split(/\s+/).length >= 5);
         // Evaluate discourse_act === 'reformat_previous' BEFORE tool_route branches
         // so short reformat prompts (e.g. "ringkas dong") are never hijacked by clarify,
-        // BUT never hijack when the user explicitly names a regulation (e.g. "Ringkas Pergub 17 Tahun 2024").
+        // BUT never hijack when the user asks a standalone new tax question (e.g. "jelasin singkat dong apa itu pbb-p2").
         if (
           universalDecision.discourse_act === 'reformat_previous' &&
-          !hasSpecificDocRef &&
+          !isStandaloneTaxQuestion &&
           Array.isArray(req.history)
         ) {
           const lastAssistant = [...req.history]
@@ -1665,7 +1702,13 @@ export class ChatService implements OnApplicationBootstrap {
       // 5. Multi-turn room_memories + Evidence Reuse (paritas v1 lines 787-805 & 900-910)
       const roomMemory = await this.loadRoomMemory(req.room_id);
       const priorHits = this.extractPriorEvidenceHits(req.history);
-      const isReuseFollowup = REUSE_FOLLOWUP_RE.test(query) && !hasRequestedDocument(query);
+      const introducesNewTaxTopic =
+        hasRequestedDocument(query) ||
+        /\b(?:apa\s+(?:itu|yang\s+dimaksud)|bagaimana\s+cara|cara\s+(?:urus|ngurus|daftar|ajukan|ngajuin)|syarat|berapa\s+(?:tarif|denda|batas|persen))\b/i.test(
+          query,
+        ) ||
+        (TAX_DOMAIN_SIGNAL_RE.test(query) && query.trim().split(/\s+/).length >= 5);
+      const isReuseFollowup = REUSE_FOLLOWUP_RE.test(query) && !introducesNewTaxTopic;
       const canReuseEvidence = isReuseFollowup && priorHits.length > 0;
       const latestPrevUserText = (Array.isArray(req.history) ? [...req.history].reverse() : []).find(
         (h) => h?.role === 'user' && h.content && String(h.content).trim() !== query,
@@ -1738,7 +1781,7 @@ export class ChatService implements OnApplicationBootstrap {
               .replace(/\bpasal\s+\d+(?:\s+ayat\s*\(\d+\))?/gi, ' ')
               .replace(/\s+/g, ' ')
               .trim();
-            if (cleanPrev) {
+            if (cleanPrev && TAX_DOMAIN_SIGNAL_RE.test(cleanPrev)) {
               retrievalQuery = isReuseFollowup
                 ? cleanPrev.slice(0, 320)
                 : `${cleanPrev.slice(0, 220)} ${query}`;
