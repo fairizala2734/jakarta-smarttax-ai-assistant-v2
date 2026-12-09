@@ -934,9 +934,20 @@ export default function TaxAssistantView() {
     const latestSessionMessages =
       sessionsRef.current.find((s) => s.id === targetSessionId)?.messages ??
       targetSession.messages;
-    const historyForApi = latestSessionMessages
-      .filter((m) => m.content.trim() && !m.isStreaming && !m.failed)
-      .map((m) => ({ id: m.id, role: m.role, content: m.content }));
+    const validHistoryMsgs = latestSessionMessages.filter(
+      (m) => m.content.trim() && !m.isStreaming && !m.failed,
+    );
+    const historyForApi = validHistoryMsgs.map((m, idx) => ({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      ...(m.role === "assistant" &&
+      idx >= validHistoryMsgs.length - 4 &&
+      Array.isArray(m.references) &&
+      m.references.length > 0
+        ? { references: m.references }
+        : {}),
+    }));
 
     setSessions((prev) =>
       prev.map((s) => {
@@ -991,6 +1002,14 @@ export default function TaxAssistantView() {
           tema_pajak: effectiveTheme,
           mode_kapabilitas: capabilityMode,
           history: historyForApi,
+          client_local_hour: new Date().getHours(),
+          client_local_time: new Date().toLocaleTimeString("id-ID", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+          }),
+          client_timezone:
+            Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakarta",
         }),
         signal: controller.signal,
       });
