@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as ort from 'onnxruntime-node';
 import { loadAppConfig } from '../config/env';
@@ -78,9 +79,10 @@ export class OnnxEmbeddingService implements OnModuleInit {
         local_files_only: true,
       });
 
+      const liteThreads = Math.min(6, Math.max(1, os.cpus().length));
       this.session = await ort.InferenceSession.create(modelPath, {
         executionProviders: ['cpu'],
-        intraOpNumThreads: cfg.aiProfile === 'original' ? 8 : 6,
+        intraOpNumThreads: cfg.aiProfile === 'original' ? 8 : liteThreads,
         interOpNumThreads: 1,
       });
       this.inputNames = new Set(this.session.inputNames);

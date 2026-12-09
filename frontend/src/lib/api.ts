@@ -59,7 +59,7 @@ async function reserveRequest(path:string,signal?:AbortSignal|null){
   try{await turn;}finally{queued--;}
 }
 
-export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8020";
 let csrfToken: string | null = null;
 export function setCsrfToken(token: string | null) { csrfToken = token; }
 
