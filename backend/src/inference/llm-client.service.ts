@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { loadAppConfig } from '../config/env';
+import { getProfileStrategy } from '../config/profile-strategy';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -72,6 +73,7 @@ export class LlmClientService {
       signal.addEventListener('abort', () => controller.abort(), { once: true });
     }
 
+    const sampling = getProfileStrategy(cfg.aiProfile).sampling;
     try {
       const response = await fetch(url, {
         method: 'POST',
@@ -81,11 +83,14 @@ export class LlmClientService {
           model: cfg.llmModel,
           messages,
           stream: true,
-          temperature: options?.temperature ?? 0.2,
+          temperature: options?.temperature ?? sampling.ragTemperature,
           max_tokens: options?.maxTokens ?? 1024,
-          repeat_penalty: cfg.aiProfile === 'lite' ? 1.2 : 1.15,
-          ...(cfg.aiProfile === 'lite'
-            ? { frequency_penalty: 0.3, presence_penalty: 0.2 }
+          repeat_penalty: sampling.repeatPenalty,
+          ...(sampling.frequencyPenalty > 0
+            ? { frequency_penalty: sampling.frequencyPenalty }
+            : {}),
+          ...(sampling.presencePenalty > 0
+            ? { presence_penalty: sampling.presencePenalty }
             : {}),
           ...(!cfg.llmThinking || options?.disableThinking
             ? { chat_template_kwargs: { enable_thinking: false }, reasoning_effort: 'none' }
