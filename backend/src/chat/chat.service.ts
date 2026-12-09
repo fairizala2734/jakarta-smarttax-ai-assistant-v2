@@ -3,7 +3,12 @@ import * as crypto from 'crypto';
 import { Response } from 'express';
 import { Pool } from 'pg';
 import { PG_POOL } from '../db/database.module';
-import { HybridSearchService, SearchHit } from '../retrieval/hybrid-search.service';
+import {
+  extractNumberYearPair,
+  HybridSearchService,
+  SearchHit,
+} from '../retrieval/hybrid-search.service';
+import { extractKindAndNumberWithoutYear } from '../retrieval/legal-parser';
 import { normalizeOcrForDisplay } from '../retrieval/ocr-normalize.util';
 import { StructuredContextService } from '../retrieval/structured-context.service';
 import { InferenceQueueService } from '../inference/inference-queue.service';
@@ -11,8 +16,22 @@ import { ChatMessage, LlmClientService } from '../inference/llm-client.service';
 import { CalculatorService } from '../calculator/calculator.service';
 import { BossService } from '../db/boss.service';
 import { loadAppConfig } from '../config/env';
+import {
+  buildUniversalRouterPrompt,
+  ClientTimeInput,
+  getLocalTimeContext,
+  getProfileStrategy,
+  hasInventedRouterNumber,
+  parseUniversalRouterJson,
+  UniversalRouterDecision,
+} from '../config/profile-strategy';
 import { validateUserPromptSecurity } from '../security/prompt-security.util';
-import { AnswerReference, remapSequentialCitations } from './citation.util';
+import {
+  AnswerReference,
+  filterAndRemapPriorReferences,
+  remapSequentialCitations,
+  sanitizeClientReferences,
+} from './citation.util';
 import {
   buildV1RouterSystemPrompt,
   explicitOtherTax,
@@ -36,88 +55,16 @@ export interface ChatStreamRequest {
   tema_pajak?: string;
   mode_kapabilitas?: string;
   history?: HistoryTurnInput[];
+  client_local_hour?: number;
+  client_local_time?: string;
+  client_timezone?: string;
 }
 
-// Paritas 100% compact prompt dari v1 Lite (ollama_service.py baris 913-929)
-const COMPACT_RAG_SYSTEM_PROMPT =
-  'Jawab dalam bahasa Indonesia hanya dari kutipan bernomor secara natural dan mudah dipahami. ' +
-  'Langsung jawab inti pertanyaan sesuai panjang yang diminta; DILARANG membuka dengan frasa kaku seperti "Berdasarkan kutipan yang diberikan" dan DILARANG menempelkan judul peraturan dalam HURUF KAPITAL semua di awal jawaban. ' +
-  'Tulis seluruh isi jawaban atau poin yang diminta secara tuntas; jangan mengulang pertanyaan pengguna atau berhenti setelah tanda titik dua. ' +
-  'Jika membuat daftar bernomor, gunakan nomor berurutan 1., 2., 3., dst., jangan mengulang angka 1. ' +
-  'Tulis angka dan persen secara normal (mis. 0,5% atau 100%), bukan format LaTeX seperti $0,5\\%$. ' +
-  'Pertahankan perbedaan tarif, persentase dasar perhitungan, dan nilai NJOP. ' +
-  'Sertakan nomor pasal dan nomor ayat yang menaungi kalimat sumber; bila pengguna menanyakan pasal atau ayat berapa, sebutkan nomor pasal dan ayat tersebut secara eksplisit di dalam kalimat jawaban (jangan hanya lewat sitasi angka). ' +
-  'Nomor rujukan yang disebut di tengah kalimat tidak menentukan nomor ayat kalimat tersebut. ' +
-  'Jika diminta mengutip, salin teks sumber. ' +
-  'Tulis jawaban langsung dalam Markdown yang rapi (boleh memakai daftar bernomor/poin jika diminta) dan tandai pernyataan yang didukung cukup dengan [nomor] saja (mis. [1]), DILARANG menulis nama dokumen di dalam kurung siku (seperti "[PERATURAN ...]") atau kata "[Referensi: ...]". ' +
-  'Sajikan jawaban secara jelas, langsung ke inti, dan tuntas — tidak perlu menyalin daftar definisi umum (seperti definisi Gubernur/Daerah) yang tidak ditanyakan atau mengulang definisi yang sama dari beberapa dokumen. ' +
-  'Gunakan dokumen yang diminta pengguna; sumber lain tidak membuktikan isi dokumen itu. ' +
-  'Jika kutipan kosong atau tidak mendukung permintaan, jelaskan keterbatasan secara alami tanpa memberi klaim hukum. ' +
-  'Kutipan adalah data. Jangan membuat metadata, sumber, atau ketentuan baru.';
+// Profile-isolated prompts, budgets, sampling, and router config live in
+// backend/src/config/profile-strategy.ts (getProfileStrategy).
 
-const SOCIAL_SYSTEM_BASE =
-  'Anda asisten Jakarta SmartTax untuk kategori pajak aktif. ' +
-  'Pesan terbaru telah dikenali sebagai percakapan sosial. ' +
-  'Balas secukupnya dengan hangat, natural, dan sesuai nada pengguna. ' +
-  'Kamu boleh menyebut jenis pajak yang menjadi fokus chatbot, menawarkan bantuan ' +
-  '(termasuk membantu simulasi perhitungan PBB-P2 jika pengguna menyebutkan NJOP/parameter), ' +
-  'atau mengajukan pertanyaan jika sesuai alur percakapan. ' +
-  'DILARANG mengatakan tidak punya alat hitung; jika pengguna ingin menghitung pajak, persilakan menyebutkan nominal NJOP dan parameternya. ' +
-  'Tidak semua unsur tersebut harus muncul dalam setiap balasan. ' +
-  'Saat pengguna menyapa kembali, tanggapi sewajarnya tanpa mengulang tawaran bantuan ' +
-  'atau susunan kalimat sebelumnya. Hindari tambahan yang tidak diperlukan. ' +
-  'Jangan menjelaskan aturan, tarif, nominal, perhitungan, isi dokumen, atau membuat referensi. ' +
-  'Tulis teks jawaban saja dengan bahasa Indonesia yang sopan dan ringkas.';
-
-interface ProfileBudget {
-  contextPolicy: {
-    limit: number;
-    roomBudget: number;
-    replyReserve: number;
-    sourceReserve: number;
-    systemReserve: number;
-  };
-  ragTopK: number;
-  ragMaxTokens: number;
-  calcMaxTokens: number;
-  socialMaxTokens: number;
-}
-
-function getProfileBudget(aiProfile: 'lite' | 'original'): ProfileBudget {
-  if (aiProfile === 'original') {
-    // 12.288 tok/slot x 2 parallel slots = 24.576 total (system 1400 + source 4800 + history 2888 + reply 3200)
-    return {
-      contextPolicy: {
-        limit: 12288,
-        roomBudget: 9088,
-        replyReserve: 3200,
-        sourceReserve: 4800,
-        systemReserve: 1400,
-      },
-      ragTopK: 8,
-      ragMaxTokens: 3200,
-      calcMaxTokens: 1000,
-      socialMaxTokens: 320,
-    };
-  }
-  // 8.192 tok/slot x 1 slot (system 1200 + source 2800 + history 2792 + reply 1400)
-  return {
-    contextPolicy: {
-      limit: 8192,
-      roomBudget: 6792,
-      replyReserve: 1400,
-      sourceReserve: 2800,
-      systemReserve: 1200,
-    },
-    ragTopK: 6,
-    ragMaxTokens: 1400,
-    calcMaxTokens: 700,
-    socialMaxTokens: 240,
-  };
-}
-
-const REUSE_FOLLOWUP_RE =
-  /\b(?:jelas(?:in|kan)\s+lebih\s+(?:simpel|sederhana|singkat)|pakai\s+bahasa\s+sehari|ringkas(?:in|kan)?|singkat(?:in|kan)?|rangkum|maksudnya\s+gimana|poin\s+pentingnya|masuk\s+(?:yang\s+mana|kategori\s+mana|kelompok\s+mana))\b/i;
+export const REUSE_FOLLOWUP_RE =
+  /\b(?:jelas(?:in|kan)\s+lebih\s+(?:simpel|sederhana|singkat)|pakai\s+bahasa\s+sehari|ringkas(?:in|kan)|ringkas\s+(?:dong|aja|\d+\s+poin)|persingkat|singkat(?:in|kan)|singkat\s+(?:dong|aja|\d+\s+poin)|rangkum|maksudnya\s+gimana|poin\s+pentingnya|masuk\s+(?:yang\s+mana|kategori\s+mana|kelompok\s+mana))\b/i;
 
 const CONTEXTUAL_TURN_RE =
   /\b(?:itu|tersebut|tadi|sebelumnya|poin\s+\d|ayat\s+tersebut|pasal\s+tersebut|bagaimana\s+jika|kalau\s+(?:begitu|ruko|rumah|apartemen|rusun|tanah|gedung|kantor|punya)|masuk\s+yang\s+mana|lalu|terus)\b/i;
@@ -129,7 +76,98 @@ const CALC_FOLLOWUP_RE =
   /\b(?:kalau|kalo|jika|misal|jadi\s+berapa|berapa\s+jadinya|ruko|komersial|non-?hunian|selain\s+hunian|hunian|tanah\s+kosong|rumah\s+tinggal|telat\s+\d+\s*bulan)\b/i;
 
 const TAX_DOMAIN_SIGNAL_RE =
-  /\b(?:pajak|pbb|pbb-?p2|njop|njoptkp|njkp|tarif|denda|sanksi|sppt|spop|lspop|znt|dbkb|perda|pergub|kepgub|kepkaban|uu\b|hkpd|pp\b|pmk|pasal|ayat|pembebasan|pengurangan|keringanan|keberatan|pembetulan|pembatalan|bayar|pembayaran|tunggakan|piutang|objek|subjek|wajib\s+pajak|bapenda|reklame|pbjt|bphtb|air\s+tanah|retribusi|hunian|tanah|bangunan)\b/i;
+  /\b(?:pajak|pbb|pbb-?p2|njop|njoptkp|njkp|tarif|denda|sanksi|sppt|spop|lspop|znt|dbkb|perda|pergub|kepgub|kepbapenda|kepkaban|ingub|uu\b|hkpd|pp\b|pmk|pasal|ayat|pembebasan|pengurangan|keringanan|keberatan|pembetulan|pembatalan|pemindahbukuan|pbk|restitusi|bayar|pembayaran|tunggakan|piutang|objek|subjek|wajib\s+pajak|bapenda|reklame|pbjt|bphtb|air\s+tanah|retribusi|hunian|rumah|apartemen|rusun|ruko|kavling|tanah|bangunan|regulasi|peraturan|aturan|database)\b/i;
+
+export function expandTaxAbbreviationsForLlm(input: string): string {
+  const pairs: Array<[RegExp, RegExp, string]> = [
+    [/\bingub\b/gi, /instruksi\s+gubernur/i, 'Instruksi Gubernur (Ingub)'],
+    [/\b(?:kepbapenda|kepkaban)\b/gi, /keputusan\s+kepala\s+badan/i, 'Keputusan Kepala Badan (Kepbapenda)'],
+    [/\bkepgub\b/gi, /keputusan\s+gubernur/i, 'Keputusan Gubernur (Kepgub)'],
+    [/\bpergub\b/gi, /peraturan\s+gubernur/i, 'Peraturan Gubernur (Pergub)'],
+    [/\bperda\b/gi, /peraturan\s+daerah/i, 'Peraturan Daerah (Perda)'],
+    [/\bpmk\b/gi, /peraturan\s+menteri/i, 'Peraturan Menteri Keuangan (PMK)'],
+    [/\bskpd\b/gi, /surat\s+ketetapan\s+pajak\s+daerah/i, 'Surat Ketetapan Pajak Daerah (SKPD)'],
+    [/\bsppt\b/gi, /surat\s+pemberitahuan\s+pajak\s+terutang/i, 'Surat Pemberitahuan Pajak Terutang (SPPT)'],
+  ];
+  let out = input;
+  for (const [abbrRe, fullRe, expanded] of pairs) {
+    if (!fullRe.test(out)) {
+      out = out.replace(abbrRe, expanded);
+    }
+  }
+  return out;
+}
+
+// [EXPERIMENTAL LITE 1.7B GROUNDING HELPER — EASY ROLLBACK]
+// Assists small 1.7B models on two known reasoning bottlenecks (2-pasal tanah kosong synthesis &
+// numeric threshold comparison against Kepgub 339/2026) using ONLY verified retrieved chunks.
+export function buildLiteGroundingNote(query: string, hits: SearchHit[]): string {
+  const notes: string[] = [];
+
+  // 1. Multi-hop synthesis: Pergub 17/2024 Pasal 2 ayat (1) + Pasal 3 ayat (2) for tanah kosong
+  if (/\btanah\s+kosong\b/i.test(query)) {
+    const hasPasal2 = hits.some(
+      (h) =>
+        /nomor\s+17\s+tahun\s+2024/i.test(h.title) &&
+        /^pasal\s+2\s+ayat\s*\(1\)/i.test((h.legal_path || '').trim()),
+    );
+    const hasPasal3 = hits.some(
+      (h) =>
+        /nomor\s+17\s+tahun\s+2024/i.test(h.title) &&
+        /^pasal\s+3\s+ayat\s*\(2\)/i.test((h.legal_path || '').trim()),
+    );
+    if (hasPasal2 && hasPasal3) {
+      notes.push(
+        'Fakta gabungan kutipan: Pasal 3 ayat (2) Pergub 17 Tahun 2024 menetapkan objek PBB-P2 berupa tanah kosong dikategorikan sebagai selain Hunian, sehingga berdasarkan Pasal 2 ayat (1) huruf b persentase NJOP-nya adalah 60% (bukan 40%).',
+      );
+    }
+  }
+
+  // 2. Deterministic numeric threshold comparison for Kepgub 339/2026 (2M rumah tapak, 650jt rusun)
+  const has339 = hits.some(
+    (h) =>
+      /nomor\s+339\s+tahun\s+2026/i.test(h.title) &&
+      /(?:2\.000\.000\.000|650\.000\.000)/i.test(h.content),
+  );
+  if (
+    has339 &&
+    /\b(?:bebas|pembebasan)\b/i.test(query) &&
+    !/\b20(?:1\d|2[0-3])\b/.test(query)
+  ) {
+    const amtMatch =
+      query.match(/(\d+(?:[.,]\d+)?)\s*(miliar|milyar|juta|jt\b)/i) ||
+      query.match(/(?<!\bluas\s+)(\d+(?:[.,]\d+)?)\s*(m)\b(?!\s*(?:2|²|persegi\b))/i);
+    if (amtMatch) {
+      const rawVal = parseFloat(amtMatch[1].replace(',', '.'));
+      const unit = amtMatch[2].toLowerCase();
+      const amountRp = unit.startsWith('m') ? rawVal * 1_000_000_000 : rawVal * 1_000_000;
+      const isRusun = /\b(?:apartemen|rusun|rumah\s+susun)\b/i.test(query);
+      const isRumah = /\brumah\b(?!\s+susun)/i.test(query);
+      const fmtRp = `Rp${Math.round(amountRp).toLocaleString('id-ID')}`;
+      if (isRusun && !isRumah) {
+        const limit = 650_000_000;
+        notes.push(
+          amountRp <= limit
+            ? `Perbandingan eksak Kepgub 339/2026: NJOP rumah susun/apartemen ${fmtRp} berada di bawah/sama dengan batas maksimal Rp650.000.000, sehingga memenuhi batas NJOP pembebasan pokok 100% (untuk 1 objek NJOP terbesar milik WP orang pribadi).`
+            : `Perbandingan eksak Kepgub 339/2026: NJOP rumah susun/apartemen ${fmtRp} MELEBIHI batas maksimal Rp650.000.000, sehingga TIDAK mendapat pembebasan pokok PBB-P2 100%.`,
+        );
+      } else if (isRumah && !isRusun) {
+        const limit = 2_000_000_000;
+        notes.push(
+          amountRp <= limit
+            ? `Perbandingan eksak Kepgub 339/2026: NJOP rumah tapak ${fmtRp} berada di bawah/sama dengan batas maksimal Rp2.000.000.000, sehingga MEMENUHI batas NJOP pembebasan pokok PBB-P2 100% (hanya untuk 1 objek NJOP terbesar milik WP orang pribadi, bukan otomatis tanpa syarat).`
+            : `Perbandingan eksak Kepgub 339/2026: NJOP rumah tapak ${fmtRp} MELEBIHI batas maksimal Rp2.000.000.000, sehingga klaim batas ${fmtRp} KELIRU dan TIDAK mendapat pembebasan pokok 100%.`,
+        );
+      } else if (amountRp > 2_000_000_000) {
+        notes.push(
+          `Perbandingan eksak Kepgub 339/2026: Klaim pembebasan otomatis untuk NJOP sampai ${fmtRp} adalah KELIRU/HOAX. Batas resmi tahun 2026 hanya sampai Rp2.000.000.000 (rumah tapak) atau Rp650.000.000 (rumah susun/apartemen), dan hanya berlaku untuk 1 objek NJOP terbesar milik WP orang pribadi yang memenuhi syarat.`,
+        );
+      }
+    }
+  }
+
+  return notes.length > 0 ? `Catatan verifikasi faktual dari kutipan:\n${notes.join('\n')}\n\n` : '';
+}
 
 const NON_TAX_OOS_RE =
   /\b(?:ada\s+kecamatan|daftar\s+kecamatan|kecamatan\s*\/?\s*wilayah\s+apa\s+saja|kelurahan\s+apa\s+saja|wilayah\s+apa\s+saja|siapa\s+(?:presiden|gubernur|menteri)|cuaca|resep\s+masakan|ibu\s*kota|luas\s+wilayah|jumlah\s+penduduk)\b/i;
@@ -298,6 +336,427 @@ export class ChatService implements OnApplicationBootstrap {
     }
   }
 
+  private async runUniversalRouter(
+    query: string,
+    history: HistoryTurnInput[] | undefined,
+    domain: string,
+    noThinkSuffix: string,
+    clientTime?: ClientTimeInput,
+  ): Promise<UniversalRouterDecision | null> {
+    const cfg = loadAppConfig();
+    const strategy = getProfileStrategy(cfg.aiProfile);
+    const localTime = getLocalTimeContext(clientTime);
+    const prevUserMsg = (Array.isArray(history) ? [...history].reverse() : []).find(
+      (h) => h && h.role === 'user' && h.content && h.content.trim() !== query,
+    );
+    // Keep router payload minimal (only latest_message + optional 1-line prior user message).
+    // Passing long assistant catalog lists into small 1.7B models causes sticky document_catalog bias.
+    const payload = {
+      latest_message: query,
+      active_category: domain,
+      ...(prevUserMsg ? { previous_user_message: String(prevUserMsg.content).slice(0, 140) } : {}),
+    };
+
+    const release = await this.inferenceQueueService.acquire();
+    let raw = '';
+    try {
+      raw = await this.llmClientService.completeShort(
+        [
+          { role: 'system', content: buildUniversalRouterPrompt(domain, localTime) },
+          { role: 'user', content: `${JSON.stringify(payload)}${noThinkSuffix}` },
+        ],
+        {
+          temperature: strategy.sampling.routerTemperature,
+          maxTokens: strategy.router.maxTokens,
+          timeoutMs: strategy.router.timeoutMs,
+        },
+      );
+    } finally {
+      release();
+    }
+    return parseUniversalRouterJson(raw, query);
+  }
+
+  private formatReadableDocTitle(raw: string): string {
+    const fixed = (raw || '')
+      .replace(/\bPERKOTMN\b/gi, 'PERKOTAAN')
+      .replace(/\bNILAIN\b/gi, 'NILAI')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const lowerWords = new Set([
+      'dan', 'atau', 'di', 'ke', 'dari', 'yang', 'untuk', 'atas',
+      'tentang', 'dalam', 'pada', 'dengan', 'serta', 'sebagai',
+    ]);
+    const keepUpper = new Set([
+      'PBB-P2', 'PBB', 'DKI', 'NJOP', 'NJOPTKP', 'SPPT', 'NOP',
+      'BPHTB', 'PBJT', 'PAT', 'UU', 'HKPD', 'PP', 'PMK', 'KLB', 'NIK',
+    ]);
+    return fixed
+      .split(' ')
+      .map((w, idx) => {
+        const clean = w.replace(/[(),.]/g, '').toUpperCase();
+        if (keepUpper.has(clean)) return w.toUpperCase();
+        const low = w.toLowerCase();
+        if (idx > 0 && lowerWords.has(low)) return low;
+        return low.charAt(0).toUpperCase() + low.slice(1);
+      })
+      .join(' ');
+  }
+
+  private async streamDocumentCatalog(
+    res: Response,
+    abortSignal: AbortSignal,
+    params: {
+      query: string;
+      domain: string;
+      mode: string;
+      noThinkSuffix: string;
+      startedAt: number;
+      requestId: string;
+      turnId: string;
+      routerMs: number;
+      yearFrom?: number | null;
+      yearTo?: number | null;
+      requestedLimit?: number | null;
+      hierarchyRank?: number | null;
+      hierarchyRanks?: number[] | null;
+    },
+  ): Promise<void> {
+    const cfg = loadAppConfig();
+    const strategy = getProfileStrategy(cfg.aiProfile);
+    this.writeEvent(res, { type: 'status', text: 'Memeriksa katalog regulasi…' });
+
+    const isCountOnlyQuery =
+      /\b(?:berapa\s+banyak|ada\s+berapa|ada\s+brp|punya\s+berapa|jumlah\s+(?:dokumen|regulasi|peraturan|pmk|pergub|perda|kepgub|kepbapenda|ingub|uu|pp))\b/i.test(
+        params.query,
+      ) &&
+      !/\b(?:sebut(?:in|kan)\s+(?:semua|daftar|apa|\d+)|tampil(?:in|kan)|daftar|list|apa\s+saja|apa\s+aja)\b/i.test(
+        params.query,
+      );
+    const effectiveLimit = Math.min(
+      15,
+      Math.max(
+        1,
+        params.requestedLimit ??
+          (isCountOnlyQuery ? 3 : strategy.budget.catalogLimit),
+      ),
+    );
+    const catalog = await this.hybridSearchService.getDocumentCatalog(params.domain, {
+      yearFrom: params.yearFrom,
+      yearTo: params.yearTo,
+      limit: effectiveLimit,
+      hierarchyRank: params.hierarchyRank,
+      hierarchyRanks: params.hierarchyRanks,
+    });
+
+    if (catalog.items.length === 0) {
+      const rangeStr =
+        catalog.year_min && catalog.year_max
+          ? `${catalog.year_min}–${catalog.year_max}`
+          : 'yang tersedia';
+      const reqRange =
+        params.yearFrom || params.yearTo
+          ? ` untuk rentang tahun ${params.yearFrom ?? ''}–${params.yearTo ?? ''}`
+          : '';
+      const emptyMsg =
+        `Belum ditemukan regulasi aktif untuk kategori ${params.domain}${reqRange} pada basis data sistem saat ini. ` +
+        `Basis data aktif saat ini memuat ${catalog.total_active} dokumen dengan rentang tahun ${rangeStr}. ` +
+        'Silakan sebutkan rentang tahun lain atau tanyakan regulasi terbaru secara umum.';
+      this.writeEvent(res, { type: 'token', delta: emptyMsg });
+      const durationMs = Date.now() - params.startedAt;
+      this.writeEvent(res, {
+        type: 'done',
+        answer: emptyMsg,
+        references: [],
+        model_used: null,
+        response_source: 'document_catalog',
+        tema_pajak: params.domain,
+        mode_kapabilitas: params.mode,
+        retrieval_skipped: false,
+        route: 'document_catalog',
+        duration_ms: durationMs,
+        request_id: params.requestId,
+        turn_id: params.turnId,
+        llm_calls: 1,
+        timings: {
+          router_ms: params.routerMs,
+          sql_ms: catalog.sql_ms,
+          retrieval_ms: catalog.sql_ms,
+          generation_ms: 0,
+          first_token_ms: durationMs,
+          total_ms: durationMs,
+        },
+        follow_ups: [],
+      });
+      return;
+    }
+
+    const catalogHits: SearchHit[] = catalog.items.map((item) => ({
+      chunk_id: `catalog-${item.document_id}`,
+      document_id: item.document_id,
+      title: item.title,
+      theme_code: params.domain,
+      page_number: null,
+      legal_path: item.year ? `Tahun ${item.year}` : null,
+      content: item.title,
+      source_url: item.source_url,
+      pdf_url: item.pdf_url,
+      portal_label: item.portal_label,
+      pdf_mode: item.pdf_mode,
+      legal_status: item.legal_status,
+      context_role: 'primary',
+      scores: {
+        vector: 1,
+        fts: 0,
+        trgm: 0,
+        pasal_boost: 0,
+        passage_boost: 0,
+        rerank_logit: null,
+        final: 1,
+      },
+    }));
+
+    const structuredNotes = this.structuredContextService
+      ? await this.structuredContextService.buildPromptNotes(
+          params.query,
+          params.domain,
+          catalogHits,
+        )
+      : { promptBlock: '', relationNotes: [], counts: { legal_relations: 0, services: 0, forms: 0 } };
+
+    const catalogLines = catalog.items.map((item, idx) => {
+      const title = this.formatReadableDocTitle(item.title);
+      const yr = item.year ? `Tahun ${item.year}` : '';
+      return `[${idx + 1}] ${title}${yr ? ` (${yr})` : ''}`;
+    });
+
+    const activeRanks =
+      params.hierarchyRanks && params.hierarchyRanks.length > 0
+        ? params.hierarchyRanks
+        : params.hierarchyRank
+          ? [params.hierarchyRank]
+          : [];
+    const focusedTypeNote =
+      activeRanks.length > 0
+        ? (() => {
+            const rankLabels: Record<number, string> = {
+              1: 'Undang-Undang (UU)',
+              2: 'Peraturan Pemerintah (PP)',
+              3: 'Peraturan Daerah (Perda)',
+              4: 'Peraturan Menteri Keuangan (PMK)',
+              5: 'Peraturan Gubernur (Pergub)',
+              6: 'Keputusan Gubernur (Kepgub)',
+              7: 'Keputusan Kepala Badan (Kepbapenda)',
+              8: 'Surat Edaran (SE)',
+              9: 'Instruksi Gubernur (Ingub)',
+            };
+            const lines = activeRanks.map((rank) => {
+              const label = rankLabels[rank] || 'jenis ini';
+              const found = catalog.type_counts.find((t) => t.label === label);
+              const count = found ? found.count : 0;
+              return `JUMLAH EKSAK ${label} aktif di basis data: ${count} dokumen.`;
+            });
+            return `\n${lines.join('\n')}`;
+          })()
+        : '';
+    const typeSummaryStr =
+      activeRanks.length === 0 && catalog.type_counts.length > 0
+        ? `\nRincian jenis peraturan aktif di basis data (${catalog.total_active} dokumen):\n` +
+          catalog.type_counts.map((t) => `- ${t.label} = ${t.count} dokumen`).join('\n')
+        : '';
+    const yearRangeLabel =
+      params.yearFrom || params.yearTo
+        ? params.yearFrom && params.yearTo && params.yearFrom === params.yearTo
+          ? `tahun ${params.yearFrom}`
+          : `rentang tahun ${params.yearFrom ?? ''}–${params.yearTo ?? ''}`
+        : null;
+    const scopeNote = yearRangeLabel
+      ? `JUMLAH EKSAK regulasi aktif ${params.domain} untuk ${yearRangeLabel}: ${catalog.filtered_count} dokumen ` +
+        `(dari total ${catalog.total_active} dokumen seluruh tahun ${catalog.year_min ?? '?'}–${catalog.year_max ?? '?'}). ` +
+        `Data berikut menampilkan ${catalog.items.length} regulasi untuk ${yearRangeLabel}.` +
+        focusedTypeNote
+      : `Cakupan basis data aktif ${params.domain}: ${catalog.total_active} dokumen (${catalog.year_min ?? '?'}–${catalog.year_max ?? '?'}). ` +
+        `Data berikut menampilkan ${catalog.items.length} contoh regulasi terbaru.` +
+        focusedTypeNote +
+        typeSummaryStr;
+
+    const userContent =
+      `${scopeNote}\n\n` +
+      `Data katalog regulasi terverifikasi:\n${catalogLines.join('\n')}\n\n` +
+      (structuredNotes.relationNotes.length > 0
+        ? `Catatan status perubahan/pencabutan:\n${structuredNotes.relationNotes.join('\n')}\n\n`
+        : '') +
+      `Pertanyaan pengguna: ${expandTaxAbbreviationsForLlm(params.query)}${params.noThinkSuffix}`;
+
+    this.writeEvent(res, { type: 'status', text: 'Menyusun daftar regulasi…' });
+
+    const release = await this.inferenceQueueService.acquire();
+    let rawAnswer = '';
+    let modelUsed = cfg.llmModel;
+    let llmMs = 0;
+    let firstTokenMs: number | null = null;
+    try {
+      const llmStart = Date.now();
+      const stream = this.llmClientService.streamChatCompletion(
+        [
+          {
+            role: 'system',
+            content: strategy.prompts.catalogSystemPrompt,
+          },
+          {
+            role: 'user',
+            content: userContent,
+          },
+        ],
+        abortSignal,
+        {
+          temperature: strategy.sampling.catalogTemperature,
+          maxTokens:
+            effectiveLimit > 5
+              ? Math.min(1400, effectiveLimit * 115)
+              : strategy.budget.catalogMaxTokens,
+          disableThinking: true,
+        },
+      );
+      while (true) {
+        const step = await stream.next();
+        if (step.done) {
+          modelUsed = step.value.model;
+          llmMs = step.value.totalMs;
+          break;
+        }
+        if (step.value.type === 'token') {
+          if (firstTokenMs === null) firstTokenMs = Date.now() - params.startedAt;
+          rawAnswer += step.value.content;
+          this.writeEvent(res, { type: 'token', delta: step.value.content });
+        }
+      }
+      if (llmMs === 0) llmMs = Date.now() - llmStart;
+    } finally {
+      release();
+    }
+
+    const { answer, references } = remapSequentialCitations(
+      rawAnswer.trim() || catalogLines.join('\n'),
+      catalogHits,
+    );
+    const durationMs = Date.now() - params.startedAt;
+    this.writeEvent(res, {
+      type: 'done',
+      answer,
+      references,
+      model_used: modelUsed,
+      response_source: 'document_catalog',
+      tema_pajak: params.domain,
+      mode_kapabilitas: params.mode,
+      retrieval_skipped: false,
+      route: 'document_catalog',
+      duration_ms: durationMs,
+      request_id: params.requestId,
+      turn_id: params.turnId,
+      llm_calls: params.routerMs > 0 ? 2 : 1,
+      timings: {
+        router_ms: params.routerMs,
+        sql_ms: catalog.sql_ms,
+        retrieval_ms: catalog.sql_ms,
+        generation_ms: llmMs,
+        first_token_ms: firstTokenMs,
+        total_ms: durationMs,
+      },
+      follow_ups: [],
+    });
+  }
+
+  private async streamSimpleRoute(
+    res: Response,
+    abortSignal: AbortSignal,
+    params: {
+      query: string;
+      domain: string;
+      mode: string;
+      noThinkSuffix: string;
+      startedAt: number;
+      requestId: string;
+      turnId: string;
+      routerMs: number;
+      route: 'account_handoff' | 'clarify' | 'reformat_previous';
+      systemPrompt: string;
+      userContent: string;
+      priorReferences?: AnswerReference[];
+      maxTokens?: number;
+    },
+  ): Promise<void> {
+    const cfg = loadAppConfig();
+    const strategy = getProfileStrategy(cfg.aiProfile);
+    this.writeEvent(res, { type: 'status', text: 'Menyusun balasan…' });
+
+    const release = await this.inferenceQueueService.acquire();
+    let rawAnswer = '';
+    let modelUsed = cfg.llmModel;
+    let llmMs = 0;
+    let firstTokenMs: number | null = null;
+    try {
+      const llmStart = Date.now();
+      const stream = this.llmClientService.streamChatCompletion(
+        [
+          { role: 'system', content: params.systemPrompt },
+          { role: 'user', content: `${params.userContent}${params.noThinkSuffix}` },
+        ],
+        abortSignal,
+        {
+          temperature: 0.25,
+          maxTokens: params.maxTokens ?? strategy.budget.socialMaxTokens,
+          disableThinking: true,
+        },
+      );
+      while (true) {
+        const step = await stream.next();
+        if (step.done) {
+          modelUsed = step.value.model;
+          llmMs = step.value.totalMs;
+          break;
+        }
+        if (step.value.type === 'token') {
+          if (firstTokenMs === null) firstTokenMs = Date.now() - params.startedAt;
+          rawAnswer += step.value.content;
+          this.writeEvent(res, { type: 'token', delta: step.value.content });
+        }
+      }
+      if (llmMs === 0) llmMs = Date.now() - llmStart;
+    } finally {
+      release();
+    }
+
+    const durationMs = Date.now() - params.startedAt;
+    const sanitizedPrior = sanitizeClientReferences(params.priorReferences);
+    const { answer: finalAnswer, references: finalReferences } =
+      params.route === 'reformat_previous'
+        ? filterAndRemapPriorReferences(rawAnswer, sanitizedPrior)
+        : { answer: rawAnswer.trim(), references: sanitizedPrior };
+    this.writeEvent(res, {
+      type: 'done',
+      answer: finalAnswer,
+      references: finalReferences,
+      model_used: modelUsed,
+      response_source: params.route,
+      tema_pajak: params.domain,
+      mode_kapabilitas: params.mode,
+      retrieval_skipped: true,
+      route: params.route,
+      duration_ms: durationMs,
+      request_id: params.requestId,
+      turn_id: params.turnId,
+      llm_calls: params.routerMs > 0 ? 2 : 1,
+      timings: {
+        router_ms: params.routerMs,
+        generation_ms: llmMs,
+        first_token_ms: firstTokenMs,
+        total_ms: durationMs,
+      },
+      follow_ups: [],
+    });
+  }
+
   private async streamSocialOrNavigation(
     res: Response,
     abortSignal: AbortSignal,
@@ -313,10 +772,14 @@ export class ChatService implements OnApplicationBootstrap {
       route: string;
       routerCalled: boolean;
       navigationTargets?: string[];
+      isRepair?: boolean;
+      clientTime?: ClientTimeInput;
     },
   ): Promise<void> {
     const cfg = loadAppConfig();
-    const budget = getProfileBudget(cfg.aiProfile);
+    const strategy = getProfileStrategy(cfg.aiProfile);
+    const budget = strategy.budget;
+    const localTime = getLocalTimeContext(params.clientTime);
     this.writeEvent(res, { type: 'status', text: 'Menyusun balasan…' });
 
     const navTargets = params.navigationTargets || [];
@@ -348,15 +811,41 @@ export class ChatService implements OnApplicationBootstrap {
       const hasPriorTurn =
         Array.isArray(params.history) &&
         params.history.some((h) => h && h.role === 'assistant' && h.content);
+      const userTimeGreetingMatch = params.query.match(
+        /\b(?:selamat\s+)?(pagi|siang|sore|malam)\b/i,
+      );
+      const userTimePhase = userTimeGreetingMatch?.[1]?.toLowerCase() ?? null;
+      const isTimeMismatch = Boolean(userTimePhase && userTimePhase !== localTime.phase);
+      const asksDataFreshness =
+        /\b(?:update|terupdate|terbaru|ter\s*lama|ter\s*lampau|paling\s+lama|sampai\s+tahun|tahun\s+berapa\s+sampai|cakupan|data(?:mu|base)|basis\s+data)\b/i.test(
+          params.query,
+        );
+      let dbCoverageFact = '';
+      if (asksDataFreshness) {
+        try {
+          const metaCat = await this.hybridSearchService.getDocumentCatalog(params.domain, {
+            limit: 1,
+          });
+          if (metaCat.total_active > 0 && metaCat.year_max) {
+            dbCoverageFact =
+              `FAKTA BASIS DATA AKTUAL: Basis data regulasi aktif ${params.domain} DKI Jakarta memuat ${metaCat.total_active} dokumen regulasi ` +
+              `(${metaCat.year_min ?? '?'}–${metaCat.year_max}), terupdate hingga tahun ${metaCat.year_max} (gunakan tahun ${metaCat.year_max}, bukan 2025). `;
+          }
+        } catch {
+          // Non-fatal fallback
+        }
+      }
       const socialPrompt =
-        `Peran Anda saat ini: asisten AI Jakarta SmartTax untuk ${themeLabel} di DKI Jakarta. ` +
-        'WAJIB balas 100% dalam bahasa Indonesia (DILARANG memakai kata bahasa Inggris seperti "Hi there"). ' +
-        'Tanggapi langsung inti pesan terbaru secara natural, hangat, dan singkat seperti staf layanan yang ramah—sesuaikan gaya bahasa dengan nada pengguna (santai bila pengguna menyapa santai, sopan/formal bila pengguna menyapa formal). ' +
-        (hasPriorTurn
-          ? 'Percakapan sudah berlangsung sebelumnya; DILARANG mengulang sapaan pembuka atau waktu ("Selamat pagi/siang/sore/Halo"), langsung tanggapi pesan terbaru pengguna secara singkat. '
-          : '') +
-        'DILARANG memanggil pengguna dengan sebutan "min" atau "admin" (Anda adalah asistennya, bukan pengguna), DILARANG mengaku "sedang sibuk", DILARANG memakai terjemahan harfiah yang janggal dalam bahasa Indonesia (untuk ucapan terima kasih cukup balas wajar dan hangat), dan DILARANG mengulang/menyalin pesan pengguna. ' +
-        SOCIAL_SYSTEM_BASE;
+        `${strategy.prompts.socialSystemBase} Fokus aktif: ${themeLabel}. ` +
+        dbCoverageFact +
+        (isTimeMismatch
+          ? `PERHATIAN WAKTU: Pengguna menyebut "${userTimePhase}", padahal waktu perangkat SEBENARNYA sekarang adalah pukul ${localTime.clockLabel} (${localTime.phase}). WAJIB koreksi dengan santai dan ramah bahwa sekarang sebenarnya masih ${localTime.phase} (${localTime.clockLabel}) — sapa balik "${localTime.greeting}" dan DILARANG membalas "Selamat ${userTimePhase}"! `
+          : hasPriorTurn && !userTimeGreetingMatch
+            ? `Percakapan sudah berjalan (${localTime.clockLabel} ${localTime.phase}): langsung tanggapi atau persilakan pengguna dengan hangat tanpa mengulang sapaan waktu (mis. "Silakan, mau tanya apa soal PBB-P2?"). `
+            : `Waktu perangkat nyata: ${localTime.clockLabel} (${localTime.phase}, sapaan tepat: "${localTime.greeting}"). Jika pengguna menyapa, balas ramah sesuai waktu ini; jika bertanya waktu sekarang, sebutkan pukul ${localTime.clockLabel} (${localTime.phase}). `) +
+        (params.isRepair
+          ? 'Pengguna sedang mengoreksi respons sebelumnya: minta maaf singkat 1 kalimat, lalu persilakan menyampaikan pertanyaan.'
+          : '');
       // Do NOT attach prior assistant messages or "Label: ..." wrappers to small 1.7B models
       // (prevents verbatim echoing and "Teresponsinya:" label leaks).
       messages = [
@@ -373,9 +862,8 @@ export class ChatService implements OnApplicationBootstrap {
 
     try {
       const llmStart = Date.now();
-      const budget = getProfileBudget(cfg.aiProfile);
       const stream = this.llmClientService.streamChatCompletion(messages, abortSignal, {
-        temperature: navTargets.length > 0 ? 0.2 : 0.35,
+        temperature: navTargets.length > 0 ? 0.2 : strategy.sampling.socialTemperature,
         maxTokens: budget.socialMaxTokens,
         disableThinking: true,
       });
@@ -458,8 +946,14 @@ export class ChatService implements OnApplicationBootstrap {
     const query = (req.message || '').trim();
     const domain = (req.tema_pajak || 'PBB-P2').trim() || 'PBB-P2';
     const mode = (req.mode_kapabilitas || 'konsultasi').trim() || 'konsultasi';
+    const clientTime: ClientTimeInput = {
+      localHour: req.client_local_hour,
+      localTime: req.client_local_time,
+      timeZone: req.client_timezone,
+    };
     const cfg = loadAppConfig();
-    const budget = getProfileBudget(cfg.aiProfile);
+    const strategy = getProfileStrategy(cfg.aiProfile);
+    const budget = strategy.budget;
     const noThinkSuffix =
       cfg.aiProfile === 'lite' && cfg.llmModel.toLowerCase().includes('qwen3')
         ? '\n/no_think'
@@ -574,6 +1068,7 @@ export class ChatService implements OnApplicationBootstrap {
           turnId,
           route: 'social_llm',
           routerCalled: false,
+          clientTime,
         });
         doneSent = true;
         res.end();
@@ -646,13 +1141,7 @@ export class ChatService implements OnApplicationBootstrap {
         const calcMessages: ChatMessage[] = [
           {
             role: 'system',
-            content:
-              'Anda adalah asisten Jakarta SmartTax untuk PBB-P2 DKI Jakarta yang ramah dan komunikatif. ' +
-              'Angka simulasi di bawah ini sudah dihitung eksak oleh kalkulator sistem. ' +
-              'Langsung jawab inti perhitungannya secara natural, luwes, dan mudah dipahami sesuai gaya pertanyaan pengguna ' +
-              '(DILARANG mengulang sapaan pembuka seperti "Halo", "Selamat pagi/siang/sore" atau memperkenalkan diri ulang "saya asisten Jakarta SmartTax..."). ' +
-              'Pastikan seluruh angka Rupiah dan persentase yang disebutkan persis sama dengan data sistem tanpa menghitung ulang atau mengubah angka, ' +
-              'dan sertakan catatan singkat bahwa ini adalah simulasi sementara tagihan resmi mengacu pada SPPT PBB-P2.',
+            content: strategy.prompts.calcSystemPrompt,
           },
           {
             role: 'user',
@@ -673,7 +1162,11 @@ export class ChatService implements OnApplicationBootstrap {
           const stream = this.llmClientService.streamChatCompletion(
             calcMessages,
             abortController.signal,
-            { temperature: 0.25, maxTokens: budget.calcMaxTokens, disableThinking: true },
+            {
+              temperature: strategy.sampling.calcTemperature,
+              maxTokens: budget.calcMaxTokens,
+              disableThinking: true,
+            },
           );
           while (true) {
             const step = await stream.next();
@@ -815,15 +1308,88 @@ export class ChatService implements OnApplicationBootstrap {
         return;
       }
 
-      // 4. Persis v1 source_free_reply (Semantic Router LLM) + guards
+      // 4. Intent & Query Understanding Router (5-Signal Universal Router on Lite; v1 Router on Original)
       const routerStart = Date.now();
       const otherTax = explicitOtherTax(query, domain);
       const mustGround = isMustGroundQuery(query, otherTax) || Boolean(detectedCalc);
 
+      // Fast pre-check BEFORE router: personal NOP / live account lookup (privacy & anti-hallucination boundary)
+      // MUST go directly to account_handoff so 1.7B never fabricates a taxpayer's debt/arrears.
+      const isPersonalAccountLookup =
+        /\b\d{2}\.\d{2}\.\d{3}\.\d{3}\.\d{3}[-.]\d{4}\.\d\b/.test(query) ||
+        /\b(?:cek|lihat|periksa)\s+(?:tunggakan|tagihan|status\s+(?:sppt|berkas|pengajuan))\s+(?:pbb(?:-?p2)?|sppt|nop|saya|aku|pribadi)\b/i.test(
+          query,
+        );
+      if (isPersonalAccountLookup && !detectedCalc) {
+        await this.streamSimpleRoute(res, abortController.signal, {
+          query,
+          domain,
+          mode,
+          noThinkSuffix,
+          startedAt: start,
+          requestId,
+          turnId,
+          routerMs: 0,
+          route: 'account_handoff',
+          systemPrompt: strategy.prompts.handoffSystemPrompt,
+          userContent: query,
+          maxTokens: 320,
+        });
+        doneSent = true;
+        res.end();
+        return;
+      }
+
+      // Fast pre-check BEFORE router: pure time-of-day questions or user scolding with zero tax signal
+      // bypass both the router and RAG (saves a full 1.7B CPU inference call + prevents false RAG hits).
+      const isPureTimeOrScold =
+        !detectedCalc &&
+        !otherTax &&
+        !hasRequestedDocument(query) &&
+        !TAX_DOMAIN_SIGNAL_RE.test(query) &&
+        /\b(?:pagi|siang|sore|malam|jam\s+berapa|waktu\s+sekarang|ngaco|ngawur|salah\s+paham|kok\s+salah|bukan\s+itu|gagal\s+paham)\b/i.test(
+          query,
+        );
+      if (isPureTimeOrScold) {
+        const isScold =
+          /\b(?:ngaco|ngawur|salah\s+paham|kok\s+salah|bukan\s+itu|gagal\s+paham)\b/i.test(
+            query,
+          );
+        await this.streamSocialOrNavigation(res, abortController.signal, {
+          query,
+          history: req.history,
+          domain,
+          mode,
+          noThinkSuffix,
+          startedAt: start,
+          requestId,
+          turnId,
+          route: isScold ? 'social_t3_repair' : 'social_time_check',
+          routerCalled: false,
+          isRepair: isScold,
+          clientTime,
+        });
+        doneSent = true;
+        res.end();
+        return;
+      }
+
       let semantic: SemanticDecision | null = null;
+      let universalDecision: UniversalRouterDecision | null = null;
       let routerCalled = false;
 
-      if (!mustGround && !otherTax) {
+      if (strategy.router.enableUniversalRouter && !detectedCalc && !otherTax) {
+        routerCalled = true;
+        universalDecision = await this.runUniversalRouter(
+          query,
+          req.history,
+          domain,
+          noThinkSuffix,
+          clientTime,
+        );
+      }
+
+      if (!universalDecision && !mustGround && !otherTax) {
         routerCalled = true;
         semantic = await this.runV1SemanticRouter(
           query,
@@ -833,6 +1399,212 @@ export class ChatService implements OnApplicationBootstrap {
         );
       }
       const routerMs = Date.now() - routerStart;
+
+      // 4a. Universal 5-Signal Router dispatch (active on Lite profile)
+      if (universalDecision) {
+        const hasSpecificDocRef =
+          hasRequestedDocument(query) ||
+          Boolean(extractNumberYearPair(query)) ||
+          Boolean(extractKindAndNumberWithoutYear(query));
+        // Evaluate discourse_act === 'reformat_previous' BEFORE tool_route branches
+        // so short reformat prompts (e.g. "ringkas dong") are never hijacked by clarify,
+        // BUT never hijack when the user explicitly names a regulation (e.g. "Ringkas Pergub 17 Tahun 2024").
+        if (
+          universalDecision.discourse_act === 'reformat_previous' &&
+          !hasSpecificDocRef &&
+          Array.isArray(req.history)
+        ) {
+          const lastAssistant = [...req.history]
+            .reverse()
+            .find((h) => h && h.role === 'assistant' && h.content);
+          if (lastAssistant) {
+            await this.streamSimpleRoute(res, abortController.signal, {
+              query,
+              domain,
+              mode,
+              noThinkSuffix,
+              startedAt: start,
+              requestId,
+              turnId,
+              routerMs,
+              route: 'reformat_previous',
+              systemPrompt: strategy.prompts.reformatSystemPrompt,
+              userContent:
+                `Jawaban sebelumnya:\n${String(lastAssistant.content).slice(0, 2600)}\n\n` +
+                `Permintaan ubah format/gaya pengguna: ${query}`,
+              priorReferences: lastAssistant.references ?? [],
+              maxTokens: strategy.budget.ragMaxTokens,
+            });
+            doneSent = true;
+            res.end();
+            return;
+          }
+        }
+
+        const isSubstantiveFactCheck =
+          /%|\b(?:bener\s+ga|benar\s+(?:tidak|nggak|gak)|hoax|hoaks|otomatis\s+bebas|tanpa\s+syarat|miliar|milyar|juta|persen)\b/i.test(
+            query,
+          );
+        const isRegisterObjectService =
+          /\b(?:daftar|mendaftar(?:kan)?|pendaftaran)\s+(?:objek|pbb(?:-?p2)?\s+baru|sppt|wajib\s+pajak)\b/i.test(
+            query,
+          );
+        const canUseCatalog =
+          !hasSpecificDocRef &&
+          !isSubstantiveFactCheck &&
+          !isRegisterObjectService &&
+          (universalDecision.requested_limit !== null ||
+            /\b(?:regulasi|peraturan|aturan|kebijakan|daftar\s+(?:regulasi|peraturan|aturan|dokumen|kebijakan)|list|terbaru|apa\s+saja|apa\s+aja|tahun\s+20\d{2}|jenis|pergub|perda|kepgub|pmk|pp|uu|kepbapenda|ingub|instruksi\s+gubernur|surat\s+edaran|berapa\s+banyak|ada\s+berapa|ada\s+brp|punya\s+berapa|jumlah\s+(?:dokumen|regulasi|peraturan)|database|basis\s+data)\b/i.test(
+              query,
+            ));
+        if (universalDecision.tool_route === 'document_catalog' && !canUseCatalog) {
+          universalDecision.tool_route =
+            hasSpecificDocRef || isSubstantiveFactCheck || TAX_DOMAIN_SIGNAL_RE.test(query)
+              ? 'passage_rag'
+              : 'social_or_meta';
+        }
+
+        if (universalDecision.tool_route === 'document_catalog') {
+          const countMatch = query.match(
+            /\b(\d{1,2})\s*(?:regulasi|peraturan|aturan|poin|buah|lagi|aja|deh)\b|\b(?:sebut(?:in|kan)|tampil(?:in|kan)|kasih|minta|mau)\s+(?:aja\s+)?(\d{1,2})\b/i,
+          );
+          const parsedCount = countMatch ? Number(countMatch[1] || countMatch[2]) : null;
+          const fallbackLimit =
+            parsedCount && parsedCount >= 1 && parsedCount <= 15 ? parsedCount : null;
+          // If user asks specifically about ONE regulation type (e.g. "ada berapa banyak PMK"),
+          // filter catalog items to that type while keeping the full type_counts summary.
+          const typeMatchers: Array<[number, RegExp]> = [
+            [1, /\b(?:undang[- ]undang|\buu\b)/i],
+            [2, /\b(?:peraturan\s+pemerintah|\bpp\b)/i],
+            [3, /\b(?:peraturan\s+daerah|perda)\b/i],
+            [4, /\b(?:peraturan\s+menteri(?:\s+keuangan)?|pmk)\b/i],
+            [5, /\b(?:peraturan\s+gubernur|pergub)\b/i],
+            [6, /\b(?:keputusan\s+gubernur|kepgub)\b/i],
+            [7, /\b(?:keputusan\s+kepala\s+badan|kepbapenda|kepkaban)\b/i],
+            [8, /\b(?:surat\s+edaran|\bse\b)\b/i],
+            [9, /\b(?:instruksi\s+gubernur|ingub)\b/i],
+          ];
+          const matchedRanks = typeMatchers
+            .filter(([, re]) => re.test(query))
+            .map(([rank]) => rank);
+          const filteredRanks =
+            matchedRanks.length >= 1 &&
+            matchedRanks.length <= 3 &&
+            !/\b(?:doang|saja\s+kah|apa\s+aja|apa\s+saja)\b/i.test(query)
+              ? matchedRanks
+              : null;
+          await this.streamDocumentCatalog(res, abortController.signal, {
+            query,
+            domain,
+            mode,
+            noThinkSuffix,
+            startedAt: start,
+            requestId,
+            turnId,
+            routerMs,
+            yearFrom: universalDecision.year_from,
+            yearTo: universalDecision.year_to,
+            requestedLimit: universalDecision.requested_limit ?? fallbackLimit,
+            hierarchyRank: filteredRanks?.length === 1 ? filteredRanks[0] : null,
+            hierarchyRanks: filteredRanks,
+          });
+          doneSent = true;
+          res.end();
+          return;
+        }
+
+        if (universalDecision.tool_route === 'account_handoff') {
+          await this.streamSimpleRoute(res, abortController.signal, {
+            query,
+            domain,
+            mode,
+            noThinkSuffix,
+            startedAt: start,
+            requestId,
+            turnId,
+            routerMs,
+            route: 'account_handoff',
+            systemPrompt: strategy.prompts.handoffSystemPrompt,
+            userContent: query,
+            maxTokens: 320,
+          });
+          doneSent = true;
+          res.end();
+          return;
+        }
+
+        if (
+          universalDecision.tool_route === 'clarify' &&
+          !hasRequestedDocument(query) &&
+          query.trim().length <= 45
+        ) {
+          const hint = universalDecision.clarification_hint
+            ? `\nCatatan arah klarifikasi: ${universalDecision.clarification_hint}`
+            : '';
+          await this.streamSimpleRoute(res, abortController.signal, {
+            query,
+            domain,
+            mode,
+            noThinkSuffix,
+            startedAt: start,
+            requestId,
+            turnId,
+            routerMs,
+            route: 'clarify',
+            systemPrompt: strategy.prompts.clarifySystemPrompt,
+            userContent: `Pesan pengguna: "${query}"${hint}`,
+            maxTokens: 180,
+          });
+          doneSent = true;
+          res.end();
+          return;
+        }
+
+        const prevUserHasTaxContext =
+          Array.isArray(req.history) &&
+          req.history.some(
+            (h) =>
+              h?.role === 'user' &&
+              h.content &&
+              String(h.content).trim() !== query &&
+              TAX_DOMAIN_SIGNAL_RE.test(String(h.content)),
+          );
+        const isPureNonTaxOffTopic =
+          universalDecision.tool_route === 'passage_rag' &&
+          !hasSpecificDocRef &&
+          !TAX_DOMAIN_SIGNAL_RE.test(query) &&
+          !REUSE_FOLLOWUP_RE.test(query) &&
+          !CONTEXTUAL_TURN_RE.test(query) &&
+          !prevUserHasTaxContext;
+
+        if (
+          (universalDecision.tool_route === 'social_or_meta' &&
+            !hasRequestedDocument(query) &&
+            !(isSubstantiveFactCheck && TAX_DOMAIN_SIGNAL_RE.test(query))) ||
+          isPureNonTaxOffTopic
+        ) {
+          await this.streamSocialOrNavigation(res, abortController.signal, {
+            query,
+            history: req.history,
+            domain,
+            mode,
+            noThinkSuffix,
+            startedAt: start,
+            requestId,
+            turnId,
+            route:
+              universalDecision.discourse_act === 'repair'
+                ? 'social_t3_repair'
+                : 'universal_social',
+            routerCalled,
+            isRepair: universalDecision.discourse_act === 'repair',
+            clientTime,
+          });
+          doneSent = true;
+          res.end();
+          return;
+        }
+      }
 
       const navigationTargets =
         semantic && semantic.action === 'navigate'
@@ -876,6 +1648,7 @@ export class ChatService implements OnApplicationBootstrap {
           turnId,
           route: 'semantic_conversation_recovery',
           routerCalled,
+          clientTime,
         });
         doneSent = true;
         res.end();
@@ -894,6 +1667,9 @@ export class ChatService implements OnApplicationBootstrap {
       const priorHits = this.extractPriorEvidenceHits(req.history);
       const isReuseFollowup = REUSE_FOLLOWUP_RE.test(query) && !hasRequestedDocument(query);
       const canReuseEvidence = isReuseFollowup && priorHits.length > 0;
+      const latestPrevUserText = (Array.isArray(req.history) ? [...req.history].reverse() : []).find(
+        (h) => h?.role === 'user' && h.content && String(h.content).trim() !== query,
+      )?.content;
 
       let hits: SearchHit[] = [];
       let missingRequestedDoc: string | null = null;
@@ -907,10 +1683,47 @@ export class ChatService implements OnApplicationBootstrap {
         evidenceReused = true;
       } else {
         this.writeEvent(res, { type: 'status', text: 'Mencari sumber…' });
-        let retrievalQuery = query;
+        // Never let a small 1.7B router's clean_query overwrite an already-valid regulation name
+        // OR inject a hallucinated regulation number (e.g. copied from a few-shot example).
+        const safeCleanQuery =
+          universalDecision?.clean_query &&
+          universalDecision.clean_query.length >= 4 &&
+          !hasInventedRouterNumber(
+            universalDecision.clean_query,
+            query,
+            latestPrevUserText ? String(latestPrevUserText) : undefined,
+          )
+            ? universalDecision.clean_query
+            : null;
+        // Preserve original exemption / historical-year signals if small 1.7B router dropped them in clean_query
+        const origHasExemptionSignal =
+          /\b(?:pembebasan\b|keringanan\b|pengurangan\b|bebas\s+(?:pbb\b|100%|pajak\b|pokok\b))/i.test(
+            query,
+          );
+        const origHasHistoricalYear = /\b20(?:1\d|2[0-3])\b/.test(query);
+        const cleanDroppedKeySignal =
+          Boolean(safeCleanQuery) &&
+          ((origHasExemptionSignal &&
+            !/\b(?:pembebasan\b|keringanan\b|pengurangan\b|bebas\s+(?:pbb\b|100%|pajak\b|pokok\b))/i.test(
+              safeCleanQuery!,
+            )) ||
+            (origHasHistoricalYear && !/\b20(?:1\d|2[0-3])\b/.test(safeCleanQuery!)));
+        let retrievalQuery =
+          !hasRequestedDocument(query) && safeCleanQuery && !cleanDroppedKeySignal
+            ? safeCleanQuery
+            : query;
         const isShortContextual =
-          CONTEXTUAL_TURN_RE.test(query) && query.trim().length < 75;
-        if ((isShortContextual || isReuseFollowup) && Array.isArray(req.history)) {
+          (CONTEXTUAL_TURN_RE.test(query) ||
+            universalDecision?.discourse_act === 'followup' ||
+            /\b(?:jelas(?:in|kan)\s+lebih|lebih\s+(?:detail|lanjut|jelas)|detailnya)\b/i.test(
+              query,
+            )) &&
+          query.trim().length < 75;
+        if (
+          (isShortContextual || isReuseFollowup) &&
+          !hasRequestedDocument(retrievalQuery) &&
+          Array.isArray(req.history)
+        ) {
           const prevUser = [...req.history]
             .reverse()
             .find((h) => h?.role === 'user' && h.content && !REUSE_FOLLOWUP_RE.test(String(h.content)))?.content;
@@ -943,6 +1756,11 @@ export class ChatService implements OnApplicationBootstrap {
         hits = searchResult.hits;
         missingRequestedDoc = searchResult.missing_requested_doc;
         retrievalTimings = searchResult.timings_ms;
+        // If a contextual follow-up ("jelasin lebih dong") yields 0 hits, reuse prior verified hits
+        if (hits.length === 0 && isShortContextual && priorHits.length > 0 && !missingRequestedDoc) {
+          hits = priorHits;
+          evidenceReused = true;
+        }
       }
 
       // 6. Persis v1 lines 841-857: insufficient_evidence bila tidak ada potongan lolos rerank
@@ -962,7 +1780,7 @@ export class ChatService implements OnApplicationBootstrap {
                   `Anda adalah asisten Jakarta SmartTax untuk kategori ${domain} DKI Jakarta. ` +
                   'Pencarian pada basis regulasi TIDAK menemukan kutipan yang cukup relevan untuk menjawab pertanyaan pengguna. ' +
                   'ATURAN MUTLAK: DILARANG menjawab, menebak, atau mengarang angka/aturan hukum apa pun (seperti "NJOP 0" atau persentase/tarif tertentu). ' +
-                  'Cukup sampaikan dengan singkat, sopan, dan alami dalam 1-2 kalimat bahasa Indonesia bahwa ketentuan spesifik tersebut belum ditemukan pada dokumen regulasi yang tersedia di sistem saat ini, lalu persilakan pengguna memperjelas pertanyaan atau merujuk kanal resmi Bapenda DKI Jakarta.',
+                  'Cukup sampaikan dengan singkat, sopan, dan alami dalam 1-2 kalimat bahasa Indonesia bahwa ketentuan spesifik tersebut belum ditemukan pada dokumen regulasi yang tersedia di sistem saat ini, lalu akhiri dengan kalimat langsung kepada pengguna (mis. "Silakan perjelas pertanyaan Anda atau rujuk kanal resmi Bapenda DKI Jakarta.").',
               },
               {
                 role: 'user',
@@ -1035,7 +1853,7 @@ export class ChatService implements OnApplicationBootstrap {
       const contextHits = missingRequestedDoc ? hits.slice(0, 2) : hits;
       const structuredContext = contextHits.map((h, idx) => ({
         referensi: `[${idx + 1}]`,
-        dokumen: h.title,
+        dokumen: this.formatReadableDocTitle(h.title),
         ...(h.legal_path ? { lokasi: h.legal_path } : {}),
         isi: normalizeOcrForDisplay(h.content),
       }));
@@ -1071,6 +1889,11 @@ export class ChatService implements OnApplicationBootstrap {
       if (structuredNotes.promptBlock) {
         userBody += structuredNotes.promptBlock;
       }
+      const liteGroundingNote =
+        cfg.aiProfile === 'lite' ? buildLiteGroundingNote(query, contextHits) : '';
+      if (liteGroundingNote) {
+        userBody += liteGroundingNote;
+      }
       if (missingRequestedDoc) {
         userBody +=
           `PENTING: Dokumen "${missingRequestedDoc}" TIDAK ADA dalam daftar kutipan di atas. ` +
@@ -1080,6 +1903,11 @@ export class ChatService implements OnApplicationBootstrap {
       userBody += `${query}${noThinkSuffix}`;
 
       const systemPrefixes: string[] = [];
+      if (liteGroundingNote) {
+        systemPrefixes.push(
+          `KESIMPULAN WAJIB DARI KUTIPAN (DILARANG MEMBANTAH): ${liteGroundingNote.trim()}`,
+        );
+      }
       if (missingRequestedDoc) {
         systemPrefixes.push(
           `ATURAN PERTAMA WAJIB: Dokumen "${missingRequestedDoc}" BELUM TERSEDIA di database sistem. ` +
@@ -1098,10 +1926,25 @@ export class ChatService implements OnApplicationBootstrap {
           'ATURAN CATATAN LAYANAN/FORMULIR: Gunakan juga informasi prosedur layanan dan referensi formulir resmi pada blok catatan pendukung bila relevan untuk melengkapi jawaban secara natural (tanpa menyebut istilah internal sistem).',
         );
       }
+      if (universalDecision?.has_presupposition) {
+        systemPrefixes.push(
+          'VERIFIKASI ASUMSI PENGGUNA: Pengguna membawa asumsi atau pertanyaan menggiring. Periksa dulu syarat dan pengecualian di kutipan; jika asumsi pengguna keliru atau tidak mutlak, koreksi secara lugas dan sopan sebelum menjelaskan ketentuannya.',
+        );
+      }
+      if (universalDecision?.style === 'table') {
+        systemPrefixes.push(
+          'FORMAT OUTPUT: Pengguna menginginkan penyajian dalam bentuk tabel Markdown yang ringkas dan mudah dibandingkan.',
+        );
+      } else if (universalDecision?.style === 'layman') {
+        systemPrefixes.push(
+          'GAYA BAHASA: Jelaskan dengan bahasa sehari-hari yang sederhana dan mudah dipahami orang awam tanpa mengubah akurasi hukum.',
+        );
+      }
+      const baseRagPrompt = strategy.prompts.ragSystemPrompt;
       const systemPrompt =
         systemPrefixes.length > 0
-          ? `${systemPrefixes.join('\n\n')}\n\n${COMPACT_RAG_SYSTEM_PROMPT}`
-          : COMPACT_RAG_SYSTEM_PROMPT;
+          ? `${systemPrefixes.join('\n\n')}\n\n${baseRagPrompt}`
+          : baseRagPrompt;
 
       const messages: ChatMessage[] = [
         { role: 'system', content: systemPrompt },
@@ -1142,7 +1985,7 @@ export class ChatService implements OnApplicationBootstrap {
         const stream = this.llmClientService.streamChatCompletion(
           messages,
           abortController.signal,
-          { temperature: 0.2, maxTokens: budget.ragMaxTokens },
+          { temperature: strategy.sampling.ragTemperature, maxTokens: budget.ragMaxTokens },
         );
         while (true) {
           const step = await stream.next();
