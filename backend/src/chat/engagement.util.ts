@@ -2,6 +2,8 @@
  * 1-to-1 port of v1 Lite engagement.py + tax_navigation.py.
  */
 
+import { normalizeLegalQuery } from '../retrieval/legal-parser';
+
 export const TAX_CODES = new Set(['PBB-P2', 'PBJT', 'BPHTB', 'REKLAME', 'PAT']);
 
 export const TAX_THEME_NAMES: Record<string, string> = {
@@ -106,7 +108,7 @@ const DOC_REF_RE =
   /\b(?:(?:uu|undang[ -]undang)\s+hkpd|(?:peraturan\s+daerah|peraturan\s+gubernur|keputusan\s+gubernur|keputusan\s+kepala\s+(?:badan\s+pendapatan\s+daerah|bapenda|badan)|kepkaban|peraturan\s+menteri\s+keuangan|peraturan\s+pemerintah|undang[ -]undang|perda|pergub|kepgub|kepbapenda|pmk|pp|uu)(?:\s+(?:provinsi\s+)?dki(?:\s+jakarta)?)?\s+(?:no\.?|nomor)?\s*\d+\s*(?:\/|tahun\s+)\d{4})\b/i;
 
 export function hasRequestedDocument(query: string): boolean {
-  return DOC_REF_RE.test(query || '');
+  return DOC_REF_RE.test(normalizeLegalQuery(query || ''));
 }
 
 /** Exact port of ollama_service.py lines 692-702 (is_opening_intent & factual_cue). */
