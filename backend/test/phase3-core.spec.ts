@@ -17,7 +17,7 @@ import {
   requestedPasals,
   stripDocumentFilter,
 } from '../src/retrieval/legal-parser';
-import { SearchHit } from '../src/retrieval/hybrid-search.service';
+import { computeTitleTopicOverlap, SearchHit } from '../src/retrieval/hybrid-search.service';
 
 describe('CalculatorService (decimal.js)', () => {
   const calc = new CalculatorService();
@@ -254,5 +254,32 @@ describe('v1 Full RAG Parity (Auto-Calc, Split Comparison, Missing Doc)', () => 
     expect(expandTaxQuery('Berapa perbedaan persentase NJKP rumah tinggal dan ruko?').toLowerCase()).toContain('pergub 17 tahun 2024');
     expect(expandTaxQuery('Kalau kelebihan bayar PBB uangnya bisa balik ga?').toLowerCase()).toContain('pengembalian kelebihan pembayaran');
     expect(expandTaxQuery('Gimana cara ngajuin keberatan SPPT ke Bapenda?').toLowerCase()).toContain('pergub 115 tahun 2017');
+  });
+
+  it('universally aligns distinctive query topic terms with regulation titles while ignoring generic stopwords', () => {
+    expect(
+      computeTitleTopicOverlap(
+        'ada berapa dokumen syarat untuk mengajukan keberatan PBB-P2?',
+        'PERATURAN GUBERNUR Nomor 115 Tahun 2017 - KEBERATAN PAJAK DAERAH',
+      ),
+    ).toBe(1);
+    expect(
+      computeTitleTopicOverlap(
+        'ada berapa dokumen syarat untuk mengajukan keberatan PBB-P2?',
+        'KEPUTUSAN GUBERNUR Nomor 857 Tahun 2025 - KRITERIA PEMBERIAN PENGURANGAN DAN PEMBEBASAN POKOK PAJAK BUMI DAN BANGUNAN',
+      ),
+    ).toBe(0);
+    expect(
+      computeTitleTopicOverlap(
+        'bagaimana tata cara pemeriksaan dan penagihan pajak daerah?',
+        'PERATURAN MENTERI KEUANGAN Nomor 7 Tahun 2025 - PEDOMAN PEMERIKSAAN DAN PENAGIHAN PAJAK DAERAH',
+      ),
+    ).toBe(2);
+    expect(
+      computeTitleTopicOverlap(
+        'apa syarat dokumen pajak bumi dan bangunan DKI Jakarta?',
+        'PERATURAN DAERAH Nomor 1 Tahun 2024 - PAJAK DAERAH DAN RETRIBUSI DAERAH',
+      ),
+    ).toBe(0);
   });
 });
