@@ -282,4 +282,18 @@ describe('v1 Full RAG Parity (Auto-Calc, Split Comparison, Missing Doc)', () => 
       ),
     ).toBe(0);
   });
+
+  it('does not hijack multi-asset exemption policy questions into single-object PBB calculation', () => {
+    const multiAssetPolicy = calc.tryExtractAndCalculate(
+      'Saya punya 2 aset: rumah NJOP 1,9 miliar dan tanah kosong NJOP 3 miliar. Mana yang bebas pokok PBB 100% dan mana yang kena 40%/60%?',
+    );
+    expect(multiAssetPolicy).toBeNull();
+
+    // Explicit single-object calculation still works normally
+    const explicitSingle = calc.tryExtractAndCalculate(
+      'Simulasiin PBB rumah tinggal NJOP 2,5 miliar di Jakarta',
+    );
+    expect(explicitSingle).not.toBeNull();
+    expect(explicitSingle!.result.pokok).toBe('4880000');
+  });
 });

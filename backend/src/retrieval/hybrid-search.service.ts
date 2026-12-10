@@ -934,6 +934,16 @@ export class HybridSearchService implements OnApplicationBootstrap {
     if (asksRepealStatus) {
       const pair = extractNumberYearPair(query);
       if (pair) {
+        const queryRank =
+          /\b(?:uu|undang-?undang)\b/i.test(query)
+            ? 5
+            : /\b(?:pp|peraturan\s+pemerintah)\b/i.test(query)
+              ? 4
+              : /\b(?:perda|peraturan\s+daerah|pmk|peraturan\s+menteri)\b/i.test(query)
+                ? 3
+                : /\b(?:pergub|peraturan\s+gubernur)\b/i.test(query)
+                  ? 2
+                  : 1;
         const repealRes = await this.pool.query<RawRow>(
           `SELECT
             c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
@@ -946,18 +956,58 @@ export class HybridSearchService implements OnApplicationBootstrap {
              AND d.theme_code = $1
              AND d.title !~* $2
              AND c.content ~* $2
+             AND (
+               CASE
+                 WHEN d.title ~* '^(undang-?undang|uu\\b)' THEN 5
+                 WHEN d.title ~* '^(peraturan\\s+pemerintah|pp\\b)' THEN 4
+                 WHEN d.title ~* '^(peraturan\\s+daerah|perda\\b|peraturan\\s+menteri|pmk\\b)' THEN 3
+                 WHEN d.title ~* '^(peraturan\\s+gubernur|pergub\\b)' THEN 2
+                 ELSE 1
+               END
+             ) >= $3
            ORDER BY
              CASE WHEN c.content ~* '(dicabut|tidak berlaku)' THEN 0 ELSE 1 END,
+             CASE WHEN COALESCE(c.legal_path, '') ~* 'pasal\\s+(?:1[0-2]\\d|penutup)' THEN 0 ELSE 1 END,
              COALESCE((regexp_match(d.title, 'Tahun\\s+(\\d{4})', 'i'))[1]::int, 0) DESC,
              c.chunk_index ASC
            LIMIT 3`,
-          [domain, `Nomor\\s+${pair.num}\\s+Tahun\\s+${pair.year}`],
+          [domain, `Nomor\\s+${pair.num}\\s+Tahun\\s+${pair.year}`, queryRank],
         );
         repealRes.rows.forEach((r, idx) => {
           const h = upsert(r);
           repealEvidenceIds.add(h.chunk_id);
-          h.scores.final += 1.4 / (rrfK + idx + 1);
+          h.scores.final += 1.5 / (rrfK + idx + 1);
         });
+        // If the matched repeal article splits across adjacent chunks (e.g. list of revoked
+        // regulations in chunk N and "dicabut dan dinyatakan tidak berlaku" in chunk N+1),
+        // fetch chunk N+1 so the LLM has the explicit revocation clause.
+        const splitTop = repealRes.rows.find(
+          (r) => !/(?:dicabut|tidak\s+berlaku)/i.test(r.content) && r.chunk_index !== undefined,
+        );
+        if (splitTop) {
+          const contRes = await this.pool.query<RawRow>(
+            `SELECT
+              c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+              c.page_number, c.legal_path, c.content,
+              d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+              1.0::float AS score
+             FROM document_chunks c
+             JOIN documents d ON d.id = c.document_id
+             WHERE d.id = $1 AND c.chunk_index = $2
+               AND c.content ~* '(dicabut|tidak berlaku)'
+             LIMIT 1`,
+            [splitTop.document_id, splitTop.chunk_index + 1],
+          );
+          contRes.rows.forEach((r) => {
+            // Stitch chunk N+1 directly onto chunk N so the full revocation clause
+            // (list of revoked regulations + "dicabut dan dinyatakan tidak berlaku")
+            // stays in one contiguous, properly ordered citation instead of two out-of-order hits.
+            const parentHit = map.get(splitTop.chunk_id);
+            if (parentHit && !parentHit.content.includes(r.content.slice(0, 40))) {
+              parentHit.content = `${parentHit.content.trim()}\n${r.content.trim()}`;
+            }
+          });
+        }
       }
     }
 

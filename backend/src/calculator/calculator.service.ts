@@ -131,10 +131,30 @@ export class CalculatorService {
    */
   tryExtractAndCalculate(query: string): DetectedCalculation | null {
     if (
-      !/\b(?:hitung(?:in|kan)?|itung(?:in|kan)?|simulasi(?:kan)?|kalkulasi|estimasi|berapa\s+(?:pbb|pajak|denda|tagihan)|pokok\s+pbb)\b/i.test(
+      !/\b(?:hitung(?:in|kan)?|itung(?:in|kan)?|simulasi(?:in|kan)?|kalkulasi|estimasi|berapa\s+(?:pbb|pajak|denda|tagihan)|pokok\s+pbb)\b/i.test(
         query,
       )
     ) {
+      return null;
+    }
+
+    // Do not hijack multi-asset policy/eligibility comparison questions
+    // (e.g. "punya 2 aset rumah 1,9M dan tanah kosong 3M, mana yang bebas pokok PBB 100% dan mana 40%/60%?")
+    // into a single-object Rupiah calculator unless the user explicitly asks to calculate a Rupiah amount.
+    const explicitCalcVerb =
+      /\b(?:hitung(?:in|kan)?|itung(?:in|kan)?|simulasi(?:in|kan)?|kalkulasi|estimasi|berapa\s+(?:rupiah|bayar|tagihan|denda|pbb\s+yang\s+harus\s+dibayar))\b/i.test(
+        query,
+      );
+    const amountMentions = Array.from(
+      query.matchAll(/\b\d+(?:[.,]\d+)?\s*(?:miliar|milyar|m\b|juta|jt\b)/gi),
+    );
+    const isMultiAssetOrPolicyQuestion =
+      amountMentions.length >= 2 ||
+      /\b(?:2|dua|beberapa|lebih\s+dari\s+satu)\s+(?:aset|objek|rumah|properti)\b/i.test(query) ||
+      /(?:\b(?:mana\s+yang|yang\s+mana|apakah\s+(?:masih\s+)?(?:bebas|kena))\b|\b40\s*%\s*(?:atau|\/)\s*60\s*%)/i.test(
+        query,
+      );
+    if (isMultiAssetOrPolicyQuestion && !explicitCalcVerb) {
       return null;
     }
 

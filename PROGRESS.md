@@ -1,17 +1,18 @@
 # Progress — Jakarta SmartTax AI Assistant v2.0
 
 ## 📍 LAST STATE
-- **Diperbarui:** 2026-12-10 14:55 WIB (Anti-Gravity Gemini)
-- **Fokus:** Penyelesaian merge conflict `origin/main` (sudah berisi PR #1 `original @ 116ec23`, `~9,2/10`) ke branch `lite` (`c04bc59`, `~8,1/10` pada uji skenario panjang 13 turn) agar seluruh perbaikan universal `Original` dan `Lite` menyatu bersih dan PR `lite → main` di GitHub siap di-merge tanpa konflik.
-- **Branch & Repo:** `D:\jakarta-smarttax-ai-assistant-v2` (branch `lite`, tracking `origin/lite`; `origin/main` sudah berisi `original @ 116ec23`).
+- **Diperbarui:** 2026-12-10 16:21 WIB (Anti-Gravity Gemini)
+- **Fokus:** Uji skenario panjang 12 turn pada **`Original` (`Gemma 4 E4B` GPU)** lulus **12/12 (`~9,5/10`)** + penyusunan PRD Harian 10 Desember 2026 (`docs/PRD_Laporan_Progres_dan_Evidence_JST_2026-12-10.md` & `.docx`). Seluruh perbaikan `Original` (`calculator.service.ts`, `hybrid-search.service.ts`, `phase3-core.spec.ts`) di branch `original` telah **`APPROVED`** oleh `jst-principal-advisor` dan siap commit/push.
+- **Branch & Repo:** `D:\jakarta-smarttax-ai-assistant-v2` (branch `original`, HEAD `9c7c717` yang sudah memuat PR #1 `original` & PR #2 `lite`; perubahan lokal terverifikasi di `calculator.service.ts`, `hybrid-search.service.ts`, `phase3-core.spec.ts`, `PROGRESS.md` siap di-commit).
 - **Arsitektur v2.0 (dinyalakan/dimatikan manual oleh user):**
   - PostgreSQL 16 + `pgvector` (`jst-v2-postgres`, port `5432`) + **`122` dokumen aktif (`0` superseded) / `1.742 / 1.742` chunk ter-embed (`100%`)** + `km_structured_artifacts` (`44` legal_relations, `57` rules, `6` services, `4` forms, `2` table_csv + `1` tables_index).
-  - Dual-profile `llama-server` (`:8080/v1`) + NestJS 11 (`:8020`) + Next.js 15 (`:3002`).
-- **Validasi Terkini (2026-12-10 14:55 WIB):**
-  - Backend `nest build`: **0 error**; Vitest: **46/46 lulus** (`7/7` file uji); `git diff --check`: **bersih**.
+  - Dual-profile `llama-server` (`:8080/v1`, `gemma-4-e4b-it` GPU) + NestJS 11 (`:8020`, `profile: original`) + Next.js 15 (`:3002`).
+- **Validasi Terkini (2026-12-10 16:21 WIB):**
+  - Backend `nest build`: **0 error**; Vitest: **47/47 lulus** (`7/7` file uji, `1,09 dtk`); Review `jst-principal-advisor`: **`APPROVED`**.
+  - PRD Harian: `docs/PRD_Laporan_Progres_dan_Evidence_JST_2026-12-10.md` & `.docx`.
 - **Next Step:**
-  1. User dapat langsung menekan tombol **Merge Pull Request (`lite → main`)** di GitHub tanpa konflik.
-  2. Lanjut penutupan 2 polesan mikro `original` (multi-aset kalkulator & chunk lanjutan `Pasal 116`) atau penyusunan PRD harian 10 Desember 2026 sesuai arahan user.
+  1. Commit & push pembaruan final branch `original` ke `origin/original` (lalu merge ke `main` di GitHub) atas instruksi user.
+  2. Lanjut *capacity planning* migrasi PC Server (`16 CPU / 24 GB RAM`) bersama atasan / System Analyst.
 
 ---
 
@@ -218,3 +219,6 @@
 - Anti-Gravity Gemini — Audit uji lintas topik (3/4 PASS sempurna) + perluasan universal `asksServiceSyarat` di `backend/src/retrieval/hybrid-search.service.ts` (**`APPROVED`** oleh `jst-principal-advisor`): menambahkan `!asksExemption` dan meluaskan cakupan jenis layanan administrasi PBB-P2 (`keberatan`, `penggabungan`, `balik nama`, `pengembalian`, `restitusi`, `salinan`, `permohonan`, `pengajuan`). Validasi: `nest build` **0 error**, Vitest **46/46 lulus** (`915 ms`). Berikutnya: user restart backend `:8020` & verifikasi cepat.
 - Anti-Gravity Gemini — Audit pre-commit, generalisasi & perapian kode branch `lite` (`backend/src/chat/chat.service.ts` & `backend/src/retrieval/hybrid-search.service.ts`, **`APPROVED`** oleh `jst-principal-advisor`): deduplikasi konstanta & helper `extractCatalogHierarchyRanks()` (~40 baris noise dibersihkan), optimasi `computeTitleTopicOverlap()` ke `Set` `O(1)`, generalisasi `tanahKosongRes` & `kelebihanAdjust` tanpa hardcode nomor dokumen, serta penghapusan *double-boost* khusus `asksKeberatan`. Validasi: `nest build` **0 error**, Vitest **46/46 lulus** (`1,03 dtk`), `git diff --check` bersih. Uji skenario panjang 13 turn mencapai **`~8,1/10`** (10/13 PASS), lalu di-commit & push (`c04bc59`) ke `origin/lite`.
 - Anti-Gravity Gemini — Menyelesaikan merge conflict `origin/main` (PR #1 `original @ 116ec23`) ke branch `lite` pada `backend/src/retrieval/hybrid-search.service.ts` & `PROGRESS.md`, lalu memverifikasi `nest build` & Vitest dan push ke `origin/lite` agar PR `lite → main` di GitHub siap merge tanpa konflik.
+- Anti-Gravity Gemini — Pindah ke branch **`original`** (fast-forward ke `origin/main @ 9c7c717`) + menutup **2 kasus sisa `Original`** (`backend/src/calculator/calculator.service.ts`, `backend/src/retrieval/hybrid-search.service.ts`, `backend/test/phase3-core.spec.ts`, **`APPROVED`** oleh `jst-principal-advisor`): (1) guard universal `isMultiAssetOrPolicyQuestion && !explicitCalcVerb` agar pertanyaan kebijakan pembebasan 2 aset tidak salah masuk kalkulator 1 objek (+ dukungan `simulasiin`); (2) filter hierarki hukum (`>= queryRank`) + penarikan *adjacent continuation chunk* (`chunk_index + 1` yang memuat `dicabut|tidak berlaku`) pada `asksRepealStatus` untuk pasal pencabutan terpecah (`Perda 1/2024 Pasal 116` chunk 32–33). Validasi: `nest build` **0 error**, Vitest **47/47 lulus** (`907 ms`). Berikutnya: user uji ulang `Original` (`Gemma 4 E4B` GPU).
+- Anti-Gravity Gemini — Audit uji 3 pertanyaan `Original` (multi-aset `1,9M+3M`, `simulasiin` `2,5M telat 2 bln`, & ringkasan `Perda 1/2024` PASS; `Perda 16/2011` sempat terbalik urutan `[1]`=`chunk 33`, `[2]`=`chunk 32`) + perapian *stitching* `chunk N + chunk N+1` langsung menjadi 1 kutipan utuh di `backend/src/retrieval/hybrid-search.service.ts` (**`APPROVED`** oleh `jst-principal-advisor`). Validasi: `nest build` **0 error**, Vitest **47/47 lulus** (`1,09 dtk`). Berikutnya: user restart backend `:8020` & jalankan skenario panjang 10 turn pada `Original`.
+- Anti-Gravity Gemini — Audit uji skenario panjang 12 turn **`Original` (`Gemma 4 E4B` GPU)** (`draft-9a3803e0-bec3-4ee5-8a28-6a1c0f371546`): **12/12 PASS (skor `~9,5/10`)** mencakup `Waalaikumsalam`, koreksi waktu natural, katalog `78 Pergub / 25 Kepgub`, pencabutan `Perda 16/2011` (`Perda 1/2024 Pasal 116` *stitched*), kebijakan multi-aset `1,8M + 4M`, tabel Markdown 3 regulasi + reformat 3 poin awam, batas 24 bulan, kalkulator `3M telat 3 bln`, NOP handoff, dan `Kepgub 999/2026`. Menyusun PRD Harian 10 Desember 2026 (`docs/PRD_Laporan_Progres_dan_Evidence_JST_2026-12-10.md` & `.docx`). Siap commit & push branch `original` atas instruksi user.
