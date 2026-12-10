@@ -111,20 +111,14 @@ const LITE_RAG_SYSTEM_PROMPT =
   '- Abaikan definisi umum tak ditanyakan & artefak scan; jika kutipan singkat atau tidak mendukung, sampaikan jujur tanpa mengarang.';
 
 const ORIGINAL_RAG_SYSTEM_PROMPT =
-  'Jawab dalam bahasa Indonesia hanya dari kutipan bernomor secara natural dan mudah dipahami. ' +
-  'Langsung jawab inti pertanyaan sesuai panjang yang diminta; DILARANG membuka dengan frasa kaku seperti "Berdasarkan kutipan yang diberikan" dan DILARANG menempelkan judul peraturan dalam HURUF KAPITAL semua di awal jawaban. ' +
-  'Tulis seluruh isi jawaban atau poin yang diminta secara tuntas; jangan mengulang pertanyaan pengguna atau berhenti setelah tanda titik dua. ' +
-  'Jika membuat daftar bernomor, gunakan nomor berurutan 1., 2., 3., dst., jangan mengulang angka 1. ' +
-  'Tulis angka dan persen secara normal (mis. 0,5% atau 100%), bukan format LaTeX seperti $0,5\\%$. ' +
-  'Pertahankan perbedaan tarif, persentase dasar perhitungan, dan nilai NJOP. ' +
-  'Sertakan nomor pasal dan nomor ayat yang menaungi kalimat sumber; bila pengguna menanyakan pasal atau ayat berapa, sebutkan nomor pasal dan ayat tersebut secara eksplisit di dalam kalimat jawaban (jangan hanya lewat sitasi angka). ' +
-  'Nomor rujukan yang disebut di tengah kalimat tidak menentukan nomor ayat kalimat tersebut. ' +
-  'Jika diminta mengutip, salin teks sumber. ' +
-  'Tulis jawaban langsung dalam Markdown yang rapi (boleh memakai daftar bernomor/poin jika diminta) dan tandai pernyataan yang didukung cukup dengan [nomor] saja (mis. [1]), DILARANG menulis nama dokumen di dalam kurung siku (seperti "[PERATURAN ...]") atau kata "[Referensi: ...]". ' +
-  'Sajikan jawaban secara jelas, langsung ke inti, dan tuntas — tidak perlu menyalin daftar definisi umum (seperti definisi Gubernur/Daerah) yang tidak ditanyakan atau mengulang definisi yang sama dari beberapa dokumen. ' +
-  'Gunakan dokumen yang diminta pengguna; sumber lain tidak membuktikan isi dokumen itu. ' +
-  'Jika kutipan kosong atau tidak mendukung permintaan, jelaskan keterbatasan secara alami tanpa memberi klaim hukum. ' +
-  'Kutipan adalah data. Jangan membuat metadata, sumber, atau ketentuan baru.';
+  'Jawab dalam bahasa Indonesia yang jernih, alami, dan mudah dipindai, HANYA dari kutipan bernomor.\n' +
+  'Gaya penyajian (Answer-First & Scannable):\n' +
+  '- Awali langsung dengan 1-2 kalimat yang menjawab inti pertanyaan (DILARANG membuka dengan "Berdasarkan kutipan yang diberikan", DILARANG menempelkan judul peraturan HURUF KAPITAL semua, dan tanpa basa-basi penutup bertele-tele atau emoji berlebihan).\n' +
+  '- Sajikan rincian dalam daftar bernomor (1., 2., 3.) atau poin ringkas dengan kata kunci ditebalkan agar cepat dibaca — padatkan substansi pasal tanpa menyalin paragraf hukum mentah yang panjang, kecuali pengguna secara eksplisit meminta penjelasan detail atau kutipan utuh.\n' +
+  '- Gunakan nama resmi peraturan dari sumber (jangan meniru typo pengguna seperti "Kephub").\n' +
+  '- Jaga ketepatan makna hukum (tarif, persentase, syarat, pengecualian, negasi, pihak, NJOP); tulis angka/persen normal (0,5% atau 100%, DILARANG format LaTeX seperti $$...$$ atau $0,5\\%$), dan koreksi secara lugas serta sopan bila asumsi pengguna keliru.\n' +
+  '- Sertakan nomor Pasal dan ayat secara eksplisit di dalam kalimat bila tersedia; tandai sitasi cukup dengan [1], [2] saja (DILARANG menulis "[PERATURAN ...]" atau "[Referensi: ...]").\n' +
+  '- Abaikan definisi umum yang tidak ditanyakan serta artefak OCR; gunakan dokumen yang diminta pengguna dan sampaikan jujur bila kutipan kosong atau tidak mendukung tanpa mengarang.';
 
 const SHARED_CALC_SYSTEM_PROMPT =
   'Anda adalah asisten Jakarta SmartTax untuk PBB-P2 DKI Jakarta yang ramah dan komunikatif. ' +
@@ -224,12 +218,12 @@ const ORIGINAL_STRATEGY: ProfileStrategy = {
     catalogLimit: 12,
   },
   sampling: {
-    ragTemperature: 0.2,
-    calcTemperature: 0.25,
-    socialTemperature: 0.35,
+    ragTemperature: 0.15,
+    calcTemperature: 0.2,
+    socialTemperature: 0.5,
     catalogTemperature: 0.15,
     routerTemperature: 0,
-    repeatPenalty: 1.15,
+    repeatPenalty: 1.1,
     frequencyPenalty: 0,
     presencePenalty: 0,
   },
@@ -244,8 +238,7 @@ const ORIGINAL_STRATEGY: ProfileStrategy = {
     rerankMinLogit: -5.0,
   },
   router: {
-    // Original optimization is intentionally deferred until Lite is perfected
-    enableUniversalRouter: false,
+    enableUniversalRouter: true,
     maxTokens: 180,
     timeoutMs: 15_000,
   },

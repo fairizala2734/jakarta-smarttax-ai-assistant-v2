@@ -1613,12 +1613,23 @@ export class ChatService implements OnApplicationBootstrap {
           !REUSE_FOLLOWUP_RE.test(query) &&
           !CONTEXTUAL_TURN_RE.test(query) &&
           !prevUserHasTaxContext;
+        const isPurePermissionToAsk =
+          universalDecision.tool_route === 'passage_rag' &&
+          !hasSpecificDocRef &&
+          !isSubstantiveFactCheck &&
+          /\b(?:bisa|boleh|izin|mau|mo|ingin)\s+(?:nanya|tanya|bertanya|konsul(?:tasi)?)\b/i.test(
+            query,
+          ) &&
+          !/\b(?:apa\s+(?:itu|saja|aja)|berapa|bagaimana|gimana|syarat|cara|tarif|denda|sanksi|batas|pasal|ayat|hitung|cek|jelas(?:in|kan)|ringkas|sebut(?:in|kan)|pembebasan|pengurangan|keringanan|keberatan|pembetulan|pembatalan|njop|njoptkp|njkp|kelebihan|restitusi|pemindahbukuan|tanah\s+kosong|mutasi|sppt|tunggakan)\b/i.test(
+            query,
+          );
 
         if (
           (universalDecision.tool_route === 'social_or_meta' &&
             !hasRequestedDocument(query) &&
             !(isSubstantiveFactCheck && TAX_DOMAIN_SIGNAL_RE.test(query))) ||
-          isPureNonTaxOffTopic
+          isPureNonTaxOffTopic ||
+          isPurePermissionToAsk
         ) {
           await this.streamSocialOrNavigation(res, abortController.signal, {
             query,
