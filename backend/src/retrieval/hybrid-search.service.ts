@@ -53,6 +53,53 @@ export interface SearchResponse {
   candidates_considered: number;
 }
 
+const GENERIC_TITLE_TOPIC_STOPWORDS = new Set([
+  'yang', 'dan', 'atau', 'untuk', 'dari', 'pada', 'dengan', 'dalam', 'oleh', 'tentang',
+  'atas', 'sebagai', 'adalah', 'bisa', 'dapat', 'harus', 'wajib', 'jika', 'kalau', 'bila',
+  'apa', 'berapa', 'bagaimana', 'gimana', 'kapan', 'dimana', 'siapa', 'kenapa', 'mengapa',
+  'ada', 'tidak', 'bukan', 'belum', 'sudah', 'masih', 'akan', 'saja', 'aja', 'dong', 'nih',
+  'ya', 'min', 'kak', 'pak', 'bu', 'saya', 'aku', 'kita', 'anda', 'kamu', 'ini', 'itu',
+  'cara', 'syarat', 'persyaratan', 'berkas', 'dokumen', 'prosedur', 'tata', 'proses', 'langkah',
+  'mengajukan', 'ajukan', 'pengajuan', 'minta', 'urus', 'ngurus', 'buat', 'bikin', 'cek',
+  'jelaskan', 'jelasin', 'ringkas', 'ringkasin', 'sebutkan', 'sebutin', 'tanya', 'nanya',
+  'pajak', 'bumi', 'bangunan', 'perdesaan', 'perkotaan', 'pbb', 'pbbp2', 'daerah', 'dki',
+  'jakarta', 'provinsi', 'retribusi', 'peraturan', 'keputusan', 'undang', 'pemerintah',
+  'menteri', 'keuangan', 'gubernur', 'kepala', 'badan', 'surat', 'edaran', 'instruksi',
+  'pergub', 'perda', 'kepgub', 'pmk', 'kepbapenda', 'ingub', 'nomor', 'tahun', 'pasal',
+  'ayat', 'objek', 'subjek', 'tarif', 'nilai', 'jual', 'njop', 'sppt', 'nop',
+  'baru', 'lama', 'terbaru', 'sekarang', 'saat', 'hari', 'bulan', 'jenis', 'jumlah', 'total',
+  'rumah', 'tinggal', 'tanah', 'kosong', 'ruko', 'apartemen', 'rusun', 'bayar', 'pembayaran',
+]);
+
+/**
+ * Universal title-topic alignment helper: counts how many distinctive topic terms
+ * from the user's query appear in a regulation's official title (ignoring generic
+ * tax/administrative stopwords). Helps topical regulations (keberatan, pemeriksaan,
+ * penagihan, pembetulan, penilaian, pendaftaran, mutasi, etc.) rank above generic
+ * documents without hardcoding per-topic branches or document numbers.
+ */
+export function computeTitleTopicOverlap(query: string, title: string): number {
+  const qTokens = (query || '')
+    .toLowerCase()
+    .replace(/pbb-?p2/gi, ' ')
+    .match(/[a-z]{5,}/g);
+  if (!qTokens || qTokens.length === 0) return 0;
+
+  const titleTokens = new Set((title || '').toLowerCase().match(/[a-z]{5,}/g) || []);
+  if (titleTokens.size === 0) return 0;
+
+  const seen = new Set<string>();
+  let matches = 0;
+  for (const tok of qTokens) {
+    if (GENERIC_TITLE_TOPIC_STOPWORDS.has(tok) || seen.has(tok)) continue;
+    seen.add(tok);
+    if (titleTokens.has(tok)) {
+      matches += 1;
+    }
+  }
+  return matches;
+}
+
 /**
  * Extracts a regulation (number, 4-digit year) pair from free-form shorthand queries
  * (e.g. "peraturan menkeu no71 tahun 2026", "aturan menkeu 71/26", "pgub 11 th 2026")
@@ -697,8 +744,9 @@ export class HybridSearchService implements OnApplicationBootstrap {
       );
     const asksServiceSyarat =
       !docPattern &&
+      !asksExemption &&
       /\b(?:syarat|persyaratan|dokumen|berkas)\b/i.test(normQuery) &&
-      /\b(?:pendaftaran|mendaftarkan|daftar|pemecahan|pecah\s+sertifikat|pembatalan|pembetulan|mutasi|objek\s+(?:pbb-?p2\s+)?baru|sppt)\b/i.test(
+      /\b(?:pendaftaran|mendaftarkan|daftar|pemecahan|pecah\s+sertifikat|penggabungan|pembatalan|pembetulan|mutasi|balik\s+nama|keberatan|pengembalian|restitusi|salinan|permohonan|pengajuan|objek\s+(?:pbb-?p2\s+)?baru|sppt)\b/i.test(
         normQuery,
       );
 
@@ -970,11 +1018,29 @@ export class HybridSearchService implements OnApplicationBootstrap {
       ) {
         hit.scores.passage_boost -= 6;
       }
-      if (asksKeberatan && /keberatan\s+pajak\s+daerah/.test(titleLower)) {
-        hit.scores.passage_boost += 10;
+      const isPenalizedOldExemption =
+        asksExemption &&
+        (titleLower.includes('pembebasan') || titleLower.includes('keringanan')) &&
+        /\b(?:201\d|202[0-3])\b/.test(titleLower);
+      if (
+        !docPattern &&
+        !isRepealedPerda16 &&
+        !isPenalizedOldExemption &&
+        !/^pasal\s+1\b/i.test((hit.legal_path || '').trim())
+      ) {
+        const topicOverlap = computeTitleTopicOverlap(query, hit.title);
+        if (topicOverlap > 0) {
+          hit.scores.passage_boost += Math.min(12, topicOverlap * 6);
+        }
       }
       if (asksKelebihan && /kelebihan\s+pembayaran/.test(titleLower)) {
         hit.scores.passage_boost += 12;
+      }
+      if (
+        asksTanahKosong &&
+        /persentase\s+nilai\s+jual\s+objek\s+pajak/.test(titleLower)
+      ) {
+        hit.scores.passage_boost += 14;
       }
       if (
         asksServiceSyarat &&
@@ -1043,7 +1109,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
                   : 0
               : 0;
           const kelebihanAdjust = asksKelebihan
-            ? /nomor\s+86\s+tahun\s+2020/i.test(hit.title) &&
+            ? /kelebihan\s+pembayaran/i.test(hit.title) &&
               !/^pasal\s+1\b/i.test(legalPathTrim)
               ? rw.kelebihanBoost
               : !asksPemindahbukuan && /pemindahbukuan/i.test(hit.title)
@@ -1066,8 +1132,8 @@ export class HybridSearchService implements OnApplicationBootstrap {
           const tanahKosongAdjust =
             asksTanahKosong &&
             /persentase\s+nilai\s+jual\s+objek\s+pajak/i.test(hit.title) &&
-            /^pasal\s+(?:2\s+ayat\s*\(1\)|3\s+ayat\s*\(2\))/i.test(legalPathTrim)
-              ? 3.0
+            /^pasal\s+[23]\b/i.test(legalPathTrim)
+              ? 3.5
               : 0;
           const pbkAdjust =
             asksPemindahbukuan &&
@@ -1098,6 +1164,16 @@ export class HybridSearchService implements OnApplicationBootstrap {
             /persyaratan\s+administrasi\s+pelayanan/i.test(hit.title)
               ? rw.syaratBoost
               : 0;
+          const titleTopicOverlap =
+            !docPattern &&
+            repealedPenalty >= 0 &&
+            exemptionRecencyAdjust >= 0 &&
+            kelebihanAdjust >= 0 &&
+            !/^pasal\s+1\b/i.test(legalPathTrim)
+              ? computeTitleTopicOverlap(query, hit.title)
+              : 0;
+          const titleTopicAdjust =
+            titleTopicOverlap > 0 ? Math.min(2.6, titleTopicOverlap * 1.5) : 0;
           if (
             kelebihanAdjust > 0 ||
             pbkAdjust > 0 ||
@@ -1106,7 +1182,8 @@ export class HybridSearchService implements OnApplicationBootstrap {
             repealStatusAdjust > 0 ||
             exemptionRecencyAdjust > 0 ||
             tanahKosongAdjust > 0 ||
-            syaratAdjust > 0
+            syaratAdjust > 0 ||
+            (titleTopicAdjust > 0 && logit >= rw.rerankMinLogit - 1.5)
           ) {
             protectedChunkIds.add(hit.chunk_id);
           }
@@ -1123,7 +1200,8 @@ export class HybridSearchService implements OnApplicationBootstrap {
             repealStatusAdjust +
             exemptionRecencyAdjust +
             tanahKosongAdjust +
-            syaratAdjust;
+            syaratAdjust +
+            titleTopicAdjust;
         }
       }
       toRerank.sort((a, b) => b.scores.final - a.scores.final);

@@ -42,6 +42,38 @@ import {
   validatedDestinations,
 } from './engagement.util';
 
+const CATALOG_TYPE_MATCHERS: ReadonlyArray<readonly [number, RegExp]> = [
+  [1, /\b(?:undang[- ]undang|\buu\b)/i],
+  [2, /\b(?:peraturan\s+pemerintah|\bpp\b)/i],
+  [3, /\b(?:peraturan\s+daerah|perda)\b/i],
+  [4, /\b(?:peraturan\s+menteri(?:\s+keuangan)?|pmk)\b/i],
+  [5, /\b(?:peraturan\s+gubernur|pergub)\b/i],
+  [6, /\b(?:keputusan\s+gubernur|kepgub)\b/i],
+  [7, /\b(?:keputusan\s+kepala\s+badan|kepbapenda|kepkaban)\b/i],
+  [8, /\b(?:surat\s+edaran|\bse\b)/i],
+  [9, /\b(?:instruksi\s+gubernur|ingub)\b/i],
+];
+
+const SUBSTANTIVE_FACT_CHECK_RE =
+  /%|\b(?:bener\s+ga|benar\s+(?:tidak|nggak|gak)|hoax|hoaks|otomatis\s+bebas|tanpa\s+syarat|miliar|milyar|juta|persen)\b/i;
+
+const REGISTER_OBJECT_SERVICE_RE =
+  /\b(?:daftar|mendaftar(?:kan)?|pendaftaran)\s+(?:objek|pbb(?:-?p2)?\s+baru|sppt|wajib\s+pajak)\b/i;
+
+const SUBSTANTIVE_CATALOG_EXCLUSION_RE =
+  /\b(?:syarat|persyaratan|berkas|tarif|denda|sanksi|keberatan|pembetulan|pembatalan|mutasi|pembebasan|keringanan|pengurangan)\b/i;
+
+function extractCatalogHierarchyRanks(query: string): number[] | null {
+  const matchedRanks = CATALOG_TYPE_MATCHERS.filter(([, re]) => re.test(query)).map(
+    ([rank]) => rank,
+  );
+  return matchedRanks.length >= 1 &&
+    matchedRanks.length <= 3 &&
+    !/\b(?:doang|saja\s+kah|apa\s+aja|apa\s+saja)\b/i.test(query)
+    ? matchedRanks
+    : null;
+}
+
 export interface HistoryTurnInput {
   role: string;
   content: string;
@@ -821,7 +853,7 @@ export class ChatService implements OnApplicationBootstrap {
         /^\s*(?:(?:halo|hai|hi|hei|permisi|punten|ass?alamu'?alaikum)\s*,?\s*)?(?:selamat\s+)?(?:pagi|siang|sore|malam|malem)(?:\s+(?:min|admin|kak|bang|mas|mbak|pak|bu|bos|bro|gan|bot|ya|dong|semua))?\s*[!?.]*$/i.test(
           params.query,
         ) ||
-        /\b(?:bukannya|sekarang\s+(?:masih|udah|sudah)|hari\s+ini\s+(?:masih|udah|sudah))\b/i.test(
+        /\b(?:bukannya|sekarang\s+(?:masih|udah|sudah|pagi|siang|sore|malam|malem)|hari\s+ini\s+(?:masih|udah|sudah))\b/i.test(
           params.query,
         );
       const isTimeMismatch = Boolean(
@@ -846,14 +878,18 @@ export class ChatService implements OnApplicationBootstrap {
           // Non-fatal fallback
         }
       }
+      const isIslamicGreeting =
+        /\b(?:ass?alamu'?alaikum|samlekom|as+lm|ass\.?\s*wr\.?\s*wb)\b/i.test(params.query);
       const timeLeadInstruction = isTimeMismatch
-        ? `Sekarang sebenarnya sudah ${localTime.phase} (pukul ${localTime.clockLabel}). ` +
-          `Wajib sebutkan pukul ${localTime.clockLabel} dan koreksi dengan gaya santai serta variatif bahwa sekarang sudah ${localTime.phase}, lalu sapa "${localTime.greeting}!". ` +
+        ? `WAKTU AKTUAL: ${localTime.phase} pukul ${localTime.clockLabel}. Pengguna menyapa dengan waktu yang keliru. ` +
+          `Awali balasan dengan mengoreksi secara ramah dan santai bahwa sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel} (variasikan kalimatnya secara natural, jangan meniru sapaan yang keliru), lalu sapa "${localTime.greeting}!". ` +
           (hasPriorTurn ? 'Jangan perkenalkan diri ulang. ' : '') +
           '\n\n'
         : isMultiPhaseTimeQuestion
           ? `Waktu perangkat nyata sekarang adalah ${localTime.phase} (pukul ${localTime.clockLabel}). Jawab langsung dengan ramah bahwa sekarang sudah ${localTime.phase} (${localTime.clockLabel}) lalu sapa "${localTime.greeting}!".\n\n`
-          : '';
+          : isIslamicGreeting
+            ? `Pengguna mengucapkan salam Islam. WAJIB awali balasan dengan "Waalaikumsalam" (boleh "Waalaikumsalam warahmatullahi wabarakatuh"), DILARANG membalas dengan mengulang salam pembuka pengguna.\n\n`
+            : '';
       const socialPrompt =
         timeLeadInstruction +
         `${strategy.prompts.socialSystemBase} Fokus aktif: ${themeLabel}. ` +
@@ -868,17 +904,15 @@ export class ChatService implements OnApplicationBootstrap {
           : '');
       // Do NOT attach prior assistant messages or "Label: ..." wrappers to small 1.7B models
       // (prevents verbatim echoing and "Teresponsinya:" label leaks).
-      // On time mismatch, mask only the wrong phase word so 1.7B keeps the user's nuance/question without echoing the wrong greeting.
-      const maskedTimeQuery = params.query.replace(
-        /\b(?:pagi|siang|sore|malam|malem)\b/gi,
-        '[waktu lain]',
-      );
+      // On time mismatch, avoid repeating the user's wrong phase word so 1.7B corrects cleanly without pink-elephant echo.
       const isAskingAboutTime = /\?|bukannya|sekarang/i.test(params.query);
       const socialUserContent = isTimeMismatch
         ? isAskingAboutTime
-          ? `Pengguna bertanya: "${maskedTimeQuery}". Jawab dengan santai bahwa sekarang sebenarnya sudah ${localTime.phase} pukul ${localTime.clockLabel}, lalu tawarkan bantuan PBB-P2 secara natural.${params.noThinkSuffix}`
-          : `Pengguna menyapa: "${maskedTimeQuery}". Koreksi dengan santai dan ramah bahwa sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}, lalu sapa "${localTime.greeting}!" secara natural.${params.noThinkSuffix}`
-        : `${params.query}${params.noThinkSuffix}`;
+          ? `Pengguna menanyakan waktu sekarang dengan dugaan yang keliru. Jawab santai bahwa sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}, lalu tawarkan bantuan PBB-P2.${params.noThinkSuffix}`
+          : `Pengguna menyapa dengan waktu yang keliru (padahal sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}). Koreksi dengan ramah dan santai bahwa sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}, sapa "${localTime.greeting}!", lalu tawarkan bantuan PBB-P2.${params.noThinkSuffix}`
+        : isIslamicGreeting
+          ? `Pengguna mengucapkan salam Islam. Jawab ramah dimulai dengan "Waalaikumsalam", lanjutkan sapaan "${localTime.greeting}!", dan tawarkan bantuan PBB-P2.${params.noThinkSuffix}`
+          : `${params.query}${params.noThinkSuffix}`;
       messages = [
         { role: 'system', content: socialPrompt },
         { role: 'user', content: socialUserContent },
@@ -1409,6 +1443,52 @@ export class ChatService implements OnApplicationBootstrap {
       let universalDecision: UniversalRouterDecision | null = null;
       let routerCalled = false;
 
+      // Fast pre-check BEFORE router: explicit document/regulation count queries
+      // MUST go directly to document_catalog even if the small 1.7B router fails JSON parsing.
+      const preHasSpecificDocRef =
+        hasRequestedDocument(query) ||
+        Boolean(extractNumberYearPair(query)) ||
+        Boolean(extractKindAndNumberWithoutYear(query));
+      const isExplicitDocCountQuery =
+        !detectedCalc &&
+        !otherTax &&
+        !preHasSpecificDocRef &&
+        !SUBSTANTIVE_FACT_CHECK_RE.test(query) &&
+        !REGISTER_OBJECT_SERVICE_RE.test(query) &&
+        !SUBSTANTIVE_CATALOG_EXCLUSION_RE.test(query) &&
+        /\b(?:ada\s+berapa|ada\s+brp|berapa\s+banyak|berapa\s+(?:dokumen|regulasi|peraturan|pergub|perda|kepgub|pmk|pp|uu|ingub|se)|jumlah\s+(?:dokumen|regulasi|peraturan|pergub|perda|kepgub|pmk|pp|uu|ingub|se)|punya\s+berapa|total\s+(?:dokumen|regulasi|peraturan))\b/i.test(
+          query,
+        ) &&
+        /\b(?:dokumen|regulasi|peraturan|aturan|database|basis\s+data|sistem|tersimpan|pergub|perda|kepgub|pmk|pp|uu|kepbapenda|ingub|surat\s+edaran)\b/i.test(
+          query,
+        );
+      if (isExplicitDocCountQuery) {
+        const uniqueYears = Array.from(
+          new Set(Array.from(query.matchAll(/\b(20\d{2})\b/g)).map((m) => Number(m[1]))),
+        ).sort((a, b) => a - b);
+        const yearFrom = uniqueYears.length >= 1 ? uniqueYears[0] : null;
+        const yearTo = uniqueYears.length >= 1 ? uniqueYears[uniqueYears.length - 1] : null;
+        const filteredRanks = extractCatalogHierarchyRanks(query);
+        await this.streamDocumentCatalog(res, abortController.signal, {
+          query,
+          domain,
+          mode,
+          noThinkSuffix,
+          startedAt: start,
+          requestId,
+          turnId,
+          routerMs: 0,
+          yearFrom,
+          yearTo,
+          requestedLimit: null,
+          hierarchyRank: filteredRanks?.length === 1 ? filteredRanks[0] : null,
+          hierarchyRanks: filteredRanks,
+        });
+        doneSent = true;
+        res.end();
+        return;
+      }
+
       if (strategy.router.enableUniversalRouter && !detectedCalc && !otherTax) {
         routerCalled = true;
         universalDecision = await this.runUniversalRouter(
@@ -1478,18 +1558,13 @@ export class ChatService implements OnApplicationBootstrap {
           }
         }
 
-        const isSubstantiveFactCheck =
-          /%|\b(?:bener\s+ga|benar\s+(?:tidak|nggak|gak)|hoax|hoaks|otomatis\s+bebas|tanpa\s+syarat|miliar|milyar|juta|persen)\b/i.test(
-            query,
-          );
-        const isRegisterObjectService =
-          /\b(?:daftar|mendaftar(?:kan)?|pendaftaran)\s+(?:objek|pbb(?:-?p2)?\s+baru|sppt|wajib\s+pajak)\b/i.test(
-            query,
-          );
+        const isSubstantiveFactCheck = SUBSTANTIVE_FACT_CHECK_RE.test(query);
+        const isRegisterObjectService = REGISTER_OBJECT_SERVICE_RE.test(query);
         const canUseCatalog =
           !hasSpecificDocRef &&
           !isSubstantiveFactCheck &&
           !isRegisterObjectService &&
+          !SUBSTANTIVE_CATALOG_EXCLUSION_RE.test(query) &&
           (universalDecision.requested_limit !== null ||
             /\b(?:regulasi|peraturan|aturan|kebijakan|daftar\s+(?:regulasi|peraturan|aturan|dokumen|kebijakan)|list|terbaru|apa\s+saja|apa\s+aja|tahun\s+20\d{2}|jenis|pergub|perda|kepgub|pmk|pp|uu|kepbapenda|ingub|instruksi\s+gubernur|surat\s+edaran|berapa\s+banyak|ada\s+berapa|ada\s+brp|punya\s+berapa|jumlah\s+(?:dokumen|regulasi|peraturan)|database|basis\s+data)\b/i.test(
               query,
@@ -1508,28 +1583,7 @@ export class ChatService implements OnApplicationBootstrap {
           const parsedCount = countMatch ? Number(countMatch[1] || countMatch[2]) : null;
           const fallbackLimit =
             parsedCount && parsedCount >= 1 && parsedCount <= 15 ? parsedCount : null;
-          // If user asks specifically about ONE regulation type (e.g. "ada berapa banyak PMK"),
-          // filter catalog items to that type while keeping the full type_counts summary.
-          const typeMatchers: Array<[number, RegExp]> = [
-            [1, /\b(?:undang[- ]undang|\buu\b)/i],
-            [2, /\b(?:peraturan\s+pemerintah|\bpp\b)/i],
-            [3, /\b(?:peraturan\s+daerah|perda)\b/i],
-            [4, /\b(?:peraturan\s+menteri(?:\s+keuangan)?|pmk)\b/i],
-            [5, /\b(?:peraturan\s+gubernur|pergub)\b/i],
-            [6, /\b(?:keputusan\s+gubernur|kepgub)\b/i],
-            [7, /\b(?:keputusan\s+kepala\s+badan|kepbapenda|kepkaban)\b/i],
-            [8, /\b(?:surat\s+edaran|\bse\b)\b/i],
-            [9, /\b(?:instruksi\s+gubernur|ingub)\b/i],
-          ];
-          const matchedRanks = typeMatchers
-            .filter(([, re]) => re.test(query))
-            .map(([rank]) => rank);
-          const filteredRanks =
-            matchedRanks.length >= 1 &&
-            matchedRanks.length <= 3 &&
-            !/\b(?:doang|saja\s+kah|apa\s+aja|apa\s+saja)\b/i.test(query)
-              ? matchedRanks
-              : null;
+          const filteredRanks = extractCatalogHierarchyRanks(query);
           await this.streamDocumentCatalog(res, abortController.signal, {
             query,
             domain,
