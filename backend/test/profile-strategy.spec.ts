@@ -36,7 +36,8 @@ describe('ProfileStrategy isolation (lite vs original)', () => {
     expect(lite.profile).toBe('lite');
     expect(orig.profile).toBe('original');
     expect(lite.router.enableUniversalRouter).toBe(true);
-    expect(orig.router.enableUniversalRouter).toBe(false);
+    expect(orig.router.enableUniversalRouter).toBe(true);
+    expect(lite.router.timeoutMs).toBeGreaterThan(orig.router.timeoutMs);
     expect(lite.sampling.frequencyPenalty).toBeGreaterThan(0);
     expect(orig.sampling.frequencyPenalty).toBe(0);
     expect(lite.budget.ragTopK).toBeLessThan(orig.budget.ragTopK);

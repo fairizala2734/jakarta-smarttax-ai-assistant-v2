@@ -702,12 +702,17 @@ export class HybridSearchService implements OnApplicationBootstrap {
       h.scores.final += 1.1 / (rrfK + idx + 1);
     });
 
-    const asksSanctionRate =
+    const asksLatePenalty =
       !docPattern &&
-      /\b(?:denda|telat|terlambat|keterlambatan|sanksi\s+(?:bunga|administratif)|angsuran|mencicil|cicil|ditunda|penundaan)\b/i.test(
+      /\b(?:denda|telat|terlambat|keterlambatan|sanksi\s+(?:bunga|administratif)|bunga\s+(?:keterlambatan|per\s+bulan|tunggakan)|menunggak|nunggak)\b/i.test(
         normQuery,
       ) &&
       !/\b(?:pembebasan|penghapusan)\s+sanksi\b/i.test(normQuery);
+    const asksSanctionRate =
+      asksLatePenalty ||
+      (!docPattern &&
+        /\b(?:angsuran|mencicil|cicil|ditunda|penundaan)\b/i.test(normQuery) &&
+        !/\b(?:pembebasan|penghapusan)\s+sanksi\b/i.test(normQuery));
     const asksKeberatan = !docPattern && /\bkeberatan\b/i.test(normQuery);
     const asksKelebihan =
       !docPattern &&
@@ -716,7 +721,20 @@ export class HybridSearchService implements OnApplicationBootstrap {
       );
     const asksPemindahbukuan = /\b(?:pemindahbukuan|pbk)\b/i.test(normQuery);
     const asksTanahKosong =
-      !docPattern && /\btanah\s+kosong\b/i.test(normQuery);
+      !docPattern &&
+      (/\btanah\s+kosong\b/i.test(normQuery) ||
+        /\b(?:persentase\s+(?:njop|njkp)|njkp\s+(?:hunian|non-?hunian))\b/i.test(normQuery) ||
+        (/40\s*%/i.test(query) && /60\s*%/i.test(query)));
+    const asksJatuhTempo =
+      !docPattern &&
+      /\b(?:jatuh\s+tempo|batas\s+waktu\s+(?:bayar|pembayaran|penyetoran)|tenggat\s+(?:bayar|pembayaran))\b/i.test(
+        normQuery,
+      );
+    const asksRepealStatus =
+      hasExplicitDoc &&
+      /\b(?:masih\s+berlaku|sudah\s+dicabut|dicabut|berlaku\s+sekarang|pengganti(?:nya)?)\b/i.test(
+        query,
+      );
     const asksHistoricalYear = /\b20(?:1\d|2[0-3])\b/.test(query);
     const asksExemption =
       !hasExplicitDoc &&
@@ -884,8 +902,71 @@ export class HybridSearchService implements OnApplicationBootstrap {
       });
     }
 
+    if (asksJatuhTempo) {
+      const jatuhTempoRes = await this.pool.query<RawRow>(
+        `SELECT
+          c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+          c.page_number, c.legal_path, c.content,
+          d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+          1.0::float AS score
+         FROM document_chunks c
+         JOIN documents d ON d.id = c.document_id
+         WHERE d.status = 'active'
+           AND d.theme_code = $1
+           AND (
+             d.title ~* '(jatuh tempo|batas waktu pembayaran)'
+             OR c.content ~* '(tanggal jatuh tempo pembayaran|paling lama 6 \\(enam\\) bulan|batas waktu pembayaran atau penyetoran)'
+           )
+         ORDER BY
+           CASE WHEN d.title ~* '(jatuh tempo|batas waktu pembayaran)' THEN 0 ELSE 1 END,
+           COALESCE((regexp_match(d.title, 'Tahun\\s+(\\d{4})', 'i'))[1]::int, 0) DESC,
+           c.chunk_index ASC
+         LIMIT 4`,
+        [domain],
+      );
+      jatuhTempoRes.rows.forEach((r, idx) => {
+        const h = upsert(r);
+        h.scores.final += 1.3 / (rrfK + idx + 1);
+      });
+    }
+
+    const repealEvidenceIds = new Set<string>();
+    if (asksRepealStatus) {
+      const pair = extractNumberYearPair(query);
+      if (pair) {
+        const repealRes = await this.pool.query<RawRow>(
+          `SELECT
+            c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+            c.page_number, c.legal_path, c.content,
+            d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+            1.0::float AS score
+           FROM document_chunks c
+           JOIN documents d ON d.id = c.document_id
+           WHERE d.status = 'active'
+             AND d.theme_code = $1
+             AND d.title !~* $2
+             AND c.content ~* $2
+           ORDER BY
+             CASE WHEN c.content ~* '(dicabut|tidak berlaku)' THEN 0 ELSE 1 END,
+             COALESCE((regexp_match(d.title, 'Tahun\\s+(\\d{4})', 'i'))[1]::int, 0) DESC,
+             c.chunk_index ASC
+           LIMIT 3`,
+          [domain, `Nomor\\s+${pair.num}\\s+Tahun\\s+${pair.year}`],
+        );
+        repealRes.rows.forEach((r, idx) => {
+          const h = upsert(r);
+          repealEvidenceIds.add(h.chunk_id);
+          h.scores.final += 1.4 / (rrfK + idx + 1);
+        });
+      }
+    }
+
     const allCandidates = Array.from(map.values()).filter((h) =>
-      fuzzyDocId ? h.document_id === fuzzyDocId : documentMatches(query, h.title),
+      repealEvidenceIds.has(h.chunk_id)
+        ? true
+        : fuzzyDocId
+          ? h.document_id === fuzzyDocId
+          : documentMatches(query, h.title),
     );
     const poolCandidates =
       allCandidates.length > 0 ? allCandidates : Array.from(map.values());
@@ -1061,6 +1142,23 @@ export class HybridSearchService implements OnApplicationBootstrap {
             !/^pasal\s+1\b/i.test(legalPathTrim)
               ? 2.8
               : 0;
+          const sanctionAdjust =
+            asksLatePenalty &&
+            /(?:paling\s+lama\s+24|sanksi\s+administratif\s+berupa\s+bunga|bunga\s+sebesar)/i.test(
+              hit.content,
+            ) &&
+            /\b202[3-9]\b/.test(hit.title)
+              ? 3.0
+              : 0;
+          const jatuhTempoAdjust =
+            asksJatuhTempo &&
+            (/(?:jatuh\s+tempo|batas\s+waktu\s+pembayaran)/i.test(hit.title) ||
+              /(?:tanggal\s+jatuh\s+tempo\s+pembayaran|paling\s+lama\s+6\s*\(enam\)\s+bulan|batas\s+waktu\s+pembayaran\s+atau\s+penyetoran)/i.test(
+                hit.content,
+              ))
+              ? 3.0
+              : 0;
+          const repealStatusAdjust = repealEvidenceIds.has(hit.chunk_id) ? 3.5 : 0;
           const syaratAdjust =
             asksServiceSyarat &&
             /persyaratan\s+administrasi\s+pelayanan/i.test(hit.title)
@@ -1079,6 +1177,9 @@ export class HybridSearchService implements OnApplicationBootstrap {
           if (
             kelebihanAdjust > 0 ||
             pbkAdjust > 0 ||
+            sanctionAdjust > 0 ||
+            jatuhTempoAdjust > 0 ||
+            repealStatusAdjust > 0 ||
             exemptionRecencyAdjust > 0 ||
             tanahKosongAdjust > 0 ||
             syaratAdjust > 0 ||
@@ -1094,6 +1195,9 @@ export class HybridSearchService implements OnApplicationBootstrap {
             summaryAdjust +
             kelebihanAdjust +
             pbkAdjust +
+            sanctionAdjust +
+            jatuhTempoAdjust +
+            repealStatusAdjust +
             exemptionRecencyAdjust +
             tanahKosongAdjust +
             syaratAdjust +
