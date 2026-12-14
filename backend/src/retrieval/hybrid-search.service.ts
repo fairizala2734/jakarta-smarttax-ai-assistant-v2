@@ -35,6 +35,7 @@ export interface SearchHit {
   pdf_mode: string | null;
   legal_status: string | null;
   context_role?: 'primary' | 'expanded';
+  chapter_label?: string | null;
   scores: {
     vector: number;
     fts: number;
@@ -46,11 +47,682 @@ export interface SearchHit {
   };
 }
 
+export interface DocumentSummaryMeta {
+  document_id: string;
+  document_title: string;
+  total_indexed_chunks: number;
+  selected_chunks: number;
+  page_min: number | null;
+  page_max: number | null;
+  indexed_sections: string[];
+  selected_sections: string[];
+  is_partial_corpus_extract: boolean;
+  is_stratified_subset: boolean;
+  other_document_topics?: string[];
+  chapter_outline?: string[];
+}
+
+const TOPIC_TAG_LABELS: Record<string, string> = {
+  pbb_p2: 'PBB-P2',
+  bphtb: 'BPHTB',
+  pbjt: 'PBJT (Makanan/Minuman, Hotel, Hiburan, Parkir, Listrik)',
+  reklame: 'Pajak Reklame',
+  pat: 'Pajak Air Tanah (PAT)',
+  other_tax_retribusi: 'Pajak Daerah Lain & Retribusi Daerah',
+};
+
+export function domainToAllowedTopicTags(domain: string): string[] {
+  const norm = (domain || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
+  if (norm === 'reklame' || norm === 'pajak-reklame') return ['reklame', 'general_tax'];
+  if (norm === 'pbjt') return ['pbjt', 'general_tax'];
+  if (norm === 'bphtb') return ['bphtb', 'general_tax'];
+  if (norm === 'pat' || norm === 'air-tanah' || norm === 'pajak-air-tanah') {
+    return ['pat', 'general_tax'];
+  }
+  return ['pbb_p2', 'general_tax'];
+}
+
+export function isChunkRelevantToDomain(
+  topicTags: unknown,
+  domain: string,
+): boolean {
+  if (!Array.isArray(topicTags) || topicTags.length === 0) return true;
+  const allowed = domainToAllowedTopicTags(domain);
+  return topicTags.some((t) => typeof t === 'string' && allowed.includes(t));
+}
+
+export function formatOtherTopicLabels(
+  allDocTopicTags: Iterable<string>,
+  domain: string,
+): string[] {
+  const allowed = new Set(domainToAllowedTopicTags(domain));
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  for (const tag of allDocTopicTags) {
+    if (allowed.has(tag) || tag === 'general_tax') continue;
+    const label = TOPIC_TAG_LABELS[tag];
+    if (label && !seen.has(label)) {
+      seen.add(label);
+      labels.push(label);
+    }
+  }
+  return labels;
+}
+
 export interface SearchResponse {
   hits: SearchHit[];
   missing_requested_doc: string | null;
+  document_summary_meta?: DocumentSummaryMeta | null;
   timings_ms: { embed: number; sql: number; rerank: number; total: number };
   candidates_considered: number;
+}
+
+const SINGLE_DOC_SUMMARY_RE =
+  /\b(?:ringkas(?:in|an|kan)?|rangkum(?:an|kan)?|ikhtisar|poin[- ]poin|poin\s+(?:utama|inti)|inti\s+(?:dari|isi)|gambaran\s+umum|secara\s+keseluruhan|garis\s+besar|isi\s+(?:pokok|utama))\b/i;
+
+function extractTopSectionKey(legalPath: string | null, chunkIndex: number): string {
+  const raw = (legalPath || '').trim();
+  if (!raw) return `Bagian ${chunkIndex + 1}`;
+  const pasalMatch = raw.match(/\b(Pasal\s+\d+[A-Z]?)\b/i);
+  if (pasalMatch) {
+    return `Pasal ${pasalMatch[1].replace(/^pasal\s+/i, '').toUpperCase()}`;
+  }
+  const diktumMatch = raw.match(/\b(Diktum\s+[A-Z]+)\b/i);
+  if (diktumMatch) return diktumMatch[1];
+  const lampiranMatch = raw.match(/\b(Lampiran(?:\s+[IVX\d]+)?)\b/i);
+  if (lampiranMatch) return lampiranMatch[1];
+  return raw.split(/\s*>\s*/)[0].slice(0, 40) || `Bagian ${chunkIndex + 1}`;
+}
+
+export function extractChapterLabel(
+  kmLegalPath: unknown,
+  legalPath: string | null,
+): string | null {
+  if (Array.isArray(kmLegalPath)) {
+    for (const item of kmLegalPath) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        (item as Record<string, unknown>).type === 'chapter'
+      ) {
+        const raw = String((item as Record<string, unknown>).label || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (raw) return raw.toUpperCase();
+      }
+    }
+  }
+  const m = (legalPath || '').match(/\b(BAB\s+[IVXLC]+)\b/i);
+  return m ? m[1].replace(/\s+/g, ' ').toUpperCase() : null;
+}
+
+const SUMMARY_CORE_SIGNAL_PATTERNS: RegExp[] = [
+  /\b(?:ruang\s+lingkup|maksud\s+dan\s+tujuan|bertujuan|meliputi\s*:)\b/i,
+  /\b(?:tarif|persentase|dasar\s+pengenaan|nilai\s+jual\s+objek\s+pajak|\bnjop\b|\bnjoptkp\b|\bnjkp\b)\b/i,
+  /\b(?:objek\s+pajak|subjek\s+pajak|wajib\s+pajak)\b/i,
+  /\b(?:penyelenggaraan|pembentukan|pemeliharaan|diintegrasikan|pengintegrasian|integrasi\s+data)\b/i,
+  /\b(?:penilaian|pemindahbukuan|keringanan|pengurangan|pembebasan|keberatan|penagihan|sanksi)\b/i,
+  /\b(?:persyaratan|tata\s+cara|mekanisme|prosedur|penetapan|perhitungan|pendataan|pendaftaran)\b/i,
+  /\b(?:kerahasiaan|pendanaan|pembinaan|pengawasan|secara\s+jabatan|atas\s+permohonan)\b/i,
+];
+
+const SUMMARY_PBB_ANCHOR_RE =
+  /\b(?:pbb\s*[-–]?\s*p2|pajak\s+bumi\s+dan\s+bangunan|\bnjop\b|\bnjoptkp\b|\bnjkp\b|\bsppt\b|\bspop\b)\b/i;
+
+export function scoreSectionSemanticImportance(
+  sectionKey: string,
+  content: string,
+  queryFocusTerms: Set<string>,
+  preferPbbDomain = true,
+): number {
+  const text = (content || '').trim();
+  const len = text.length;
+  let score = 0;
+
+  // 1. Structural boilerplate penalties (universal across Indonesian regulations)
+  if (
+    /\bmulai\s+berlaku\s+pada\s+tanggal\s+diundangkan\b/i.test(text) ||
+    /\bagar\s+setiap\s+orang\s+mengetahuinya\b/i.test(text) ||
+    /\bmemerintahkan\s+pengundangan\b/i.test(text)
+  ) {
+    score -= 7.0;
+  }
+  if (
+    /\b(?:menimbang|mengingat)\s*:/i.test(text) ||
+    /\blembaran\s+(?:negara|daerah)\b/i.test(text) ||
+    /^(?:\d+\.\s+){3,}/i.test(text)
+  ) {
+    score -= 6.5;
+  }
+  if (
+    len < 360 &&
+    /\b(?:ketentuan\s+lebih\s+lanjut|petunjuk\s+(?:pelaksanaan|teknis))\b.{0,120}\b(?:diatur|ditetapkan)\s+(?:dengan|dalam)\s+(?:peraturan|keputusan)\b/i.test(
+      text,
+    )
+  ) {
+    score -= 4.5;
+  }
+  if (
+    /^Pasal\s+1$/i.test(sectionKey) ||
+    /\bdalam\s+(?:peraturan|keputusan)\s+.{0,40}\byang\s+dimaksud\s+dengan\b/i.test(text) ||
+    (text.match(/\byang\s+selanjutnya\s+disingkat\b/gi) || []).length >= 2
+  ) {
+    score -= 3.5;
+  }
+  if (
+    /\bpada\s+saat\s+(?:peraturan|keputusan)\s+.{0,40}\bmulai\s+berlaku\b/i.test(text) &&
+    !queryFocusTerms.has('cabut') &&
+    !queryFocusTerms.has('dicabut') &&
+    !queryFocusTerms.has('berlaku')
+  ) {
+    score -= 2.0;
+  }
+
+  // 2. High-substance statutory signals
+  if (SUMMARY_CORE_SIGNAL_PATTERNS[0].test(text)) {
+    score += 3.2;
+  }
+  let signalHits = 0;
+  for (let i = 1; i < SUMMARY_CORE_SIGNAL_PATTERNS.length; i += 1) {
+    if (SUMMARY_CORE_SIGNAL_PATTERNS[i].test(text)) {
+      signalHits += 1;
+    }
+  }
+  score += Math.min(5.5, signalHits * 1.15);
+
+  // Quantitative / normative density & structured clauses
+  if (/(?:\d+(?:[.,]\d+)?\s*%|\bRp\.?\s*\d|\b\d+\s*(?:hari|bulan|tahun)\b)/i.test(text)) {
+    score += 1.4;
+  }
+  if (/\(1\)[\s\S]*\(2\)|\ba\.\s+[\s\S]*\bb\.\s+/i.test(text)) {
+    score += 1.0;
+  }
+  if (len >= 220) {
+    score += 1.0;
+  } else if (len < 120) {
+    score -= 1.0;
+  }
+
+  // 3. Domain-tab prioritization for multi-topic regulations (e.g. Perda 1/2024 PBB-P2 articles)
+  if (preferPbbDomain && SUMMARY_PBB_ANCHOR_RE.test(text)) {
+    score += 2.2;
+  }
+
+  // 4. Adaptive query-focus bonus
+  if (queryFocusTerms.size > 0) {
+    const lower = text.toLowerCase();
+    let matched = 0;
+    for (const term of queryFocusTerms) {
+      if (lower.includes(term)) matched += 1;
+    }
+    score += Math.min(2.4, matched * 0.8);
+  }
+
+  return Number(score.toFixed(2));
+}
+
+export function detectPartialCorpusExtract(
+  rows: Array<{ legal_path: string | null; page_number: number | null; chunk_index?: number }>,
+): boolean {
+  const pages = rows
+    .map((h) => h.page_number)
+    .filter((p): p is number => typeof p === 'number' && p > 0);
+  const pageMin = pages.length > 0 ? Math.min(...pages) : null;
+
+  const pasalNums = Array.from(
+    new Set(
+      rows
+        .map((h, i) => {
+          const key = extractTopSectionKey(h.legal_path, h.chunk_index ?? i);
+          const m = key.match(/^Pasal\s+(\d+)$/i);
+          return m ? Number(m[1]) : null;
+        })
+        .filter((n): n is number => n !== null),
+    ),
+  ).sort((a, b) => a - b);
+
+  let maxPasalGap = 0;
+  for (let i = 1; i < pasalNums.length; i += 1) {
+    maxPasalGap = Math.max(maxPasalGap, pasalNums[i] - pasalNums[i - 1]);
+  }
+  const maxPasal = pasalNums.length > 0 ? pasalNums[pasalNums.length - 1] : 0;
+  const minPasal = pasalNums.length > 0 ? pasalNums[0] : 0;
+  return (
+    (pageMin !== null && pageMin > 3) ||
+    (pasalNums.length >= 2 &&
+      (maxPasalGap >= 3 ||
+        minPasal > 2 ||
+        (maxPasal >= 6 && pasalNums.length / maxPasal < 0.55)))
+  );
+}
+
+export interface SummarySelectionOptions {
+  semanticHierarchy?: boolean;
+  queryText?: string;
+  domain?: string;
+  maxTotalChars?: number;
+}
+
+const SUMMARY_QUERY_STOPWORDS = new Set([
+  'buat', 'buatkan', 'buatin', 'ringkas', 'ringkasin', 'ringkasan', 'ringkaskan',
+  'rangkum', 'rangkuman', 'ikhtisar', 'garis', 'besar', 'inti', 'isi', 'pokok',
+  'jelaskan', 'jelasin', 'apa', 'yang', 'dari', 'tentang', 'peraturan', 'keputusan',
+  'gubernur', 'daerah', 'menteri', 'keuangan', 'pemerintah', 'undang', 'nomor', 'tahun',
+  'pergub', 'kepgub', 'perda', 'pmk', 'pp', 'uu', 'regulasi', 'dokumen', 'secara',
+  'keseluruhan', 'dan', 'atau', 'di', 'ke', 'pada', 'untuk', 'dengan', 'dalam', 'atas',
+]);
+
+function extractSummaryQueryFocusTerms(queryText?: string): Set<string> {
+  const out = new Set<string>();
+  if (!queryText) return out;
+  for (const tok of queryText.toLowerCase().match(/[a-z]{4,}/g) || []) {
+    if (!SUMMARY_QUERY_STOPWORDS.has(tok)) out.add(tok);
+  }
+  return out;
+}
+
+function buildChapterOutline(
+  mergedSections: Array<{ key: string; chapter: string | null }>,
+): string[] {
+  const chapterOrder: string[] = [];
+  const byChapter = new Map<string, string[]>();
+  for (const s of mergedSections) {
+    if (!s.chapter) continue;
+    if (!byChapter.has(s.chapter)) {
+      byChapter.set(s.chapter, []);
+      chapterOrder.push(s.chapter);
+    }
+    byChapter.get(s.chapter)!.push(s.key);
+  }
+  return chapterOrder.map((ch) => {
+    const keys = byChapter.get(ch)!;
+    if (keys.length === 1) return `${ch} (${keys[0]})`;
+    return `${ch} (${keys[0]}–${keys[keys.length - 1]})`;
+  });
+}
+
+/**
+ * Coverage-aware document summary selector.
+ * - Lite mode (default): sibling-ayat merging + stratified beginning-to-end sampling.
+ * - Original mode (`options.semanticHierarchy = true`): hierarchy-aware (BAB-guaranteed) +
+ *   semantic-importance scoring + adaptive character budget, avoiding low-value boilerplate
+ *   (enactment clauses, 1-line delegation stubs, recitals) while guaranteeing core chapters.
+ */
+export function selectStratifiedSummaryHits(
+  allDocChunks: SearchHit[],
+  maxHits: number,
+  maxCharsPerSection = 1400,
+  overridePartialExtract?: boolean,
+  options?: SummarySelectionOptions,
+): { hits: SearchHit[]; meta: DocumentSummaryMeta } {
+  const sorted = [...allDocChunks].sort(
+    (a, b) => (a.chunk_index ?? 0) - (b.chunk_index ?? 0),
+  );
+  const first = sorted[0];
+  const pages = sorted
+    .map((h) => h.page_number)
+    .filter((p): p is number => typeof p === 'number' && p > 0);
+  const pageMin = pages.length > 0 ? Math.min(...pages) : null;
+  const pageMax = pages.length > 0 ? Math.max(...pages) : null;
+
+  // 1. Group chunks by top-level section key and merge short sibling ayats
+  const sectionOrder: string[] = [];
+  const sectionGroups = new Map<string, SearchHit[]>();
+  for (let i = 0; i < sorted.length; i += 1) {
+    const h = sorted[i];
+    const key = extractTopSectionKey(h.legal_path, h.chunk_index ?? i);
+    if (!sectionGroups.has(key)) {
+      sectionGroups.set(key, []);
+      sectionOrder.push(key);
+    }
+    sectionGroups.get(key)!.push(h);
+  }
+
+  const mergedSections: Array<{
+    key: string;
+    chapter: string | null;
+    orderIdx: number;
+    hit: SearchHit;
+  }> = sectionOrder.map((key, orderIdx) => {
+    const group = sectionGroups.get(key)!;
+    const chapter = group.find((g) => g.chapter_label)?.chapter_label ?? null;
+    const displayPath =
+      options?.semanticHierarchy && chapter && !/^BAB\b/i.test(key)
+        ? `${chapter} > ${key}`
+        : key;
+    if (group.length === 1) {
+      return {
+        key,
+        chapter,
+        orderIdx,
+        hit: {
+          ...group[0],
+          legal_path: options?.semanticHierarchy ? displayPath : group[0].legal_path,
+          context_role: 'primary',
+        },
+      };
+    }
+    const parts: string[] = [];
+    let totalLen = 0;
+    let truncated = false;
+    for (const item of group) {
+      const piece = item.content.trim();
+      if (!piece) continue;
+      if (totalLen + piece.length > maxCharsPerSection && parts.length > 0) {
+        truncated = true;
+        break;
+      }
+      parts.push(piece);
+      totalLen += piece.length + 1;
+    }
+    // Preserve closing operative predicate (e.g. "dicabut dan dinyatakan tidak berlaku")
+    // whenever a long multi-chunk article is capped before its final chunk.
+    if (truncated) {
+      const lastPiece = group[group.length - 1].content.trim();
+      if (lastPiece) {
+        const tail = lastPiece.length > 280 ? lastPiece.slice(-280).trim() : lastPiece;
+        if (!parts.some((p) => p.includes(tail.slice(-60)))) {
+          parts.push(`[...]\n${tail}`);
+        }
+      }
+    }
+    const base = group[0];
+    return {
+      key,
+      chapter,
+      orderIdx,
+      hit: {
+        ...base,
+        legal_path: displayPath,
+        content: parts.join('\n'),
+        context_role: 'primary',
+      },
+    };
+  });
+
+  // 2. Universal partial-corpus extract detection (evaluated on full doc when provided)
+  const isPartialCorpusExtract =
+    typeof overridePartialExtract === 'boolean'
+      ? overridePartialExtract
+      : detectPartialCorpusExtract(sorted);
+
+  const chapterOutline = buildChapterOutline(mergedSections);
+
+  // 3. Selection across sections
+  const cap = Math.max(2, maxHits);
+  let chosen: Array<{ key: string; chapter: string | null; orderIdx: number; hit: SearchHit }>;
+
+  if (options?.semanticHierarchy) {
+    const maxTotalChars = options.maxTotalChars ?? 11_500;
+    const focusTerms = extractSummaryQueryFocusTerms(options.queryText);
+    const preferPbb = !options.domain || options.domain === 'pbb-p2';
+
+    const scored = mergedSections.map((s) => ({
+      ...s,
+      importance: scoreSectionSemanticImportance(
+        s.key,
+        s.hit.content,
+        focusTerms,
+        preferPbb,
+      ),
+    }));
+
+    // Adaptive cap based on distinct substantive chapters (for Original GPU)
+    const chapterGroups = new Map<string, typeof scored>();
+    for (const s of scored) {
+      if (!s.chapter) continue;
+      if (!chapterGroups.has(s.chapter)) chapterGroups.set(s.chapter, []);
+      chapterGroups.get(s.chapter)!.push(s);
+    }
+    const substantiveChapters = Array.from(chapterGroups.entries()).filter(
+      ([, items]) => Math.max(...items.map((x) => x.importance)) > -2.0,
+    );
+    const adaptiveCap =
+      substantiveChapters.length > 0
+        ? Math.min(Math.max(cap, substantiveChapters.length + 2), 11)
+        : Math.min(Math.max(cap, 8), 10);
+
+    const picked = new Map<number, (typeof scored)[number]>();
+    let totalChars = 0;
+    const tryPick = (item: (typeof scored)[number]): boolean => {
+      if (picked.has(item.orderIdx)) return false;
+      const itemLen = item.hit.content.length;
+      if (picked.size >= 4 && totalChars + itemLen > maxTotalChars) return false;
+      picked.set(item.orderIdx, item);
+      totalChars += itemLen;
+      return true;
+    };
+
+    if (substantiveChapters.length >= 2) {
+      // Stage A: Guarantee the highest-importance section from EVERY substantive chapter (BAB)
+      for (const [, items] of substantiveChapters) {
+        const best = [...items].sort((a, b) => b.importance - a.importance)[0];
+        if (best && picked.size < adaptiveCap) {
+          tryPick(best);
+        }
+      }
+    } else {
+      // Documents without BAB (e.g. Kepgub / SE): guarantee top operative section in early/mid/late bands
+      const operative = scored.filter((s) => s.importance > -2.0);
+      const pool = operative.length >= 3 ? operative : scored;
+      const bandCount = Math.min(3, pool.length);
+      for (let b = 0; b < bandCount; b += 1) {
+        const start = Math.floor((b * pool.length) / bandCount);
+        const end = Math.max(start + 1, Math.floor(((b + 1) * pool.length) / bandCount));
+        const bandBest = [...pool.slice(start, end)].sort(
+          (a, b2) => b2.importance - a.importance,
+        )[0];
+        if (bandBest && picked.size < adaptiveCap) {
+          tryPick(bandBest);
+        }
+      }
+    }
+
+    // Stage B: Fill remaining budget with highest semantic-importance unselected sections
+    const remaining = [...scored]
+      .filter((s) => !picked.has(s.orderIdx) && s.importance > -2.0)
+      .sort((a, b) => b.importance - a.importance);
+    for (const item of remaining) {
+      if (picked.size >= adaptiveCap) break;
+      tryPick(item);
+    }
+
+    // Safety fallback if a tiny document only had boilerplate/low-score sections
+    if (picked.size === 0) {
+      for (const item of scored.slice(0, cap)) {
+        tryPick(item);
+      }
+    }
+
+    // Restore natural document reading order (BAB I -> BAB akhir)
+    chosen = Array.from(picked.values()).sort((a, b) => a.orderIdx - b.orderIdx);
+  } else if (mergedSections.length <= cap) {
+    chosen = mergedSections;
+  } else {
+    // Lite mode: preserve existing stratified beginning-to-end sampling untouched
+    const substantive = mergedSections.filter((s) => !/^Pasal\s+1$/i.test(s.key));
+    const pool = substantive.length >= cap ? substantive : mergedSections;
+    const pickedIndices = new Set<number>();
+    const step = (pool.length - 1) / (cap - 1);
+    for (let k = 0; k < cap; k += 1) {
+      pickedIndices.add(Math.round(k * step));
+    }
+    chosen = Array.from(pickedIndices)
+      .sort((a, b) => a - b)
+      .map((idx) => pool[idx]);
+  }
+
+  return {
+    hits: chosen.map((c) => c.hit),
+    meta: {
+      document_id: first?.document_id ?? '',
+      document_title: first?.title ?? '',
+      total_indexed_chunks: sorted.length,
+      selected_chunks: chosen.length,
+      page_min: pageMin,
+      page_max: pageMax,
+      indexed_sections: sectionOrder,
+      selected_sections: chosen.map((c) =>
+        options?.semanticHierarchy && c.chapter && !/^BAB\b/i.test(c.key)
+          ? `${c.chapter} ${c.key}`
+          : c.key,
+      ),
+      is_partial_corpus_extract: isPartialCorpusExtract,
+      is_stratified_subset: mergedSections.length > chosen.length,
+      ...(chapterOutline.length > 0 ? { chapter_outline: chapterOutline } : {}),
+    },
+  };
+}
+
+export interface ProgressiveDeepeningOptions {
+  profile: 'original' | 'lite';
+  queryText?: string;
+  domain?: string;
+  maxCharsPerSection?: number;
+  maxTotalChars?: number;
+}
+
+/**
+ * Shared progressive multi-turn context expansion (benefits both Original GPU and Lite CPU).
+ * Preserves high-importance anchor sections from the previous turn (preventing substance loss)
+ * while adding NEW unseen substantive sections from the same document within profile budget.
+ */
+export function selectProgressiveDeepeningHits(
+  allDocChunks: SearchHit[],
+  priorSectionKeys: Set<string>,
+  options: ProgressiveDeepeningOptions,
+): {
+  hits: SearchHit[];
+  preservedPriorCount: number;
+  addedNewCount: number;
+  chapterOutline: string[];
+} {
+  const sorted = [...allDocChunks].sort(
+    (a, b) => (a.chunk_index ?? 0) - (b.chunk_index ?? 0),
+  );
+  const maxCharsPerSection =
+    options.maxCharsPerSection ?? (options.profile === 'original' ? 1600 : 1200);
+  const maxTotalChars =
+    options.maxTotalChars ?? (options.profile === 'original' ? 13_000 : 5_500);
+  const priorQuota = options.profile === 'original' ? 6 : 3;
+  const newQuota = options.profile === 'original' ? 6 : 3;
+  const maxHits = priorQuota + newQuota;
+
+  const sectionOrder: string[] = [];
+  const sectionGroups = new Map<string, SearchHit[]>();
+  for (let i = 0; i < sorted.length; i += 1) {
+    const h = sorted[i];
+    const key = extractTopSectionKey(h.legal_path, h.chunk_index ?? i);
+    if (!sectionGroups.has(key)) {
+      sectionGroups.set(key, []);
+      sectionOrder.push(key);
+    }
+    sectionGroups.get(key)!.push(h);
+  }
+
+  const focusTerms = extractSummaryQueryFocusTerms(options.queryText);
+  const preferPbb = !options.domain || options.domain === 'pbb-p2';
+
+  const mergedSections = sectionOrder.map((key, orderIdx) => {
+    const group = sectionGroups.get(key)!;
+    const chapter = group.find((g) => g.chapter_label)?.chapter_label ?? null;
+    const displayPath = chapter && !/^BAB\b/i.test(key) ? `${chapter} > ${key}` : key;
+    const parts: string[] = [];
+    let totalLen = 0;
+    let truncated = false;
+    for (const item of group) {
+      const piece = item.content.trim();
+      if (!piece) continue;
+      if (totalLen + piece.length > maxCharsPerSection && parts.length > 0) {
+        truncated = true;
+        break;
+      }
+      parts.push(piece);
+      totalLen += piece.length + 1;
+    }
+    if (truncated) {
+      const lastPiece = group[group.length - 1].content.trim();
+      if (lastPiece) {
+        const tail = lastPiece.length > 280 ? lastPiece.slice(-280).trim() : lastPiece;
+        if (!parts.some((p) => p.includes(tail.slice(-60)))) {
+          parts.push(`[...]\n${tail}`);
+        }
+      }
+    }
+    const base = group[0];
+    const content = parts.join('\n') || base.content;
+    const normKey = key.toLowerCase();
+    const isPrior = priorSectionKeys.has(normKey);
+    const importance = scoreSectionSemanticImportance(key, content, focusTerms, preferPbb);
+    return {
+      key,
+      chapter,
+      orderIdx,
+      isPrior,
+      importance,
+      hit: {
+        ...base,
+        legal_path: displayPath,
+        content,
+        context_role: (isPrior ? 'primary' : 'expanded') as 'primary' | 'expanded',
+      },
+    };
+  });
+
+  const chapterOutline = buildChapterOutline(mergedSections);
+  const picked = new Map<number, (typeof mergedSections)[number]>();
+  let totalChars = 0;
+  let preservedPriorCount = 0;
+  let addedNewCount = 0;
+
+  const tryPick = (item: (typeof mergedSections)[number]): boolean => {
+    if (picked.has(item.orderIdx)) return false;
+    const itemLen = item.hit.content.length;
+    if (picked.size >= 3 && totalChars + itemLen > maxTotalChars) return false;
+    picked.set(item.orderIdx, item);
+    totalChars += itemLen;
+    if (item.isPrior) preservedPriorCount += 1;
+    else addedNewCount += 1;
+    return true;
+  };
+
+  // 1. Preserve highest-importance prior anchor sections so zero core substance is lost
+  const priorPool = mergedSections
+    .filter((s) => s.isPrior && s.importance > -4.0)
+    .sort((a, b) => b.importance - a.importance);
+  for (const item of priorPool) {
+    if (preservedPriorCount >= priorQuota) break;
+    tryPick(item);
+  }
+
+  // 2. Add NEW unseen substantive sections (preferring chapters/topics not yet covered)
+  const unseenPool = mergedSections
+    .filter((s) => !s.isPrior && s.importance > -2.0)
+    .sort((a, b) => b.importance - a.importance);
+  for (const item of unseenPool) {
+    if (addedNewCount >= newQuota || picked.size >= maxHits) break;
+    tryPick(item);
+  }
+
+  // 3. Backfill remaining slots with any additional substantive prior or unseen sections
+  if (picked.size < maxHits) {
+    const rest = mergedSections
+      .filter((s) => !picked.has(s.orderIdx) && s.importance > -2.0)
+      .sort((a, b) => b.importance - a.importance);
+    for (const item of rest) {
+      if (picked.size >= maxHits) break;
+      tryPick(item);
+    }
+  }
+
+  // Restore natural document reading order
+  const chosen = Array.from(picked.values()).sort((a, b) => a.orderIdx - b.orderIdx);
+  return {
+    hits: chosen.map((c) => c.hit),
+    preservedPriorCount,
+    addedNewCount,
+    chapterOutline,
+  };
 }
 
 const GENERIC_TITLE_TOPIC_STOPWORDS = new Set([
@@ -537,6 +1209,123 @@ export class HybridSearchService implements OnApplicationBootstrap {
       }
     }
     const hasExplicitDoc = Boolean(docPattern || fuzzyDocId);
+    const isComparisonQuery = /\b(?:banding(?:kan|in)?|bedanya|perbedaan|vs\b|dibanding(?:kan)?)\b/i.test(
+      normQuery,
+    );
+    const isSingleDocSummary =
+      !missingRequestedDoc &&
+      hasExplicitDoc &&
+      pasals.size === 0 &&
+      !isComparisonQuery &&
+      SINGLE_DOC_SUMMARY_RE.test(normQuery) &&
+      !/\b(?:definisi|pengertian|arti\s+dari|apa\s+itu|apa\s+yang\s+dimaksud)\b/i.test(normQuery);
+
+    if (isSingleDocSummary) {
+      const tSummarySql = Date.now();
+      const targetDocRes = await this.pool.query<{ id: string }>(
+        fuzzyDocId
+          ? `SELECT id FROM documents WHERE status = 'active' AND theme_code = $1 AND id = $2 LIMIT 1`
+          : `SELECT id FROM documents WHERE status = 'active' AND theme_code = $1 AND title ~* $2
+             ORDER BY COALESCE((regexp_match(title, 'Tahun\\s+(\\d{4})', 'i'))[1]::int, 0) DESC
+             LIMIT 1`,
+        [domain, fuzzyDocId ?? docPattern],
+      );
+      const targetDocId = targetDocRes.rows[0]?.id;
+      if (targetDocId) {
+        const docChunksRes = await this.pool.query<
+          RawRow & { metadata_json?: Record<string, unknown> | null }
+        >(
+          `SELECT
+            c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+            c.page_number, c.legal_path, c.content, c.metadata_json,
+            d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+            1.0::float AS score
+           FROM document_chunks c
+           JOIN documents d ON d.id = c.document_id
+           WHERE d.id = $1
+           ORDER BY c.chunk_index ASC`,
+          [targetDocId],
+        );
+        if (docChunksRes.rows.length > 0) {
+          const allDocTopicSet = new Set<string>();
+          for (const r of docChunksRes.rows) {
+            const tags = r.metadata_json?.topic_tags;
+            if (Array.isArray(tags)) {
+              for (const t of tags) {
+                if (typeof t === 'string' && t) allDocTopicSet.add(t);
+              }
+            }
+          }
+          const otherTopics = formatOtherTopicLabels(allDocTopicSet, domain);
+          const relevantRows = docChunksRes.rows.filter((r) =>
+            isChunkRelevantToDomain(r.metadata_json?.topic_tags, domain),
+          );
+          const summarySourceRows =
+            relevantRows.length > 0 ? relevantRows : docChunksRes.rows;
+
+          const allDocHits: SearchHit[] = summarySourceRows.map((r) => ({
+            chunk_id: r.chunk_id,
+            document_id: r.document_id,
+            chunk_index: r.chunk_index,
+            title: r.title,
+            theme_code: r.theme_code,
+            page_number: r.page_number,
+            legal_path: r.legal_path,
+            chapter_label: extractChapterLabel(r.metadata_json?.km_legal_path, r.legal_path),
+            content: r.content,
+            source_url: r.source_url,
+            pdf_url: r.pdf_url,
+            portal_label: r.portal_label,
+            pdf_mode: r.pdf_mode,
+            legal_status: r.legal_status,
+            context_role: 'primary',
+            scores: {
+              vector: 1,
+              fts: 0,
+              trgm: 0,
+              pasal_boost: 0,
+              passage_boost: 0,
+              rerank_logit: null,
+              final: 1,
+            },
+          }));
+          const fullDocPartialExtract = detectPartialCorpusExtract(docChunksRes.rows);
+          const aiProfile = loadAppConfig().aiProfile;
+          const summaryMaxHits = aiProfile === 'original' ? 9 : 5;
+          const { hits: summaryHits, meta } = selectStratifiedSummaryHits(
+            allDocHits,
+            summaryMaxHits,
+            aiProfile === 'original' ? 1600 : 1400,
+            fullDocPartialExtract,
+            aiProfile === 'original'
+              ? {
+                  semanticHierarchy: true,
+                  queryText: normQuery,
+                  domain,
+                  maxTotalChars: 11_500,
+                }
+              : undefined,
+          );
+          if (otherTopics.length > 0) {
+            meta.other_document_topics = otherTopics;
+          }
+          return {
+            hits: summaryHits,
+            missing_requested_doc: null,
+            document_summary_meta: meta,
+            timings_ms: {
+              embed: embedMs,
+              sql: Date.now() - tSummarySql,
+              rerank: 0,
+              total: Date.now() - t0,
+            },
+            candidates_considered: allDocHits.length,
+          };
+        }
+      }
+    }
+
+    const allowedTopicTags = domainToAllowedTopicTags(domain);
 
     const [vecRows, ftsRows, trgmRows, pasalRows, docRows] = await Promise.all([
       queryVecLiteral
@@ -550,9 +1339,10 @@ export class HybridSearchService implements OnApplicationBootstrap {
                FROM document_chunks c
                JOIN documents d ON d.id = c.document_id
                WHERE d.status = 'active' AND d.theme_code = $2 AND c.embedding IS NOT NULL
+                 AND (c.metadata_json->'topic_tags' IS NULL OR c.metadata_json->'topic_tags' ?| $3::text[])
                ORDER BY c.embedding <=> $1::vector ASC
                LIMIT 30`,
-              [queryVecLiteral, domain],
+              [queryVecLiteral, domain, allowedTopicTags],
             )
             .then((r) => r.rows)
         : Promise.resolve([] as RawRow[]),
@@ -568,9 +1358,10 @@ export class HybridSearchService implements OnApplicationBootstrap {
            JOIN documents d ON d.id = c.document_id
            WHERE d.status = 'active' AND d.theme_code = $2
              AND c.tsv @@ plainto_tsquery('indonesian', $1)
+             AND (c.metadata_json->'topic_tags' IS NULL OR c.metadata_json->'topic_tags' ?| $3::text[])
            ORDER BY score DESC
            LIMIT 30`,
-          [ftsQueryText, domain],
+          [ftsQueryText, domain, allowedTopicTags],
         )
         .then((r) => r.rows),
 
@@ -585,9 +1376,10 @@ export class HybridSearchService implements OnApplicationBootstrap {
            JOIN documents d ON d.id = c.document_id
            WHERE d.status = 'active' AND d.theme_code = $2
              AND similarity(c.content, $1) > 0.05
+             AND (c.metadata_json->'topic_tags' IS NULL OR c.metadata_json->'topic_tags' ?| $3::text[])
            ORDER BY score DESC
            LIMIT 20`,
-          [normQuery, domain],
+          [normQuery, domain, allowedTopicTags],
         )
         .then((r) => r.rows),
 
@@ -603,8 +1395,9 @@ export class HybridSearchService implements OnApplicationBootstrap {
                JOIN documents d ON d.id = c.document_id
                WHERE d.status = 'active' AND d.theme_code = $1
                  AND (c.legal_path ~* $2 OR c.content ~* $2)
+                 AND (c.metadata_json->'topic_tags' IS NULL OR c.metadata_json->'topic_tags' ?| $3::text[])
                LIMIT 25`,
-              [domain, `\\mPasal\\s+(${Array.from(pasals).join('|')})\\M`],
+              [domain, `\\mPasal\\s+(${Array.from(pasals).join('|')})\\M`, allowedTopicTags],
             )
             .then((r) => r.rows)
         : Promise.resolve([] as RawRow[]),
@@ -622,6 +1415,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
                    JOIN documents d ON d.id = c.document_id
                    WHERE d.status = 'active' AND d.theme_code = $2
                      AND d.id = $3 AND c.embedding IS NOT NULL
+                     AND (c.metadata_json->'topic_tags' IS NULL OR c.metadata_json->'topic_tags' ?| $4::text[])
                    ORDER BY c.embedding <=> $1::vector ASC
                    LIMIT 20`
                 : `SELECT
@@ -633,9 +1427,10 @@ export class HybridSearchService implements OnApplicationBootstrap {
                    JOIN documents d ON d.id = c.document_id
                    WHERE d.status = 'active' AND d.theme_code = $2
                      AND d.title ~* $3 AND c.embedding IS NOT NULL
+                     AND (c.metadata_json->'topic_tags' IS NULL OR c.metadata_json->'topic_tags' ?| $4::text[])
                    ORDER BY c.embedding <=> $1::vector ASC
                    LIMIT 20`,
-              [queryVecLiteral, domain, fuzzyDocId ?? docPattern],
+              [queryVecLiteral, domain, fuzzyDocId ?? docPattern, allowedTopicTags],
             )
             .then((r) => r.rows)
         : Promise.resolve([] as RawRow[]),
@@ -978,13 +1773,13 @@ export class HybridSearchService implements OnApplicationBootstrap {
           repealEvidenceIds.add(h.chunk_id);
           h.scores.final += 1.5 / (rrfK + idx + 1);
         });
-        // If the matched repeal article splits across adjacent chunks (e.g. list of revoked
-        // regulations in chunk N and "dicabut dan dinyatakan tidak berlaku" in chunk N+1),
-        // fetch chunk N+1 so the LLM has the explicit revocation clause.
-        const splitTop = repealRes.rows.find(
+        // If any matched repeal article splits across adjacent chunks (e.g. list of revoked
+        // regulations in chunk N and "dicabut dan dinyatakan tidak berlaku" in chunk N+1..N+2),
+        // fetch the closing chunk so the LLM always sees both the regulation name and "dicabut".
+        const splitRows = repealRes.rows.filter(
           (r) => !/(?:dicabut|tidak\s+berlaku)/i.test(r.content) && r.chunk_index !== undefined,
         );
-        if (splitTop) {
+        for (const splitTop of splitRows) {
           const contRes = await this.pool.query<RawRow>(
             `SELECT
               c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
@@ -993,18 +1788,30 @@ export class HybridSearchService implements OnApplicationBootstrap {
               1.0::float AS score
              FROM document_chunks c
              JOIN documents d ON d.id = c.document_id
-             WHERE d.id = $1 AND c.chunk_index = $2
+             WHERE d.id = $1 AND c.chunk_index IN ($2, $3)
                AND c.content ~* '(dicabut|tidak berlaku)'
+             ORDER BY c.chunk_index ASC
              LIMIT 1`,
-            [splitTop.document_id, splitTop.chunk_index + 1],
+            [splitTop.document_id, splitTop.chunk_index + 1, splitTop.chunk_index + 2],
           );
           contRes.rows.forEach((r) => {
-            // Stitch chunk N+1 directly onto chunk N so the full revocation clause
-            // (list of revoked regulations + "dicabut dan dinyatakan tidak berlaku")
-            // stays in one contiguous, properly ordered citation instead of two out-of-order hits.
             const parentHit = map.get(splitTop.chunk_id);
             if (parentHit && !parentHit.content.includes(r.content.slice(0, 40))) {
               parentHit.content = `${parentHit.content.trim()}\n${r.content.trim()}`;
+              parentHit.scores.final += 0.5;
+            }
+            // Remove unstitched sibling chunks of the same repeal article (e.g. truncated head/tail
+            // slices of Pasal 116) so the LLM sees one unambiguous, complete revocation clause.
+            for (const [cid, h] of map.entries()) {
+              if (
+                cid !== splitTop.chunk_id &&
+                h.document_id === splitTop.document_id &&
+                h.legal_path &&
+                splitTop.legal_path &&
+                h.legal_path === splitTop.legal_path
+              ) {
+                map.delete(cid);
+              }
             }
           });
         }
@@ -1273,9 +2080,19 @@ export class HybridSearchService implements OnApplicationBootstrap {
       primaryTop,
       Math.max(0, topK - primaryTop.length),
     );
+    // Backfill any unused slots from remaining filtered candidates (deduplicated)
+    // when expandArticleNeighbors finds fewer neighbors than topK - primaryTop.length.
+    const seenIds = new Set(expandedHits.map((h) => h.chunk_id));
+    const mergedHits = [...expandedHits];
+    for (const cand of filtered) {
+      if (mergedHits.length >= topK) break;
+      if (seenIds.has(cand.chunk_id)) continue;
+      seenIds.add(cand.chunk_id);
+      mergedHits.push(cand);
+    }
 
     return {
-      hits: expandedHits.slice(0, topK),
+      hits: mergedHits.slice(0, topK),
       missing_requested_doc: missingRequestedDoc,
       timings_ms: {
         embed: embedMs,
@@ -1299,12 +2116,14 @@ export class HybridSearchService implements OnApplicationBootstrap {
       yearFrom?: number | null;
       yearTo?: number | null;
       limit?: number;
+      offset?: number;
       hierarchyRank?: number | null;
       hierarchyRanks?: number[] | null;
     },
   ): Promise<DocumentCatalogResponse> {
     const t0 = Date.now();
     const limit = Math.min(20, Math.max(1, options?.limit ?? 10));
+    const safeOffset = Math.max(0, Math.floor(options?.offset ?? 0));
     const res = await this.pool.query<{
       id: string;
       title: string;
@@ -1401,7 +2220,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
       }));
 
     let selectedItems: CatalogDocumentItem[];
-    if (options?.hierarchyRanks && options.hierarchyRanks.length > 1) {
+    if (safeOffset === 0 && options?.hierarchyRanks && options.hierarchyRanks.length > 1) {
       // Round-robin balanced sampling across requested regulation types so no requested type is starved
       const perRank = Math.max(1, Math.ceil(limit / options.hierarchyRanks.length));
       const picked: CatalogDocumentItem[] = [];
@@ -1411,7 +2230,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
       }
       selectedItems = picked.slice(0, Math.max(limit, options.hierarchyRanks.length * 2));
     } else {
-      selectedItems = filtered.slice(0, limit);
+      selectedItems = filtered.slice(safeOffset, safeOffset + limit);
     }
 
     return {
@@ -1421,6 +2240,127 @@ export class HybridSearchService implements OnApplicationBootstrap {
       year_max: yearMax,
       type_counts: typeCounts,
       items: selectedItems,
+      sql_ms: Date.now() - t0,
+    };
+  }
+
+  async expandDocumentDeepening(params: {
+    priorHits: SearchHit[];
+    query: string;
+    domain: string;
+    profile: 'original' | 'lite';
+  }): Promise<{
+    hits: SearchHit[];
+    document_title: string;
+    preserved_prior_count: number;
+    added_new_count: number;
+    chapter_outline: string[];
+    other_document_topics: string[];
+    sql_ms: number;
+  } | null> {
+    const t0 = Date.now();
+    if (!params.priorHits || params.priorHits.length === 0) return null;
+
+    // Identify dominant prior document (only use single-doc expansion when prior hits anchor to 1 doc)
+    const docCounts = new Map<string, { id: string; title: string; count: number }>();
+    for (const h of params.priorHits) {
+      const key = (h.document_id || h.title || '').trim().toLowerCase();
+      if (!key) continue;
+      const cur = docCounts.get(key) || { id: h.document_id || '', title: h.title || '', count: 0 };
+      cur.count += 1;
+      docCounts.set(key, cur);
+    }
+    if (docCounts.size !== 1) return null;
+    const anchor = Array.from(docCounts.values())[0];
+
+    let targetDocId = anchor.id;
+    if (!targetDocId && anchor.title) {
+      const found = await this.pool.query<{ id: string }>(
+        `SELECT id FROM documents WHERE status = 'active' AND theme_code = $1 AND LOWER(title) = LOWER($2) LIMIT 1`,
+        [params.domain, anchor.title],
+      );
+      targetDocId = found.rows[0]?.id || '';
+    }
+    if (!targetDocId) return null;
+
+    const docChunksRes = await this.pool.query<
+      RawRow & { metadata_json?: Record<string, unknown> | null }
+    >(
+      `SELECT
+        c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+        c.page_number, c.legal_path, c.content, c.metadata_json,
+        d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+        1.0::float AS score
+       FROM document_chunks c
+       JOIN documents d ON d.id = c.document_id
+       WHERE d.id = $1 AND d.status = 'active'
+       ORDER BY c.chunk_index ASC`,
+      [targetDocId],
+    );
+    if (docChunksRes.rows.length === 0) return null;
+
+    const allDocTopicSet = new Set<string>();
+    for (const r of docChunksRes.rows) {
+      const tags = r.metadata_json?.topic_tags;
+      if (Array.isArray(tags)) {
+        for (const t of tags) {
+          if (typeof t === 'string' && t) allDocTopicSet.add(t);
+        }
+      }
+    }
+    const otherTopics = formatOtherTopicLabels(allDocTopicSet, params.domain);
+    const relevantRows = docChunksRes.rows.filter((r) =>
+      isChunkRelevantToDomain(r.metadata_json?.topic_tags, params.domain),
+    );
+    const sourceRows = relevantRows.length > 0 ? relevantRows : docChunksRes.rows;
+
+    const allDocHits: SearchHit[] = sourceRows.map((r) => ({
+      chunk_id: r.chunk_id,
+      document_id: r.document_id,
+      chunk_index: r.chunk_index,
+      title: r.title,
+      theme_code: r.theme_code,
+      page_number: r.page_number,
+      legal_path: r.legal_path,
+      chapter_label: extractChapterLabel(r.metadata_json?.km_legal_path, r.legal_path),
+      content: r.content,
+      source_url: r.source_url,
+      pdf_url: r.pdf_url,
+      portal_label: r.portal_label,
+      pdf_mode: r.pdf_mode,
+      legal_status: r.legal_status,
+      context_role: 'primary',
+      scores: {
+        vector: 1,
+        fts: 0,
+        trgm: 0,
+        pasal_boost: 0,
+        passage_boost: 0,
+        rerank_logit: null,
+        final: 1,
+      },
+    }));
+
+    const priorKeys = new Set<string>();
+    for (let i = 0; i < params.priorHits.length; i += 1) {
+      const k = extractTopSectionKey(params.priorHits[i].legal_path, i).toLowerCase();
+      priorKeys.add(k);
+    }
+
+    const expanded = selectProgressiveDeepeningHits(allDocHits, priorKeys, {
+      profile: params.profile,
+      queryText: params.query,
+      domain: params.domain,
+    });
+    if (expanded.hits.length === 0) return null;
+
+    return {
+      hits: expanded.hits,
+      document_title: docChunksRes.rows[0].title,
+      preserved_prior_count: expanded.preservedPriorCount,
+      added_new_count: expanded.addedNewCount,
+      chapter_outline: expanded.chapterOutline,
+      other_document_topics: otherTopics,
       sql_ms: Date.now() - t0,
     };
   }

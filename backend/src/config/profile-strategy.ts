@@ -116,6 +116,7 @@ const ORIGINAL_RAG_SYSTEM_PROMPT =
   '- Awali langsung dengan 1-2 kalimat yang menjawab inti pertanyaan (DILARANG membuka dengan "Berdasarkan kutipan yang diberikan", DILARANG menempelkan judul peraturan HURUF KAPITAL semua, dan tanpa basa-basi penutup bertele-tele atau emoji berlebihan).\n' +
   '- Sajikan rincian dalam daftar bernomor (1., 2., 3.) atau poin ringkas dengan kata kunci ditebalkan agar cepat dibaca — padatkan substansi pasal tanpa menyalin paragraf hukum mentah yang panjang, kecuali pengguna secara eksplisit meminta penjelasan detail atau kutipan utuh.\n' +
   '- Gunakan nama resmi peraturan dari sumber (jangan meniru typo pengguna seperti "Kephub").\n' +
+  '- Istilah baku PBB-P2 (DILARANG mengarang kepanjangan lain): NJOP (Nilai Jual Objek Pajak), NJOPTKP (NJOP Tidak Kena Pajak), NJKP (NJOP Kena Pajak), SPPT (Surat Pemberitahuan Pajak Terutang), NOP (Nomor Objek Pajak), ZNT (Zona Nilai Tanah), NIR (Nilai Indikasi Rata-Rata), DBKB (Daftar Biaya Komponen Bangunan), JPB (Jenis Penggunaan Bangunan).\n' +
   '- Jaga ketepatan makna hukum (tarif, persentase, syarat, pengecualian, negasi, pihak, NJOP); tulis angka/persen normal (0,5% atau 100%, DILARANG format LaTeX seperti $$...$$ atau $0,5\\%$), dan koreksi secara lugas serta sopan bila asumsi pengguna keliru.\n' +
   '- Sertakan nomor Pasal dan ayat secara eksplisit di dalam kalimat bila tersedia; tandai sitasi cukup dengan [1], [2] saja (DILARANG menulis "[PERATURAN ...]" atau "[Referensi: ...]").\n' +
   '- Abaikan definisi umum yang tidak ditanyakan serta artefak OCR; gunakan dokumen yang diminta pengguna dan sampaikan jujur bila kutipan kosong atau tidak mendukung tanpa mengarang.';
@@ -215,7 +216,7 @@ const ORIGINAL_STRATEGY: ProfileStrategy = {
     calcMaxTokens: 1000,
     socialMaxTokens: 320,
     catalogMaxTokens: 1200,
-    catalogLimit: 12,
+    catalogLimit: 5,
   },
   sampling: {
     ragTemperature: 0.15,

@@ -4,6 +4,7 @@ import { Response } from 'express';
 import { Pool } from 'pg';
 import { PG_POOL } from '../db/database.module';
 import {
+  DocumentSummaryMeta,
   extractNumberYearPair,
   HybridSearchService,
   SearchHit,
@@ -46,13 +47,114 @@ const CATALOG_TYPE_MATCHERS: ReadonlyArray<readonly [number, RegExp]> = [
   [1, /\b(?:undang[- ]undang|\buu\b)/i],
   [2, /\b(?:peraturan\s+pemerintah|\bpp\b)/i],
   [3, /\b(?:peraturan\s+daerah|perda)\b/i],
-  [4, /\b(?:peraturan\s+menteri(?:\s+keuangan)?|pmk)\b/i],
+  [4, /\b(?:peraturan\s+menteri(?:\s+keuangan)?|pmk|permenkeu)\b/i],
   [5, /\b(?:peraturan\s+gubernur|pergub)\b/i],
   [6, /\b(?:keputusan\s+gubernur|kepgub)\b/i],
   [7, /\b(?:keputusan\s+kepala\s+badan|kepbapenda|kepkaban)\b/i],
   [8, /\b(?:surat\s+edaran|\bse\b)/i],
   [9, /\b(?:instruksi\s+gubernur|ingub)\b/i],
 ];
+
+export const CATALOG_EXPAND_LIST_RE =
+  /\b(?:lebih\s+(?:banyak|lengkap)|sebanyak[- ]?banyaknya|sebisa(?:nya|mu)|semua(?:nya)?|selengkapnya|tampil(?:in|kan)\s+(?:lebih|semua|lagi|daft?ar|datftar)|sebut(?:in|kan)\s+(?:lebih|semua|lagi|sebisa|sebanyak|\d{1,3})|lihat\s+(?:daft?ar|datftar|lebih|semua)|daft?ar(?:nya)?\s+(?:lebih\s+)?lengkap|datftar|yang\s+lain(?:nya)?|sisanya|selebihnya|lainnya|ada\s+lagi|lanjut(?:kan|in)?|selanjutnya|berikutnya|dst\b|paparkan\s+(?:semua|lebih|regulasi|daft?ar|peraturan))\b/i;
+
+const CATALOG_NEXT_PAGE_RE =
+  /\b(?:lanjut(?:kan|in)?|selanjutnya|berikutnya|sisanya|selebihnya|yang\s+belum\s+disebut|yang\s+lain(?:nya)?|halaman\s+berikutnya|dst\b)\b/i;
+
+export function parseCatalogPagination(
+  query: string,
+  history?: HistoryTurnInput[],
+): { offset: number; requestedLimit: number | null } {
+  // 1. Explicit range: e.g. "13 sampai 25", "13-25", "13 s/d 25", "13 dst ... sampai 25"
+  const rangeMatch = query.match(
+    /\b(\d{1,3})\s*(?:(?:-|–|s\.?\/?d\.?|sampai(?:\s+dengan)?|hingga)|dst\.?(?:\s+\w+){0,4}\s+(?:sampai(?:\s+dengan)?|hingga))\s*(\d{1,3})\b/i,
+  );
+  if (rangeMatch) {
+    const startNum = Number(rangeMatch[1]);
+    const endNum = Number(rangeMatch[2]);
+    if (startNum >= 1 && startNum <= 200 && endNum >= startNum && endNum <= 250) {
+      return {
+        offset: startNum - 1,
+        requestedLimit: Math.min(15, endNum - startNum + 1),
+      };
+    }
+  }
+
+  // 2. Explicit start number: e.g. "13 dst", "mulai dari 13", "lanjut 13"
+  const startMatch =
+    query.match(/\b(\d{1,3})\s*(?:dst\b|seterusnya|ke\s*atas|sampai\s+habis)/i) ||
+    query.match(/\b(?:lanjut(?:kan|in)?(?:\s+sebut(?:kan|in))?|mulai(?:\s+dari)?|dari|nomor|urutan)\s*(?:ke[- ]?)?(\d{1,3})\b/i);
+  if (startMatch) {
+    const startNum = Number(startMatch[1]);
+    if (startNum >= 2 && startNum <= 200) {
+      return { offset: startNum - 1, requestedLimit: null };
+    }
+  }
+
+  // 3. Implicit continuation ("sisanya", "lanjut", "berikutnya"): count unique catalog refs already shown
+  if (CATALOG_NEXT_PAGE_RE.test(query) && Array.isArray(history) && history.length > 0) {
+    const shownTitles = new Set<string>();
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const turn = history[i];
+      if (!turn || turn.role !== 'assistant') continue;
+      const refs = Array.isArray(turn.references) ? turn.references : [];
+      const isCatRefs =
+        refs.length > 0 &&
+        refs.every((r) => /^Tahun\s+\d{4}$/i.test(String(r.legal_path || '').trim()));
+      if (!isCatRefs) {
+        if (shownTitles.size > 0) break;
+        continue;
+      }
+      // Skip 1-ref "count only" / apology turns so they don't pollute pagination count
+      if (refs.length === 1 && shownTitles.size > 0) continue;
+      for (const r of refs) {
+        const key = String(r.document_name || r.doc_name || r.title || '').trim().toLowerCase();
+        if (key) shownTitles.add(key);
+      }
+      // Stop if we hit a previous turn that started from item 1 (standard page boundary)
+      if (/^\s*1\.\s+/m.test(String(turn.content || ''))) break;
+    }
+    if (shownTitles.size > 0) {
+      return { offset: shownTitles.size, requestedLimit: null };
+    }
+  }
+
+  return { offset: 0, requestedLimit: null };
+}
+
+export function isPriorCatalogAssistantTurn(history?: HistoryTurnInput[]): boolean {
+  if (!Array.isArray(history) || history.length === 0) return false;
+  const lastAssistant = [...history]
+    .reverse()
+    .find((h) => h && h.role === 'assistant' && h.content);
+  if (!lastAssistant) return false;
+  const hasCatalogRefs =
+    Array.isArray(lastAssistant.references) &&
+    lastAssistant.references.length > 0 &&
+    lastAssistant.references.every((r) => /^Tahun\s+\d{4}$/i.test(String(r.legal_path || '').trim()));
+  if (hasCatalogRefs) return true;
+  return /\b(?:daftar\s+lebih\s+lengkap|contoh\s+regulasi\s+terbaru|dalam\s+katalog|basis\s+data\s+aktif)\b/i.test(
+    String(lastAssistant.content || ''),
+  );
+}
+
+export function resolveCatalogFollowupRanks(
+  query: string,
+  history?: HistoryTurnInput[],
+): number[] | null {
+  const direct = extractCatalogHierarchyRanks(query);
+  if (direct && direct.length > 0) return direct;
+  if (!Array.isArray(history)) return null;
+  const recentUsers = [...history]
+    .reverse()
+    .filter((h) => h && h.role === 'user' && h.content)
+    .slice(0, 6);
+  for (const u of recentUsers) {
+    const inherited = extractCatalogHierarchyRanks(String(u.content));
+    if (inherited && inherited.length > 0) return inherited;
+  }
+  return null;
+}
 
 const SUBSTANTIVE_FACT_CHECK_RE =
   /%|\b(?:bener\s+ga|benar\s+(?:tidak|nggak|gak)|hoax|hoaks|otomatis\s+bebas|tanpa\s+syarat|miliar|milyar|juta|persen)\b/i;
@@ -97,6 +199,9 @@ export interface ChatStreamRequest {
 
 export const REUSE_FOLLOWUP_RE =
   /\b(?:jelas(?:in|kan)\s+lebih\s+(?:simpel|sederhana|singkat)|pakai\s+bahasa\s+sehari|ringkas(?:in|kan)|ringkas\s+(?:dong|aja|\d+\s+poin)|persingkat|singkat(?:in|kan)|singkat\s+(?:dong|aja|\d+\s+poin)|rangkum|maksudnya\s+gimana|poin\s+pentingnya|masuk\s+(?:yang\s+mana|kategori\s+mana|kelompok\s+mana))\b/i;
+
+export const DEEPEN_FOLLOWUP_RE =
+  /\b(?:lebih\s+(?:lengkap|rinci|detail|mendalam|lanjut|komprehensif)|jelas(?:in|kan)\s+(?:lebih|secara)\s+(?:lengkap|rinci|detail|mendalam|lanjut|jelas)|urai(?:kan|in)|jabarkan|perdalam|detail(?:kan|nya)|rincian(?:nya)?|lengkap(?:in|kan|nya)|tambah(?:in|kan)\s+(?:detail|rincian|penjelasan|informasi)|kupas\s+(?:tuntas|lebih)|bahas\s+(?:lebih|secara)\s+(?:lengkap|rinci|detail|mendalam))\b/i;
 
 const CONTEXTUAL_TURN_RE =
   /\b(?:itu|tersebut|tadi|sebelumnya|poin\s+\d|ayat\s+tersebut|pasal\s+tersebut|bagaimana\s+jika|kalau\s+(?:begitu|ruko|rumah|apartemen|rusun|tanah|gedung|kantor|punya)|masuk\s+yang\s+mana|lalu|terus)\b/i;
@@ -450,33 +555,39 @@ export class ChatService implements OnApplicationBootstrap {
       yearFrom?: number | null;
       yearTo?: number | null;
       requestedLimit?: number | null;
+      offset?: number;
       hierarchyRank?: number | null;
       hierarchyRanks?: number[] | null;
+      forceFullList?: boolean;
     },
   ): Promise<void> {
     const cfg = loadAppConfig();
     const strategy = getProfileStrategy(cfg.aiProfile);
     this.writeEvent(res, { type: 'status', text: 'Memeriksa katalog regulasi…' });
 
+    const safeOffset = Math.max(0, Math.floor(params.offset ?? 0));
     const isCountOnlyQuery =
-      /\b(?:berapa\s+banyak|ada\s+berapa|ada\s+brp|punya\s+berapa|jumlah\s+(?:dokumen|regulasi|peraturan|pmk|pergub|perda|kepgub|kepbapenda|ingub|uu|pp))\b/i.test(
+      safeOffset === 0 &&
+      /\b(?:berapa\s+banyak|ada\s+berapa|ada\s+brp|punya\s+berapa|jumlah\s+(?:dokumen|regulasi|peraturan|pmk|permenkeu|pergub|perda|kepgub|kepbapenda|kepkaban|ingub|uu|pp|se))\b/i.test(
         params.query,
       ) &&
-      !/\b(?:sebut(?:in|kan)\s+(?:semua|daftar|apa|\d+)|tampil(?:in|kan)|daftar|list|apa\s+saja|apa\s+aja)\b/i.test(
+      !/\b(?:sebut(?:in|kan)\s+(?:semua|daft?ar|datftar|apa|lebih|sebanyak|sebisa|\d+)|tampil(?:in|kan)|daft?ar|datftar|list|apa\s+saja|apa\s+aja|lebih\s+(?:banyak|lengkap)|sebanyak)\b/i.test(
         params.query,
       );
-    const effectiveLimit = Math.min(
-      15,
-      Math.max(
-        1,
-        params.requestedLimit ??
-          (isCountOnlyQuery ? 3 : strategy.budget.catalogLimit),
-      ),
-    );
+    const wantsFullList =
+      safeOffset > 0 ||
+      Boolean(params.forceFullList) ||
+      (!isCountOnlyQuery && CATALOG_EXPAND_LIST_RE.test(params.query));
+    const maxListCap = cfg.aiProfile === 'original' ? 15 : 10;
+    const requestedOrDefault = wantsFullList
+      ? Math.max(params.requestedLimit ?? 0, strategy.budget.catalogLimit, 12)
+      : (params.requestedLimit ?? (isCountOnlyQuery ? 3 : strategy.budget.catalogLimit));
+    const effectiveLimit = Math.min(maxListCap, Math.max(1, requestedOrDefault));
     const catalog = await this.hybridSearchService.getDocumentCatalog(params.domain, {
       yearFrom: params.yearFrom,
       yearTo: params.yearTo,
       limit: effectiveLimit,
+      offset: safeOffset,
       hierarchyRank: params.hierarchyRank,
       hierarchyRanks: params.hierarchyRanks,
     });
@@ -491,9 +602,11 @@ export class ChatService implements OnApplicationBootstrap {
           ? ` untuk rentang tahun ${params.yearFrom ?? ''}–${params.yearTo ?? ''}`
           : '';
       const emptyMsg =
-        `Belum ditemukan regulasi aktif untuk kategori ${params.domain}${reqRange} pada basis data sistem saat ini. ` +
-        `Basis data aktif saat ini memuat ${catalog.total_active} dokumen dengan rentang tahun ${rangeStr}. ` +
-        'Silakan sebutkan rentang tahun lain atau tanyakan regulasi terbaru secara umum.';
+        safeOffset > 0 && catalog.filtered_count > 0
+          ? `Seluruh ${catalog.filtered_count} regulasi pada kategori tersebut sudah ditampilkan sebelumnya (urutan 1 sampai ${catalog.filtered_count}).`
+          : `Belum ditemukan regulasi aktif untuk kategori ${params.domain}${reqRange} pada basis data sistem saat ini. ` +
+            `Basis data aktif saat ini memuat ${catalog.total_active} dokumen dengan rentang tahun ${rangeStr}. ` +
+            'Silakan sebutkan rentang tahun lain atau tanyakan regulasi terbaru secara umum.';
       this.writeEvent(res, { type: 'token', delta: emptyMsg });
       const durationMs = Date.now() - params.startedAt;
       this.writeEvent(res, {
@@ -559,7 +672,10 @@ export class ChatService implements OnApplicationBootstrap {
     const catalogLines = catalog.items.map((item, idx) => {
       const title = this.formatReadableDocTitle(item.title);
       const yr = item.year ? `Tahun ${item.year}` : '';
-      return `[${idx + 1}] ${title}${yr ? ` (${yr})` : ''}`;
+      const displayNum = safeOffset + idx + 1;
+      return safeOffset > 0
+        ? `${displayNum}. ${title}${yr ? ` (${yr})` : ''} [${idx + 1}]`
+        : `[${idx + 1}] ${title}${yr ? ` (${yr})` : ''}`;
     });
 
     const activeRanks =
@@ -586,14 +702,14 @@ export class ChatService implements OnApplicationBootstrap {
               const label = rankLabels[rank] || 'jenis ini';
               const found = catalog.type_counts.find((t) => t.label === label);
               const count = found ? found.count : 0;
-              return `JUMLAH EKSAK ${label} aktif di basis data: ${count} dokumen.`;
+              return `Total ${label} aktif di basis data: ${count} dokumen.`;
             });
             return `\n${lines.join('\n')}`;
           })()
         : '';
     const typeSummaryStr =
       activeRanks.length === 0 && catalog.type_counts.length > 0
-        ? `\nRincian jenis peraturan aktif di basis data (${catalog.total_active} dokumen):\n` +
+        ? `\nRincian ${catalog.type_counts.length} jenis peraturan aktif di basis data (total ${catalog.total_active} dokumen):\n` +
           catalog.type_counts.map((t) => `- ${t.label} = ${t.count} dokumen`).join('\n')
         : '';
     const yearRangeLabel =
@@ -602,15 +718,32 @@ export class ChatService implements OnApplicationBootstrap {
           ? `tahun ${params.yearFrom}`
           : `rentang tahun ${params.yearFrom ?? ''}–${params.yearTo ?? ''}`
         : null;
+    const startNum = safeOffset + 1;
+    const endNum = safeOffset + catalog.items.length;
+    const remainingAfter = Math.max(0, catalog.filtered_count - endNum);
+    const listDisplayDirective =
+      safeOffset > 0
+        ? `\nINSTRUKSI DAFTAR LANJUTAN: Data di bawah adalah urutan ke-${startNum} sampai ke-${endNum} dari total ${catalog.filtered_count} dokumen. Tampilkan SELURUH ${catalog.items.length} regulasi satu per satu menggunakan nomor urut ${startNum}. sampai ${endNum}. disertai sitasi [1]..[${catalog.items.length}] (JANGAN menyebut tidak punya data).` +
+          (remainingAfter > 0
+            ? ` Di penutup, beri tahu bahwa masih ada ${remainingAfter} dokumen berikutnya jika ingin dilanjutkan.`
+            : ' Di penutup, beri tahu bahwa seluruh daftar dokumen pada kategori ini telah ditampilkan lengkap.')
+        : wantsFullList || (!isCountOnlyQuery && catalog.items.length > 3)
+          ? `\nINSTRUKSI DAFTAR LENGKAP: Tampilkan SELURUH ${catalog.items.length} regulasi di bawah ini satu per satu dalam daftar bernomor [1]..[${catalog.items.length}] (DILARANG memangkas menjadi 1-3 contoh).` +
+            (remainingAfter > 0
+              ? ` Di penutup, beri tahu secara natural bahwa masih ada ${remainingAfter} dokumen berikutnya jika pengguna ingin melanjutkan (mis. nomor ${endNum + 1} dst.).`
+              : '')
+          : '';
     const scopeNote = yearRangeLabel
-      ? `JUMLAH EKSAK regulasi aktif ${params.domain} untuk ${yearRangeLabel}: ${catalog.filtered_count} dokumen ` +
-        `(dari total ${catalog.total_active} dokumen seluruh tahun ${catalog.year_min ?? '?'}–${catalog.year_max ?? '?'}). ` +
+      ? `Total regulasi aktif ${params.domain} untuk ${yearRangeLabel}: ${catalog.filtered_count} dokumen ` +
+        `(dari total ${catalog.total_active} dokumen dan ${catalog.type_counts.length} jenis peraturan, rentang tahun ${catalog.year_min ?? '?'}–${catalog.year_max ?? '?'}). ` +
         `Data berikut menampilkan ${catalog.items.length} regulasi untuk ${yearRangeLabel}.` +
-        focusedTypeNote
-      : `Cakupan basis data aktif ${params.domain}: ${catalog.total_active} dokumen (${catalog.year_min ?? '?'}–${catalog.year_max ?? '?'}). ` +
-        `Data berikut menampilkan ${catalog.items.length} contoh regulasi terbaru.` +
         focusedTypeNote +
-        typeSummaryStr;
+        listDisplayDirective
+      : `Cakupan basis data aktif ${params.domain}: ${catalog.total_active} dokumen (${catalog.type_counts.length} jenis peraturan, tahun ${catalog.year_min ?? '?'}–${catalog.year_max ?? '?'}). ` +
+        `Data berikut menampilkan ${catalog.items.length} regulasi terbaru.` +
+        focusedTypeNote +
+        typeSummaryStr +
+        listDisplayDirective;
 
     const userContent =
       `${scopeNote}\n\n` +
@@ -1462,13 +1595,44 @@ export class ChatService implements OnApplicationBootstrap {
         /\b(?:dokumen|regulasi|peraturan|aturan|database|basis\s+data|sistem|tersimpan|pergub|perda|kepgub|pmk|pp|uu|kepbapenda|ingub|surat\s+edaran)\b/i.test(
           query,
         );
-      if (isExplicitDocCountQuery) {
-        const uniqueYears = Array.from(
+      const isCatalogExpandFollowup =
+        !detectedCalc &&
+        !otherTax &&
+        !preHasSpecificDocRef &&
+        !SUBSTANTIVE_FACT_CHECK_RE.test(query) &&
+        !REGISTER_OBJECT_SERVICE_RE.test(query) &&
+        !SUBSTANTIVE_CATALOG_EXCLUSION_RE.test(query) &&
+        isPriorCatalogAssistantTurn(req.history) &&
+        CATALOG_EXPAND_LIST_RE.test(query);
+
+      if (isExplicitDocCountQuery || isCatalogExpandFollowup) {
+        let uniqueYears = Array.from(
           new Set(Array.from(query.matchAll(/\b(20\d{2})\b/g)).map((m) => Number(m[1]))),
         ).sort((a, b) => a - b);
+        if (isCatalogExpandFollowup && uniqueYears.length === 0 && Array.isArray(req.history)) {
+          const prevUserWithYear = [...req.history]
+            .reverse()
+            .filter((h) => h && h.role === 'user' && h.content)
+            .slice(0, 6)
+            .find((u) => /\b20\d{2}\b/.test(String(u.content)));
+          if (prevUserWithYear) {
+            uniqueYears = Array.from(
+              new Set(
+                Array.from(String(prevUserWithYear.content).matchAll(/\b(20\d{2})\b/g)).map((m) =>
+                  Number(m[1]),
+                ),
+              ),
+            ).sort((a, b) => a - b);
+          }
+        }
         const yearFrom = uniqueYears.length >= 1 ? uniqueYears[0] : null;
         const yearTo = uniqueYears.length >= 1 ? uniqueYears[uniqueYears.length - 1] : null;
-        const filteredRanks = extractCatalogHierarchyRanks(query);
+        const filteredRanks = isCatalogExpandFollowup
+          ? resolveCatalogFollowupRanks(query, req.history)
+          : extractCatalogHierarchyRanks(query);
+        const pagination = isCatalogExpandFollowup
+          ? parseCatalogPagination(query, req.history)
+          : { offset: 0, requestedLimit: null };
         await this.streamDocumentCatalog(res, abortController.signal, {
           query,
           domain,
@@ -1480,9 +1644,11 @@ export class ChatService implements OnApplicationBootstrap {
           routerMs: 0,
           yearFrom,
           yearTo,
-          requestedLimit: null,
+          requestedLimit: pagination.requestedLimit,
+          offset: pagination.offset,
           hierarchyRank: filteredRanks?.length === 1 ? filteredRanks[0] : null,
           hierarchyRanks: filteredRanks,
+          forceFullList: isCatalogExpandFollowup,
         });
         doneSent = true;
         res.end();
@@ -1523,12 +1689,15 @@ export class ChatService implements OnApplicationBootstrap {
             query,
           ) ||
           (TAX_DOMAIN_SIGNAL_RE.test(query) && query.trim().split(/\s+/).length >= 5);
+        const isDeepenRequest = DEEPEN_FOLLOWUP_RE.test(query);
         // Evaluate discourse_act === 'reformat_previous' BEFORE tool_route branches
         // so short reformat prompts (e.g. "ringkas dong") are never hijacked by clarify,
-        // BUT never hijack when the user asks a standalone new tax question (e.g. "jelasin singkat dong apa itu pbb-p2").
+        // BUT never hijack standalone new tax questions OR deepening/elaboration follow-ups
+        // (which require fresh RAG context expansion rather than padding the old summary).
         if (
           universalDecision.discourse_act === 'reformat_previous' &&
           !isStandaloneTaxQuestion &&
+          !isDeepenRequest &&
           Array.isArray(req.history)
         ) {
           const lastAssistant = [...req.history]
@@ -1566,7 +1735,7 @@ export class ChatService implements OnApplicationBootstrap {
           !isRegisterObjectService &&
           !SUBSTANTIVE_CATALOG_EXCLUSION_RE.test(query) &&
           (universalDecision.requested_limit !== null ||
-            /\b(?:regulasi|peraturan|aturan|kebijakan|daftar\s+(?:regulasi|peraturan|aturan|dokumen|kebijakan)|list|terbaru|apa\s+saja|apa\s+aja|tahun\s+20\d{2}|jenis|pergub|perda|kepgub|pmk|pp|uu|kepbapenda|ingub|instruksi\s+gubernur|surat\s+edaran|berapa\s+banyak|ada\s+berapa|ada\s+brp|punya\s+berapa|jumlah\s+(?:dokumen|regulasi|peraturan)|database|basis\s+data)\b/i.test(
+            /\b(?:regulasi|peraturan|aturan|kebijakan|daft?ar|datftar|list|terbaru|apa\s+saja|apa\s+aja|tahun\s+20\d{2}|jenis|pergub|perda|kepgub|pmk|permenkeu|pp|uu|kepbapenda|kepkaban|ingub|instruksi\s+gubernur|surat\s+edaran|berapa\s+banyak|ada\s+berapa|ada\s+brp|punya\s+berapa|jumlah\s+(?:dokumen|regulasi|peraturan)|database|basis\s+data|sebanyak|selengkapnya|paparkan)\b/i.test(
               query,
             ));
         if (universalDecision.tool_route === 'document_catalog' && !canUseCatalog) {
@@ -1583,7 +1752,8 @@ export class ChatService implements OnApplicationBootstrap {
           const parsedCount = countMatch ? Number(countMatch[1] || countMatch[2]) : null;
           const fallbackLimit =
             parsedCount && parsedCount >= 1 && parsedCount <= 15 ? parsedCount : null;
-          const filteredRanks = extractCatalogHierarchyRanks(query);
+          const filteredRanks = resolveCatalogFollowupRanks(query, req.history);
+          const pagination = parseCatalogPagination(query, req.history);
           await this.streamDocumentCatalog(res, abortController.signal, {
             query,
             domain,
@@ -1595,7 +1765,9 @@ export class ChatService implements OnApplicationBootstrap {
             routerMs,
             yearFrom: universalDecision.year_from,
             yearTo: universalDecision.year_to,
-            requestedLimit: universalDecision.requested_limit ?? fallbackLimit,
+            requestedLimit:
+              pagination.requestedLimit ?? universalDecision.requested_limit ?? fallbackLimit,
+            offset: pagination.offset,
             hierarchyRank: filteredRanks?.length === 1 ? filteredRanks[0] : null,
             hierarchyRanks: filteredRanks,
           });
@@ -1767,20 +1939,36 @@ export class ChatService implements OnApplicationBootstrap {
       // 5. Multi-turn room_memories + Evidence Reuse (paritas v1 lines 787-805 & 900-910)
       const roomMemory = await this.loadRoomMemory(req.room_id);
       const priorHits = this.extractPriorEvidenceHits(req.history);
+      const isDeepenFollowup =
+        DEEPEN_FOLLOWUP_RE.test(query) &&
+        !hasRequestedDocument(query) &&
+        priorHits.length > 0;
       const introducesNewTaxTopic =
         hasRequestedDocument(query) ||
         /\b(?:apa\s+(?:itu|yang\s+dimaksud)|bagaimana\s+cara|cara\s+(?:urus|ngurus|daftar|ajukan|ngajuin)|syarat|berapa\s+(?:tarif|denda|batas|persen))\b/i.test(
           query,
         ) ||
         (TAX_DOMAIN_SIGNAL_RE.test(query) && query.trim().split(/\s+/).length >= 5);
-      const isReuseFollowup = REUSE_FOLLOWUP_RE.test(query) && !introducesNewTaxTopic;
+      const isReuseFollowup =
+        REUSE_FOLLOWUP_RE.test(query) && !introducesNewTaxTopic && !isDeepenFollowup;
       const canReuseEvidence = isReuseFollowup && priorHits.length > 0;
       const latestPrevUserText = (Array.isArray(req.history) ? [...req.history].reverse() : []).find(
         (h) => h?.role === 'user' && h.content && String(h.content).trim() !== query,
       )?.content;
+      const lastAssistantText = (Array.isArray(req.history) ? [...req.history].reverse() : []).find(
+        (h) => h?.role === 'assistant' && h.content,
+      )?.content;
 
       let hits: SearchHit[] = [];
       let missingRequestedDoc: string | null = null;
+      let documentSummaryMeta: DocumentSummaryMeta | null = null;
+      let deepeningMeta: {
+        document_title?: string;
+        preserved_prior_count: number;
+        added_new_count: number;
+        chapter_outline?: string[];
+        other_document_topics?: string[];
+      } | null = null;
       let retrievalTimings = { embed: 0, sql: 0, rerank: 0, total: 0 };
       let evidenceReused = false;
 
@@ -1791,6 +1979,29 @@ export class ChatService implements OnApplicationBootstrap {
         evidenceReused = true;
       } else {
         this.writeEvent(res, { type: 'status', text: 'Mencari sumber…' });
+        // Progressive multi-turn single-document deepening (shared GPU + CPU, profile-budgeted)
+        let handledByDocDeepening = false;
+        if (isDeepenFollowup) {
+          const docExpanded = await this.hybridSearchService.expandDocumentDeepening({
+            priorHits,
+            query,
+            domain,
+            profile: cfg.aiProfile,
+          });
+          if (docExpanded && docExpanded.hits.length > 0) {
+            hits = docExpanded.hits;
+            deepeningMeta = {
+              document_title: docExpanded.document_title,
+              preserved_prior_count: docExpanded.preserved_prior_count,
+              added_new_count: docExpanded.added_new_count,
+              chapter_outline: docExpanded.chapter_outline,
+              other_document_topics: docExpanded.other_document_topics,
+            };
+            retrievalTimings = { embed: 0, sql: docExpanded.sql_ms, rerank: 0, total: docExpanded.sql_ms };
+            handledByDocDeepening = true;
+          }
+        }
+        if (!handledByDocDeepening) {
         // Never let a small 1.7B router's clean_query overwrite an already-valid regulation name
         // OR inject a hallucinated regulation number (e.g. copied from a few-shot example).
         const safeCleanQuery =
@@ -1823,51 +2034,93 @@ export class ChatService implements OnApplicationBootstrap {
         const isShortContextual =
           (CONTEXTUAL_TURN_RE.test(query) ||
             universalDecision?.discourse_act === 'followup' ||
-            /\b(?:jelas(?:in|kan)\s+lebih|lebih\s+(?:detail|lanjut|jelas)|detailnya)\b/i.test(
+            isDeepenFollowup ||
+            /\b(?:jelas(?:in|kan)\s+lebih|lebih\s+(?:detail|lanjut|jelas|lengkap|rinci)|detailnya)\b/i.test(
               query,
             )) &&
-          query.trim().length < 75;
+          query.trim().length < 95;
         if (
-          (isShortContextual || isReuseFollowup) &&
+          (isShortContextual || isReuseFollowup || isDeepenFollowup) &&
           !hasRequestedDocument(retrievalQuery) &&
           Array.isArray(req.history)
         ) {
           const prevUser = [...req.history]
             .reverse()
-            .find((h) => h?.role === 'user' && h.content && !REUSE_FOLLOWUP_RE.test(String(h.content)))?.content;
+            .find(
+              (h) =>
+                h?.role === 'user' &&
+                h.content &&
+                !REUSE_FOLLOWUP_RE.test(String(h.content)) &&
+                !DEEPEN_FOLLOWUP_RE.test(String(h.content)),
+            )?.content;
           if (prevUser) {
-            // Strip explicit regulation numbers (e.g. "Perda 1 Tahun 2024") from prevUser
-            // so a prior turn's document filter NEVER hijacks a new topic like "pembebasan 100%".
-            const cleanPrev = String(prevUser)
-              .replace(
-                /\b(?:perda|pergub|kepgub|kepbapenda|pmk|pp|uu|peraturan\s+\w+|keputusan\s+\w+|undang[- ]undang)\s+(?:nomor|no\.?)?\s*\d+\s*(?:\/|tahun\s+)\d{4}\b/gi,
-                ' ',
-              )
-              .replace(/\bpasal\s+\d+(?:\s+ayat\s*\(\d+\))?/gi, ' ')
-              .replace(/\s+/g, ' ')
-              .trim();
-            if (cleanPrev && TAX_DOMAIN_SIGNAL_RE.test(cleanPrev)) {
+            const rawPrev = String(prevUser).replace(/\s+/g, ' ').trim();
+            // Only strip explicit regulation numbers when the current turn introduces a NEW tax topic;
+            // when deepening/continuing the same subject, keep the regulation identity intact!
+            const anchoredPrev =
+              isDeepenFollowup || !introducesNewTaxTopic
+                ? rawPrev
+                : rawPrev
+                    .replace(
+                      /\b(?:perda|pergub|kepgub|kepbapenda|pmk|pp|uu|peraturan\s+\w+|keputusan\s+\w+|undang[- ]undang)\s+(?:nomor|no\.?)?\s*\d+\s*(?:\/|tahun\s+)\d{4}\b/gi,
+                      ' ',
+                    )
+                    .replace(/\bpasal\s+\d+(?:\s+ayat\s*\(\d+\))?/gi, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+            if (anchoredPrev && TAX_DOMAIN_SIGNAL_RE.test(anchoredPrev)) {
               retrievalQuery = isReuseFollowup
-                ? cleanPrev.slice(0, 320)
-                : `${cleanPrev.slice(0, 220)} ${query}`;
+                ? anchoredPrev.slice(0, 320)
+                : `${anchoredPrev.slice(0, 240)} ${query}`;
             }
           }
         }
         if (detectedCalc && asksLegalBasisWithCalc) {
           retrievalQuery = `${retrievalQuery} Pergub 17 tahun 2024 persentase NJOP 40% hunian 60% selain hunian tanah kosong`;
         }
+        const effectiveTopK = isDeepenFollowup
+          ? cfg.aiProfile === 'original'
+            ? Math.min(12, budget.ragTopK + 4)
+            : Math.min(7, budget.ragTopK + 2)
+          : budget.ragTopK;
         const searchResult = await this.hybridSearchService.search(
           retrievalQuery,
           domain,
-          budget.ragTopK,
+          effectiveTopK,
         );
         hits = searchResult.hits;
         missingRequestedDoc = searchResult.missing_requested_doc;
+        documentSummaryMeta = searchResult.document_summary_meta ?? null;
         retrievalTimings = searchResult.timings_ms;
+        // For multi-doc deepening, preserve key prior hits alongside newly retrieved hits
+        // so prior substance is never dropped while enriching with new chunks.
+        if (isDeepenFollowup && priorHits.length > 0 && !missingRequestedDoc) {
+          const dedupKey = (h: SearchHit) =>
+            `${(h.title || '').trim().toLowerCase()}|${(h.legal_path || '').trim().toLowerCase()}|${h.page_number ?? ''}`;
+          const seenKeys = new Set(hits.map(dedupKey));
+          const preserved: SearchHit[] = [];
+          const priorCap = cfg.aiProfile === 'original' ? 4 : 2;
+          for (const ph of priorHits) {
+            if (preserved.length >= priorCap) break;
+            const k = dedupKey(ph);
+            if (!seenKeys.has(k) && ph.content.trim().length > 20) {
+              seenKeys.add(k);
+              preserved.push(ph);
+            }
+          }
+          if (preserved.length > 0) {
+            hits = [...preserved, ...hits].slice(0, effectiveTopK);
+          }
+          deepeningMeta = {
+            preserved_prior_count: preserved.length,
+            added_new_count: Math.max(0, hits.length - preserved.length),
+          };
+        }
         // If a contextual follow-up ("jelasin lebih dong") yields 0 hits, reuse prior verified hits
         if (hits.length === 0 && isShortContextual && priorHits.length > 0 && !missingRequestedDoc) {
           hits = priorHits;
           evidenceReused = true;
+        }
         }
       }
 
@@ -2008,6 +2261,12 @@ export class ChatService implements OnApplicationBootstrap {
           `Awali paragraf pertama dengan mengklarifikasi secara sopan bahwa "${missingRequestedDoc}" belum tersedia di sistem saat ini, ` +
           `kemudian di paragraf berikutnya jelaskan ketentuan alternatif dari dokumen yang tersedia di kutipan [1], [2], dst.\n\n`;
       }
+      if (deepeningMeta && lastAssistantText) {
+        const excerptLimit = cfg.aiProfile === 'original' ? 900 : 500;
+        userBody +=
+          `Ringkasan jawaban Anda sebelumnya (pertahankan seluruh substansi & makna hukumnya, jangan mengulang basa-basi, dan perkaya dengan rincian pasal/ayat baru dari kutipan di atas):\n` +
+          `${String(lastAssistantText).slice(0, excerptLimit)}\n\n`;
+      }
       userBody += `${query}${noThinkSuffix}`;
 
       const systemPrefixes: string[] = [];
@@ -2037,6 +2296,78 @@ export class ChatService implements OnApplicationBootstrap {
       if (universalDecision?.has_presupposition) {
         systemPrefixes.push(
           'VERIFIKASI ASUMSI PENGGUNA: Pengguna membawa asumsi atau pertanyaan menggiring. Periksa dulu syarat dan pengecualian di kutipan; jika asumsi pengguna keliru atau tidak mutlak, koreksi secara lugas dan sopan sebelum menjelaskan ketentuannya.',
+        );
+      }
+      if (documentSummaryMeta) {
+        const readableTitle = this.formatReadableDocTitle(documentSummaryMeta.document_title);
+        const pageRange =
+          documentSummaryMeta.page_min && documentSummaryMeta.page_max
+            ? documentSummaryMeta.page_min === documentSummaryMeta.page_max
+              ? `halaman ${documentSummaryMeta.page_min}`
+              : `halaman ${documentSummaryMeta.page_min}–${documentSummaryMeta.page_max}`
+            : 'halaman terindeks';
+        const indexedOutline =
+          documentSummaryMeta.indexed_sections.length > 14
+            ? `${documentSummaryMeta.indexed_sections.slice(0, 12).join(', ')}, ..., ${documentSummaryMeta.indexed_sections.slice(-2).join(', ')} (${documentSummaryMeta.indexed_sections.length} bagian)`
+            : documentSummaryMeta.indexed_sections.join(', ');
+        const selectedOutline = documentSummaryMeta.selected_sections.join(', ');
+        const otherTopics = documentSummaryMeta.other_document_topics || [];
+        const chapterOutline = documentSummaryMeta.chapter_outline || [];
+        const outlineNote =
+          chapterOutline.length > 0
+            ? ` STRUKTUR BAB DOKUMEN TERINDEKS: ${chapterOutline.join('; ')}.`
+            : '';
+        const multiTopicNote =
+          otherTopics.length > 0
+            ? ` CAKUPAN LINTAS TOPIK: Selain ketentuan umum dan topik utama yang sedang Anda buka, peraturan ini secara keseluruhan juga memuat pembahasan tentang ${otherTopics.join(', ')}. Sebutkan hal tersebut secara ringkas dalam 1 kalimat di pembukaan, lalu fokuskan rincian ringkasan pada ketentuan umum dan ketentuan yang relevan dengan kutipan bernomor.`
+            : '';
+        const commonSummaryRules =
+          ` ATURAN WAJIB RINGKASAN: (1) WAJIB sebutkan judul lengkap peraturan ("${readableTitle}") secara jelas di pembukaan jawaban; ` +
+          '(2) Susun ringkasan secara PROPORSIONAL mengikuti pilar/bab substansi utama dari awal hingga akhir (ruang lingkup/tujuan, mekanisme/tarif/kewajiban inti, pelaksanaan/pemeliharaan/integrasi, serta ketentuan penunjang penting yang ada pada kutipan) — jangan hanya berfokus pada 1 bab; ' +
+          '(3) DILARANG menghabiskan ruang jawaban dengan menyalin seluruh daftar definisi Pasal 1 satu per satu atau kalimat penutup standar ("mulai berlaku pada tanggal diundangkan") — cukup rangkum istilah kunci jika relevan; ' +
+          '(4) DILARANG mengarang kepanjangan singkatan/akronim (mis. NIR, ZNT, DBKB, NJKP) atau mengklaim isi bab yang tidak ada di kutipan — tulis singkatannya apa adanya dan setiap klaim hukum wajib memiliki sitasi [n] yang valid serta menyebut nomor Pasal-nya bila tersedia; ' +
+          '(5) Pastikan setiap penanda sitasi [n] benar-benar menunjuk ke nomor kutipan/pasal yang mendukung kalimat tersebut (jangan menukar [1] dengan [2], dan jangan mengulang daftar poin yang sama di pembuka dan isi); ' +
+          '(6) Tulis angka, simbol perbandingan, dan satuan dalam teks biasa (mis. ≤ 10.000 m², bukan LaTeX seperti $\\le$).';
+        const scopeGuidance = documentSummaryMeta.is_partial_corpus_extract
+          ? `PERINGATAN CAKUPAN PARSIAL (WAJIB DISAMPAIKAN JUJUR): Basis data sistem saat ini baru mengindeks sebagian pasal dari peraturan ini (${pageRange}; bagian terindeks: ${indexedOutline}). ` +
+            'Awali jawaban dengan 1 kalimat singkat dan transparan bahwa ringkasan berikut merangkum pasal-pasal yang terindeks di sistem (bukan seluruh isi peraturan dari awal hingga akhir), dan JANGAN menyajikan sebagian pasal ini seolah-olah merupakan ringkasan keseluruhan dokumen.' +
+            outlineNote +
+            multiTopicNote +
+            commonSummaryRules
+          : documentSummaryMeta.is_stratified_subset
+            ? `CAKUPAN DOKUMEN BERBASIS HIERARKI & SUBSTANSI: Peraturan ini memiliki ${documentSummaryMeta.indexed_sections.length} bagian terindeks (${pageRange}). ` +
+              `Kutipan [1]..[${documentSummaryMeta.selected_chunks}] telah dipilih berdasarkan hierarki BAB dan kepentingan substansi utama (${selectedOutline}). ` +
+              `Sebutkan secara natural dan ringkas bahwa ringkasan berikut merangkum pokok pengaturan dari pasal-pasal inti tersebut (${selectedOutline}), lalu sintesis seluruh kutipan secara komprehensif, proporsional per tema/bab, natural, dan tanpa pengulangan.` +
+              outlineNote +
+              multiTopicNote +
+              commonSummaryRules
+            : `CAKUPAN DOKUMEN: Seluruh bagian terindeks (${pageRange}; ${indexedOutline}) telah disertakan pada kutipan [1]..[${documentSummaryMeta.selected_chunks}]. ` +
+              'Sintesis seluruh substansi lintas pasal secara terstruktur, proporsional, dan ringkas tanpa pengulangan.' +
+              outlineNote +
+              multiTopicNote +
+              commonSummaryRules;
+        systemPrefixes.push(
+          `MODE RINGKASAN REGULASI (${readableTitle}): ${scopeGuidance}`,
+        );
+      }
+      if (deepeningMeta) {
+        const docLabel = deepeningMeta.document_title
+          ? ` (${this.formatReadableDocTitle(deepeningMeta.document_title)})`
+          : '';
+        const outlineStr =
+          deepeningMeta.chapter_outline && deepeningMeta.chapter_outline.length > 0
+            ? ` Struktur BAB dokumen: ${deepeningMeta.chapter_outline.join('; ')}.`
+            : '';
+        const otherTopicsStr =
+          deepeningMeta.other_document_topics && deepeningMeta.other_document_topics.length > 0
+            ? ` Peraturan ini juga mencakup ${deepeningMeta.other_document_topics.join(', ')}; fokuskan pendalaman pada ketentuan umum dan topik tab aktif.`
+            : '';
+        systemPrefixes.push(
+          `MODE PENDALAMAN MULTI-TURN${docLabel}: Pengguna meminta penjelasan lebih lengkap dan rinci dari jawaban sebelumnya.${outlineStr}${otherTopicsStr} ` +
+            'ATURAN WAJIB: (1) Pertahankan seluruh substansi dan fakta hukum inti dari jawaban sebelumnya tanpa mengubah atau mengontradiksi makna hukum; ' +
+            '(2) Perkaya secara progresif dengan rincian pasal, ayat, syarat, mekanisme, atau pengecualian BARU dari kutipan bernomor [1], [2], dst. yang belum dibahas sebelumnya; ' +
+            '(3) DILARANG memperpanjang jawaban hanya dengan mengulang kalimat atau basa-basi tanpa tambahan informasi substantif; ' +
+            '(4) Setiap rincian hukum wajib disertai penanda sitasi [n] yang akurat serta nomor Pasal-nya bila tersedia.',
         );
       }
       if (universalDecision?.style === 'table') {

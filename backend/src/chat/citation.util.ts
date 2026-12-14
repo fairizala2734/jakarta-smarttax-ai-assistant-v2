@@ -221,12 +221,42 @@ export function deduplicateRepeatedBlocks(text: string): string {
  * Remaps model citation markers [k] into strictly sequential [1], [2], ...
  * and returns references matching the exact v1 Frontend Panel Sumber v2 contract.
  */
+/**
+ * Deterministically converts simple inline LaTeX math spans (e.g. `$\le 10.000 \text{ m}^2$`,
+ * `$> 10.000 \text{ m}^2$`, `$0,5\%$`, `$\le 4$`) into clean plain-text Unicode symbols.
+ * Strictly scoped to `$...$` spans containing LaTeX commands, comparison operators, or `^2`/`^3`
+ * so ordinary currency values are never altered.
+ */
+export function normalizeInlineLatex(text: string): string {
+  if (!text || !text.includes('$')) return text;
+  return text.replace(/\$([^$\n]{1,80})\$/g, (full, inner: string) => {
+    const hasLatexOrMath =
+      /\\(?:le|leq|ge|geq|times|cdot|text|mathrm|%|lt|gt)\b|\\[%{}]|\^[23]\b|^[<>]\s*\d/.test(
+        inner.trim(),
+      );
+    if (!hasLatexOrMath) return full;
+    return inner
+      .replace(/\\(?:le|leq)\b/g, '≤')
+      .replace(/\\(?:ge|geq)\b/g, '≥')
+      .replace(/\\times\b/g, '×')
+      .replace(/\\cdot\b/g, '·')
+      .replace(/\\(?:text|mathrm)\{([^}]*)\}/g, '$1')
+      .replace(/\\%/g, '%')
+      .replace(/\^2\b/g, '²')
+      .replace(/\^3\b/g, '³')
+      .replace(/[{}]/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  });
+}
+
 export function remapSequentialCitations(
   answerText: string,
   hits: SearchHit[],
 ): { answer: string; references: AnswerReference[] } {
   // Normalize malformed model wrappers like [referensi: [1]] or [Referensi: 1] -> [1]
-  const cleanedAnswer = deduplicateRepeatedBlocks(answerText)
+  // and clean any inline LaTeX math operators/units into readable plain text.
+  const cleanedAnswer = normalizeInlineLatex(deduplicateRepeatedBlocks(answerText))
     .replace(/\[(?:referensi|kutipan|sumber)\s*:\s*\[(\d{1,2}[a-z]?)\]\]/gi, '[$1]')
     .replace(/\[(?:referensi|kutipan|sumber)\s*:\s*(\d{1,2}[a-z]?)\]/gi, '[$1]');
 
