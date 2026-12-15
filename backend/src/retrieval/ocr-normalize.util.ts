@@ -34,13 +34,21 @@ export function normalizeOcrForDisplay(text: string): string {
   );
 
   // 3. Unambiguous split/garbled Indonesian tax & legal terms observed in scanned PDFs
+  const hasTaxContext = /\b(?:pajak|pbb|skpd|sppt|sppi|wajib\s+pajak|keberatan|ketetapan)\b/i.test(out);
   out = out
     .replace(/\bPBB\s+-P2\b/g, 'PBB-P2')
     .replace(/\bNJO\s+PTKP\b/g, 'NJOPTKP')
     .replace(/\bS\s+TPD\b/g, 'STPD')
     .replace(/\bSPPI'(?=\s|$|[.,;])/g, 'SPPT')
-    .replace(/\bSPPI\b(?=\s+(?:tahun|PBB))/gi, 'SPPT')
+    .replace(/\bSPPI\b(?=\s+(?:tahun|PBB|dikirim|diterima|tersebut|sebagaimana|dimaksud|yang)\b)/gi, 'SPPT')
+    .replace(
+      /\b(pengiriman|penerimaan|tanggal|atas|atau|keberatan\s+atas|surat\s+ketetapan\s+atau)\s+SPPI\b/gi,
+      '$1 SPPT',
+    )
     .replace(/\bSPIPD\b/g, 'SPTPD')
+    .replace(/\b(ayat)\s*\([lI]\)/gi, '$1 (1)')
+    .replace(/(^|\n)(\s*)\(([2-9])1(?=\s+[A-Z])/gm, '$1$2($3)')
+    .replace(/\b(Pasal|Ayat|BAB)\s{2,}(\d+|[IVXLCDM]+)\b/gi, '$1 $2')
     .replace(/\bPeinberitahuan\b/g, 'Pemberitahuan')
     .replace(/\bpeinberitahuan\b/g, 'pemberitahuan')
     .replace(/\bper\s+mohonan\b/g, 'permohonan')
@@ -50,6 +58,10 @@ export function normalizeOcrForDisplay(text: string): string {
     .replace(/\bbangun\s+an\b/gi, (m) => (m[0] === 'B' ? 'Bangunan' : 'bangunan'))
     .replace(/\brettribusi\b/gi, (m) => (m[0] === 'R' ? 'Retribusi' : 'retribusi'))
     .replace(/BANGUI[}\]]JAN/gi, 'BANGUNAN');
+
+  if (hasTaxContext) {
+    out = out.replace(/\bSPPI\b(?=\s*[.,;:])/g, 'SPPT');
+  }
 
   return out;
 }

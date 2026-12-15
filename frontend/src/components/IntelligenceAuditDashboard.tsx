@@ -159,7 +159,7 @@ export default function IntelligenceAuditDashboard({
     void fetchTelemetry();
   }, [fetchTelemetry]);
 
-  async function handleRunBenchmark() {
+  async function handleRunBenchmark(mode: "retrieval_only" | "live_llm" = "retrieval_only") {
     if (isEvaluating) return;
     setIsEvaluating(true);
     setStatusBanner(null);
@@ -168,8 +168,8 @@ export default function IntelligenceAuditDashboard({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          trigger_event: "Manual Benchmark Audit Execution",
-          use_live_llm: false,
+          trigger_event: mode === "live_llm" ? "Manual Live LLM Audit Execution" : "Manual Retrieval Audit Execution", mode,
+          use_live_llm: mode === "live_llm",
         }),
       });
       if (!resp.ok) {
@@ -401,12 +401,12 @@ export default function IntelligenceAuditDashboard({
       <nav id="jst-dashboard-nav" aria-label="Navigasi dashboard">{([
         ["overview", "Ringkasan", SquaresFourIcon], ["sources", "Dokumen", FoldersIcon], ["evaluation", "Data & evaluasi", ShieldCheckIcon], ["health", "Kesehatan sistem", DatabaseIcon], ["logs", "Log sistem", ClockCounterClockwiseIcon], ["system", "Pengaturan", SlidersHorizontalIcon],
       ] as const).map(([key, label, Icon]) => <button key={key} onClick={() => {setPage(key);setNavOpen(false);}} aria-current={page === key ? "page" : undefined}><Icon size={19} weight={page === key ? "fill" : "regular"} /><span>{label}</span>{key === "sources" && <small>{vs?.total_documents ?? "—"}</small>}</button>)}</nav>
-      <div className="jst-sidebar-bottom"><div className="jst-model-status"><i className={hw?.ollama_online ? "is-online" : ""} /><div>{hw?.primary_llm || "Model lokal"}<small>{!data ? "Status belum tersedia" : hw?.ollama_online ? "Ollama terhubung" : "Ollama tidak terhubung"}</small></div></div>{onBackToChat && <button className="jst-chat-link" onClick={onBackToChat}><ArrowLeftIcon size={16} /> Buka ruang chat <ArrowUpRightIcon size={16} /></button>}</div>
+      <div className="jst-sidebar-bottom"><div className="jst-model-status"><i className={hw?.ollama_online ? "is-online" : ""} /><div>{hw?.primary_llm || "Model lokal"}<small>{!data ? "Status belum tersedia" : hw?.ollama_online ? "llama.cpp terhubung" : "llama.cpp tidak terhubung"}</small></div></div>{onBackToChat && <button className="jst-chat-link" onClick={onBackToChat}><ArrowLeftIcon size={16} /> Buka ruang chat <ArrowUpRightIcon size={16} /></button>}</div>
     </aside>
     <div className="jst-content-scroll" key={page}>
       <div className="jst-topbar"><span>Jakarta SmartTax <span className="jst-breadcrumb-separator">/</span> <strong>{titles[page]}</strong></span><div className="jst-topbar-actions">{onBackToChat && <button className="jst-mobile-chat" onClick={onBackToChat} aria-label="Buka ruang chat"><ArrowUpRightIcon size={16} /><span>Chat</span></button>}<button className="jst-theme-button" onClick={() => setSurfaceTheme(theme => theme === "light" ? "dark" : "light")} aria-label={surfaceTheme === "light" ? "Aktifkan mode gelap" : "Aktifkan mode terang"}>{surfaceTheme === "light" ? <MoonIcon size={17} /> : <SunIcon size={17} />}</button></div></div>
       <main id="jst-main" className="jst-main" tabIndex={-1}>
-        <header className="jst-page-header"><div><h1 tabIndex={-1}>{titles[page]}</h1><p>{descriptions[page]}</p></div>{(page === "evaluation" || page === "history") && <button className="jst-button jst-button-primary" disabled={busy} title={data?.evaluation_readiness?.reason} onClick={handleRunBenchmark}>{isEvaluating ? <ArrowsClockwiseIcon size={17} className="jst-spin" /> : <PlayIcon size={17} weight="fill" />}{isEvaluating ? "Mengevaluasi…" : "Jalankan evaluasi"}</button>}</header>
+        <header className="jst-page-header"><div><h1 tabIndex={-1}>{titles[page]}</h1><p>{descriptions[page]}</p></div>{(page === "evaluation" || page === "history") && <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><button className="jst-button" disabled={busy || !data?.evaluation_readiness?.ready} title="Uji pencarian sumber saja (non-LLM)" onClick={() => handleRunBenchmark("retrieval_only")}>{isEvaluating ? <ArrowsClockwiseIcon size={17} className="jst-spin" /> : <PlayIcon size={17} weight="fill" />}Uji Retrieval</button><button className="jst-button jst-button-primary" disabled={busy || !hw?.ollama_online} title={hw?.ollama_online ? "Uji jawaban langsung dengan model aktif" : "llama-server belum terhubung"} onClick={() => handleRunBenchmark("live_llm")}>{isEvaluating ? <ArrowsClockwiseIcon size={17} className="jst-spin" /> : <PlayIcon size={17} weight="fill" />}{isEvaluating ? "Mengevaluasi…" : "Uji Live LLM"}</button></div>}</header>
         <SourceProcessingNotice active={isIngesting} onBusyChange={setSourceProcessing} />
         {statusBanner && <div className={`jst-notice ${statusBanner.type === "error" ? "is-error" : ""}`} role={statusBanner.type === "error" ? "alert" : "status"}><span>{statusBanner.type === "error" ? <WarningIcon size={18} /> : <CheckCircleIcon size={18} />}{statusBanner.text}</span><button onClick={() => setStatusBanner(null)} aria-label="Tutup pemberitahuan"><XCircleIcon size={19} /></button></div>}
         {loading && !data && <div className="jst-loading" role="status">Memuat sumber dan hasil evaluasi…</div>}

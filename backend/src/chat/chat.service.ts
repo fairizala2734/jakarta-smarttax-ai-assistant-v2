@@ -11,10 +11,18 @@ import {
 } from '../retrieval/hybrid-search.service';
 import { extractKindAndNumberWithoutYear } from '../retrieval/legal-parser';
 import { normalizeOcrForDisplay } from '../retrieval/ocr-normalize.util';
-import { StructuredContextService } from '../retrieval/structured-context.service';
+import {
+  buildVerifiedLegalOpening,
+  detectLegalConclusionContradiction,
+  StructuredContextService,
+} from '../retrieval/structured-context.service';
 import { InferenceQueueService } from '../inference/inference-queue.service';
 import { ChatMessage, LlmClientService } from '../inference/llm-client.service';
-import { CalculatorService } from '../calculator/calculator.service';
+import {
+  CalculatorService,
+  PbbCalcInput,
+  validateCalculationAnswer,
+} from '../calculator/calculator.service';
 import { BossService } from '../db/boss.service';
 import { loadAppConfig } from '../config/env';
 import {
@@ -26,6 +34,7 @@ import {
   parseUniversalRouterJson,
   UniversalRouterDecision,
 } from '../config/profile-strategy';
+import { AuditLogService } from '../security/audit-log.service';
 import { validateUserPromptSecurity } from '../security/prompt-security.util';
 import {
   AnswerReference,
@@ -60,6 +69,144 @@ export const CATALOG_EXPAND_LIST_RE =
 
 const CATALOG_NEXT_PAGE_RE =
   /\b(?:lanjut(?:kan|in)?|selanjutnya|berikutnya|sisanya|selebihnya|yang\s+belum\s+disebut|yang\s+lain(?:nya)?|halaman\s+berikutnya|dst\b)\b/i;
+
+const ID_NUMBER_WORDS: Record<string, number> = {
+  satu: 1,
+  dua: 2,
+  tiga: 3,
+  empat: 4,
+  lima: 5,
+  enam: 6,
+  tujuh: 7,
+  delapan: 8,
+  sembilan: 9,
+  sepuluh: 10,
+  sebelas: 11,
+  'dua belas': 12,
+  'tiga belas': 13,
+  'empat belas': 14,
+  'lima belas': 15,
+  'dua puluh': 20,
+};
+
+export function parseRequestedCatalogCount(query: string): number | null {
+  const q = (query || '').toLowerCase();
+  const digitMatch = q.match(
+    /\b(?:sebut(?:in|kan)|tampil(?:in|kan)|berikan|kasih|contoh(?:nya)?|lihat)\s+(?:maksimal\s+|minimal\s+|sebanyak\s+)?(\d{1,2})\b/,
+  ) || q.match(/\b(\d{1,2})\s+(?:contoh|dokumen|regulasi|peraturan|pergub|perda|kepgub|pmk|pp|uu)\b/);
+  if (digitMatch) {
+    const n = Number(digitMatch[1]);
+    if (n >= 1 && n <= 30) return n;
+  }
+  const wordAlternation = Object.keys(ID_NUMBER_WORDS)
+    .sort((a, b) => b.length - a.length)
+    .join('|');
+  const wordRe = new RegExp(
+    `\\b(?:sebut(?:in|kan)|tampil(?:in|kan)|berikan|kasih)\\s+(?:maksimal\\s+|minimal\\s+|sebanyak\\s+)?(${wordAlternation})\\b|\\b(${wordAlternation})\\s+(?:contoh|dokumen|regulasi|peraturan|pergub|perda|kepgub|pmk|pp|uu)\\b`,
+    'i',
+  );
+  const wordMatch = q.match(wordRe);
+  if (wordMatch) {
+    const token = (wordMatch[1] || wordMatch[2] || '').toLowerCase();
+    if (ID_NUMBER_WORDS[token]) return ID_NUMBER_WORDS[token];
+  }
+  return null;
+}
+
+const ROUTER_ANCHOR_TERMS: RegExp[] = [
+  /\bnjoptkp\b/i,
+  /\bnjkp\b/i,
+  /\bsppt\b/i,
+  /\bskpd\b/i,
+  /\bkeberatan\b/i,
+  /\bpengajuan\b|\bmengajukan\b/i,
+  /\bpelunasan\b|\bmelunasi\b/i,
+  /\bpembetulan\b/i,
+  /\bkerahasiaan\b|\brahasia\b/i,
+  /\bpencabutan\b|\bdicabut\b/i,
+  /\btanah\s+kosong\b/i,
+  /\btarif\b/i,
+  /\bdenda\b/i,
+  /\b(?:pembebasan\b|keringanan\b|pengurangan\b|bebas\s+(?:pbb\b|100%|pajak\b|pokok\b))/i,
+  /\b20(?:1\d|2\d)\b/i,
+];
+
+export function shouldRejectRouterCleanQuery(
+  originalQuery: string,
+  cleanQuery: string | null | undefined,
+): boolean {
+  if (!cleanQuery || cleanQuery.trim().length < 4) return true;
+  // 1. Reject if router dropped any high-leverage tax/legal anchor present in the original query
+  for (const anchor of ROUTER_ANCHOR_TERMS) {
+    if (anchor.test(originalQuery) && !anchor.test(cleanQuery)) {
+      return true;
+    }
+  }
+  // 2. Reject semantic drift: router injected policy/relief trigger words NOT present in original query
+  //    (e.g. rewriting "NJOPTKP untuk dua rumah" -> "pengurangan NJOPTKP")
+  const driftTriggers: RegExp[] = [
+    /\bpengurangan\b/i,
+    /\bpembebasan\b/i,
+    /\bkeringanan\b/i,
+    /\binsentif\b/i,
+    /\bpelunasan\b/i,
+  ];
+  for (const trigger of driftTriggers) {
+    if (trigger.test(cleanQuery) && !trigger.test(originalQuery)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractRelevantPriorExcerpt(
+  lastAssistantText: string,
+  query: string,
+  limit: number,
+): string {
+  const full = String(lastAssistantText || '').trim();
+  if (full.length <= limit) return full;
+  const focusTokens = (query || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(
+      (t) =>
+        t.length >= 4 &&
+        !/^(?:tolong|jelas|jelasin|jelaskan|lebih|rinci|detail|lagi|terutama|tentang|mengenai|yang|untuk|dari|pada|dengan|dalam|bagian|pasal|ayat)$/.test(
+          t,
+        ),
+    );
+  if (focusTokens.length === 0) return full.slice(0, limit);
+
+  const paragraphs = full.split(/\n+/).filter((p) => p.trim().length > 0);
+  const scored = paragraphs
+    .map((p, idx) => {
+      const low = p.toLowerCase();
+      let score = 0;
+      for (const tok of focusTokens) {
+        if (low.includes(tok)) score += 1;
+      }
+      return { p, idx, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score || a.idx - b.idx);
+
+  if (scored.length === 0) return full.slice(0, limit);
+
+  const chosen: Array<{ p: string; idx: number }> = [];
+  let used = 0;
+  for (const item of scored) {
+    if (used + item.p.length + 1 > limit && chosen.length > 0) break;
+    chosen.push(item);
+    used += item.p.length + 1;
+  }
+  return chosen
+    .sort((a, b) => a.idx - b.idx)
+    .map((c) => c.p)
+    .join('\n')
+    .slice(0, limit);
+}
 
 export function parseCatalogPagination(
   query: string,
@@ -319,6 +466,8 @@ interface SemanticDecision {
 @Injectable()
 export class ChatService implements OnApplicationBootstrap {
   private readonly logger = new Logger(ChatService.name);
+  private readonly calcSessionState = new Map<string, { input: PbbCalcInput; updatedAt: number }>();
+  private readonly calcSessionTtlMs = 30 * 60_000;
 
   constructor(
     @Inject(PG_POOL) private readonly pool: Pool,
@@ -328,6 +477,7 @@ export class ChatService implements OnApplicationBootstrap {
     private readonly calculatorService: CalculatorService,
     private readonly bossService: BossService,
     @Optional() private readonly structuredContextService?: StructuredContextService,
+    @Optional() private readonly auditLogService?: AuditLogService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -566,8 +716,10 @@ export class ChatService implements OnApplicationBootstrap {
     this.writeEvent(res, { type: 'status', text: 'Memeriksa katalog regulasi…' });
 
     const safeOffset = Math.max(0, Math.floor(params.offset ?? 0));
+    const parsedExplicitCount = params.requestedLimit ?? parseRequestedCatalogCount(params.query);
     const isCountOnlyQuery =
       safeOffset === 0 &&
+      parsedExplicitCount === null &&
       /\b(?:berapa\s+banyak|ada\s+berapa|ada\s+brp|punya\s+berapa|jumlah\s+(?:dokumen|regulasi|peraturan|pmk|permenkeu|pergub|perda|kepgub|kepbapenda|kepkaban|ingub|uu|pp|se))\b/i.test(
         params.query,
       ) &&
@@ -580,8 +732,8 @@ export class ChatService implements OnApplicationBootstrap {
       (!isCountOnlyQuery && CATALOG_EXPAND_LIST_RE.test(params.query));
     const maxListCap = cfg.aiProfile === 'original' ? 15 : 10;
     const requestedOrDefault = wantsFullList
-      ? Math.max(params.requestedLimit ?? 0, strategy.budget.catalogLimit, 12)
-      : (params.requestedLimit ?? (isCountOnlyQuery ? 3 : strategy.budget.catalogLimit));
+      ? Math.max(parsedExplicitCount ?? 0, strategy.budget.catalogLimit, 12)
+      : (parsedExplicitCount ?? (isCountOnlyQuery ? 3 : strategy.budget.catalogLimit));
     const effectiveLimit = Math.min(maxListCap, Math.max(1, requestedOrDefault));
     const catalog = await this.hybridSearchService.getDocumentCatalog(params.domain, {
       yearFrom: params.yearFrom,
@@ -1275,30 +1427,61 @@ export class ChatService implements OnApplicationBootstrap {
 
       // 3. Auto-deteksi Kalkulator PBB-P2 deterministik — angka dihitung eksak oleh decimal.js,
       // lalu disajikan 100% secara natural oleh LLM (tanpa template kaku) tanpa LLM menghitung ulang.
+      const calcSessionKey = req.room_id ? String(req.room_id) : null;
+      const historyList = Array.isArray(req.history) ? req.history : [];
+      if (calcSessionKey && historyList.length === 0) {
+        // Fresh session or reused default room_id: never inherit stale calc state
+        this.calcSessionState.delete(calcSessionKey);
+      }
+      const cachedEntry = calcSessionKey ? this.calcSessionState.get(calcSessionKey) : null;
+      const cachedCalcInput =
+        cachedEntry && Date.now() - cachedEntry.updatedAt <= this.calcSessionTtlMs
+          ? cachedEntry.input
+          : null;
+
       let detectedCalc = this.calculatorService.tryExtractAndCalculate(query);
-      const isPolicyOrNewNjopQuery =
-        /\bnjop\b/i.test(query) ||
-        /\b(?:bebas|pembebasan|pengurangan|keringanan|syarat|kriteria|apakah\s+bisa|boleh|berhak)\b/i.test(
+      const hasNumericOverrideParam =
+        /\b(?:pembebasan|pengurangan|keringanan|denda|tarif|njkp)\s*(?:sebesar\s*)?\d+(?:[.,]\d+)?\s*(?:%|persen)/i.test(
+          query,
+        ) ||
+        /\b(?:telat|terlambat|tunggakan)\s*(?:bayar\s*)?(?:selama\s*)?\d{1,2}\s*bulan/i.test(query) ||
+        /\btanpa\s+(?:pembebasan|pengurangan|keringanan)\b/i.test(query);
+      const isPolicyEligibilityQuestion =
+        !hasNumericOverrideParam &&
+        /\b(?:bebas|pembebasan|pengurangan|keringanan|syarat|kriteria|apakah\s+(?:masih\s+)?(?:bisa|bebas)|boleh|berhak)\b/i.test(
           query,
         );
       if (
         !detectedCalc &&
-        !isPolicyOrNewNjopQuery &&
-        query.length <= 140 &&
-        CALC_FOLLOWUP_RE.test(query) &&
+        !isPolicyEligibilityQuestion &&
+        query.length <= 180 &&
+        (CALC_FOLLOWUP_RE.test(query) || hasNumericOverrideParam) &&
         !hasRequestedDocument(query) &&
-        Array.isArray(req.history)
+        historyList.length > 0
       ) {
-        const lastUserTurn = [...req.history]
-          .reverse()
-          .find((h) => h && h.role === 'user' && h.content && h.content.trim() !== query);
-        if (lastUserTurn) {
-          const prevCalc = this.calculatorService.tryExtractAndCalculate(lastUserTurn.content);
-          if (prevCalc && prevCalc.inputOnly) {
-            const combinedCalcQuery = `hitung NJOP ${prevCalc.result.njop_total} ${query}`;
-            detectedCalc = this.calculatorService.tryExtractAndCalculate(combinedCalcQuery);
+        detectedCalc = this.calculatorService.reconstructFollowupFromHistory(
+          historyList,
+          query,
+          cachedCalcInput,
+        );
+      }
+      if (detectedCalc && calcSessionKey) {
+        const now = Date.now();
+        if (this.calcSessionState.size >= 500) {
+          for (const [k, v] of this.calcSessionState.entries()) {
+            if (now - v.updatedAt > this.calcSessionTtlMs) {
+              this.calcSessionState.delete(k);
+            }
+          }
+          if (this.calcSessionState.size >= 500) {
+            const oldestKey = this.calcSessionState.keys().next().value;
+            if (oldestKey) this.calcSessionState.delete(oldestKey);
           }
         }
+        this.calcSessionState.set(calcSessionKey, {
+          input: detectedCalc.input,
+          updatedAt: now,
+        });
       }
       const asksLegalBasisWithCalc =
         /\b(?:dasar\s+hukum(?:nya)?|aturan(?:nya)?|peraturan(?:nya)?|pasal(?:nya)?|ayat|pergub|perda|kepgub|uu\b|hkpd|kenapa|mengapa)\b/i.test(
@@ -1308,33 +1491,38 @@ export class ChatService implements OnApplicationBootstrap {
         this.writeEvent(res, { type: 'status', text: 'Menghitung simulasi…' });
         const fmtRp = (v: string) =>
           `Rp ${Number(v).toLocaleString('id-ID', { maximumFractionDigits: 2 })}`;
-        const hasExemption = Number(detectedCalc.result.pembebasan_persen) > 0;
         const rawLateMatch = query.match(/(\d{1,2})\s*bulan/i);
         const requestedMonths = rawLateMatch ? Number(rawLateMatch[1]) : 0;
-        const wasCapped24 =
-          detectedCalc.result.bulan_terlambat === 24 && requestedMonths > 24;
-        const calcFacts = [
-          `NJOP Total: ${fmtRp(detectedCalc.result.njop_total)}`,
-          `NJOPTKP (Nilai Jual Objek Pajak Tidak Kena Pajak): ${fmtRp(detectedCalc.result.njoptkp)}`,
-          `NJOPKP (NJOP - NJOPTKP): ${fmtRp(detectedCalc.result.njopkp)}`,
-          `Persentase Dasar Pengenaan (NJKP): ${detectedCalc.result.njkp_persen}%`,
-          `Dasar Pengenaan: ${fmtRp(detectedCalc.result.dasar_pengenaan)}`,
-          `Tarif PBB-P2: ${detectedCalc.result.tarif_persen}%`,
-          ...(hasExemption
-            ? [
-                `Pokok PBB-P2 Sebelum Pembebasan: ${fmtRp(detectedCalc.result.pokok_sebelum_pembebasan)}`,
-                `Pembebasan / Pengurangan: ${detectedCalc.result.pembebasan_persen}%`,
-                `Pokok PBB-P2 Setelah Pembebasan: ${fmtRp(detectedCalc.result.pokok)}`,
-              ]
-            : [`Pokok PBB-P2: ${fmtRp(detectedCalc.result.pokok)}`]),
-          ...(detectedCalc.result.bulan_terlambat > 0
-            ? [
-                `Keterlambatan: ${detectedCalc.result.bulan_terlambat} bulan (denda 1% per bulan${wasCapped24 ? `, dibatasi maksimal 24 bulan dari ${requestedMonths} bulan yang disebutkan` : ''})`,
-                `Denda Keterlambatan: ${fmtRp(detectedCalc.result.denda)}`,
-                `Total Tagihan (Pokok + Denda): ${fmtRp(detectedCalc.result.total)}`,
-              ]
-            : []),
-        ].join('\n');
+        const formatScenarioFacts = (s: (typeof detectedCalc.scenarios)[number]): string => {
+          const r = s.result;
+          const hasExemption = Number(r.pembebasan_persen) > 0;
+          const wasCapped24 = r.bulan_terlambat === 24 && requestedMonths > 24;
+          const catLabel = s.object_category === 'non_hunian' ? 'Selain Hunian / Non-Hunian' : 'Hunian';
+          return [
+            ...(detectedCalc!.scenarios.length > 1 ? [`[${s.label}]`] : [`Kategori Objek: ${catLabel}`]),
+            `NJOP Total: ${fmtRp(r.njop_total)}`,
+            `NJOPTKP (Nilai Jual Objek Pajak Tidak Kena Pajak): ${fmtRp(r.njoptkp)}`,
+            `NJOPKP (Nilai Jual Objek Pajak Kena Pajak = NJOP - NJOPTKP): ${fmtRp(r.njopkp)}`,
+            `Persentase Dasar Pengenaan (NJKP): ${r.njkp_persen}%`,
+            `Dasar Pengenaan: ${fmtRp(r.dasar_pengenaan)}`,
+            `Tarif PBB-P2: ${r.tarif_persen}%`,
+            ...(hasExemption
+              ? [
+                  `Pokok PBB-P2 Sebelum Pembebasan: ${fmtRp(r.pokok_sebelum_pembebasan)}`,
+                  `Pembebasan / Pengurangan: ${r.pembebasan_persen}%`,
+                  `Pokok PBB-P2 Setelah Pembebasan: ${fmtRp(r.pokok)}`,
+                ]
+              : [`Pokok PBB-P2: ${fmtRp(r.pokok)}`]),
+            ...(r.bulan_terlambat > 0
+              ? [
+                  `Keterlambatan (asumsi simulasi): ${r.bulan_terlambat} bulan (denda ${r.tarif_denda_per_bulan_persen}% per bulan${wasCapped24 ? `, dibatasi maksimal 24 bulan dari ${requestedMonths} bulan yang disebutkan` : ''})`,
+                  `Denda Keterlambatan: ${fmtRp(r.denda)}`,
+                  `Total Tagihan (Pokok + Denda): ${fmtRp(r.total)}`,
+                ]
+              : []),
+          ].join('\n');
+        };
+        const calcFacts = detectedCalc.scenarios.map(formatScenarioFacts).join('\n\n');
 
         const calcMessages: ChatMessage[] = [
           {
@@ -1388,14 +1576,9 @@ export class ChatService implements OnApplicationBootstrap {
           release();
         }
 
-        // Safety net (locale-independent): only fall back if LLM failed or dropped the final payable amount
-        const digitsOnly = rawCalcAnswer.replace(/[.,\s]/g, '');
-        const finalExpectedDigits =
-          detectedCalc.result.bulan_terlambat > 0
-            ? detectedCalc.result.total.split('.')[0]
-            : detectedCalc.result.pokok.split('.')[0];
+        // Validate scenario + label + value pairing (prevents missing or swapped totals)
         let finalCalcAnswer = rawCalcAnswer.trim() || detectedCalc.markdown;
-        if (!digitsOnly.includes(finalExpectedDigits)) {
+        if (!validateCalculationAnswer(finalCalcAnswer, detectedCalc.scenarios)) {
           finalCalcAnswer = detectedCalc.markdown;
         }
 
@@ -1407,6 +1590,10 @@ export class ChatService implements OnApplicationBootstrap {
           model_used: modelUsed,
           response_source: 'calculator',
           calculation: detectedCalc.result,
+          calculations: detectedCalc.scenarios.map((s) => ({
+            label: s.label,
+            ...s.result,
+          })),
           evidence_status: 'user_simulation',
           tema_pajak: domain,
           mode_kapabilitas: mode,
@@ -1632,7 +1819,7 @@ export class ChatService implements OnApplicationBootstrap {
           : extractCatalogHierarchyRanks(query);
         const pagination = isCatalogExpandFollowup
           ? parseCatalogPagination(query, req.history)
-          : { offset: 0, requestedLimit: null };
+          : { offset: 0, requestedLimit: parseRequestedCatalogCount(query) };
         await this.streamDocumentCatalog(res, abortController.signal, {
           query,
           domain,
@@ -2014,19 +2201,7 @@ export class ChatService implements OnApplicationBootstrap {
           )
             ? universalDecision.clean_query
             : null;
-        // Preserve original exemption / historical-year signals if small 1.7B router dropped them in clean_query
-        const origHasExemptionSignal =
-          /\b(?:pembebasan\b|keringanan\b|pengurangan\b|bebas\s+(?:pbb\b|100%|pajak\b|pokok\b))/i.test(
-            query,
-          );
-        const origHasHistoricalYear = /\b20(?:1\d|2[0-3])\b/.test(query);
-        const cleanDroppedKeySignal =
-          Boolean(safeCleanQuery) &&
-          ((origHasExemptionSignal &&
-            !/\b(?:pembebasan\b|keringanan\b|pengurangan\b|bebas\s+(?:pbb\b|100%|pajak\b|pokok\b))/i.test(
-              safeCleanQuery!,
-            )) ||
-            (origHasHistoricalYear && !/\b20(?:1\d|2[0-3])\b/.test(safeCleanQuery!)));
+        const cleanDroppedKeySignal = shouldRejectRouterCleanQuery(query, safeCleanQuery);
         let retrievalQuery =
           !hasRequestedDocument(query) && safeCleanQuery && !cleanDroppedKeySignal
             ? safeCleanQuery
@@ -2226,27 +2401,41 @@ export class ChatService implements OnApplicationBootstrap {
       if (detectedCalc) {
         const fmtRp = (v: string) =>
           `Rp ${Number(v).toLocaleString('id-ID', { maximumFractionDigits: 2 })}`;
-        const calcData = [
-          `NJOP Total: ${fmtRp(detectedCalc.result.njop_total)}`,
-          `NJOPTKP: ${fmtRp(detectedCalc.result.njoptkp)}`,
-          `NJOPKP: ${fmtRp(detectedCalc.result.njopkp)}`,
-          `Dasar Pengenaan (${detectedCalc.result.njkp_persen}%): ${fmtRp(detectedCalc.result.dasar_pengenaan)}`,
-          `Pokok PBB-P2 (Tarif ${detectedCalc.result.tarif_persen}%): ${fmtRp(detectedCalc.result.pokok)}`,
-          ...(detectedCalc.result.bulan_terlambat > 0
-            ? [
-                `Denda (${detectedCalc.result.bulan_terlambat} bulan): ${fmtRp(detectedCalc.result.denda)}`,
-                `Total Tagihan: ${fmtRp(detectedCalc.result.total)}`,
-              ]
-            : []),
-        ].join(' | ');
+        const calcData = detectedCalc.scenarios
+          .map((s) => {
+            const r = s.result;
+            const prefix = detectedCalc!.scenarios.length > 1 ? `[${s.label}] ` : '';
+            return (
+              prefix +
+              [
+                `NJOP Total: ${fmtRp(r.njop_total)}`,
+                `NJOPTKP: ${fmtRp(r.njoptkp)}`,
+                `NJOPKP: ${fmtRp(r.njopkp)}`,
+                `Dasar Pengenaan (${r.njkp_persen}%): ${fmtRp(r.dasar_pengenaan)}`,
+                `Pokok PBB-P2 (Tarif ${r.tarif_persen}%${Number(r.pembebasan_persen) > 0 ? `, pembebasan ${r.pembebasan_persen}%` : ''}): ${fmtRp(r.pokok)}`,
+                ...(r.bulan_terlambat > 0
+                  ? [
+                      `Denda (${r.bulan_terlambat} bulan × ${r.tarif_denda_per_bulan_persen}%): ${fmtRp(r.denda)}`,
+                      `Total Tagihan: ${fmtRp(r.total)}`,
+                    ]
+                  : []),
+              ].join(' | ')
+            );
+          })
+          .join('\n');
         userBody +=
-          `Hasil simulasi kalkulator (gunakan rincian dan angka eksak ini dalam jawaban tanpa menulis label atau tag sistem apa pun): ${calcData}\n` +
+          `Hasil simulasi kalkulator (gunakan rincian dan angka eksak ini dalam jawaban tanpa menulis label atau tag sistem apa pun):\n${calcData}\n` +
           `Sajikan rincian perhitungan di atas secara natural, lalu jelaskan dasar hukumnya dari kutipan bernomor [1], [2], dst. ` +
           `Jangan menghitung ulang, jangan pakai blok LaTeX ($$), dan jangan mengubah nominal hasil simulasi.\n\n`;
       }
       const structuredNotes = this.structuredContextService
         ? await this.structuredContextService.buildPromptNotes(query, domain, contextHits)
-        : { promptBlock: '', relationNotes: [], counts: { legal_relations: 0, services: 0, forms: 0 } };
+        : {
+            promptBlock: '',
+            relationNotes: [],
+            verifiedRelations: [],
+            counts: { legal_relations: 0, services: 0, forms: 0 },
+          };
       if (structuredNotes.promptBlock) {
         userBody += structuredNotes.promptBlock;
       }
@@ -2263,9 +2452,14 @@ export class ChatService implements OnApplicationBootstrap {
       }
       if (deepeningMeta && lastAssistantText) {
         const excerptLimit = cfg.aiProfile === 'original' ? 900 : 500;
+        const targetedExcerpt = extractRelevantPriorExcerpt(
+          String(lastAssistantText),
+          query,
+          excerptLimit,
+        );
         userBody +=
           `Ringkasan jawaban Anda sebelumnya (pertahankan seluruh substansi & makna hukumnya, jangan mengulang basa-basi, dan perkaya dengan rincian pasal/ayat baru dari kutipan di atas):\n` +
-          `${String(lastAssistantText).slice(0, excerptLimit)}\n\n`;
+          `${targetedExcerpt}\n\n`;
       }
       userBody += `${query}${noThinkSuffix}`;
 
@@ -2282,6 +2476,15 @@ export class ChatService implements OnApplicationBootstrap {
             `DILARANG langsung membahas dokumen lain sebelum mengklarifikasi hal tersebut. Setelah klarifikasi di awal, barulah jelaskan referensi alternatif dari kutipan bernomor dengan menyebut nama peraturan alternatifnya secara jelas.`,
         );
       }
+      const asksObjectionFilingHint =
+        /\bkeberatan\b/i.test(query) &&
+        /\b(?:mengajukan|pengajuan|diajukan|tenggat|batas\s+waktu|jangka\s+waktu|syarat|cara|keliru)\b/i.test(query) &&
+        !/\b(?:pelunasan|melunasi|bayar\s+setelah\s+keputusan)\b/i.test(query);
+      if (asksObjectionFilingHint) {
+        systemPrefixes.push(
+          'DISAMBIGUASI TENGGAT KEBERATAN: Bedakan tegas tenggat PENGAJUAN keberatan (3 bulan) dari tenggat PELUNASAN pasca-keputusan (1 bulan). WAJIB bedakan redaksi titik awal setiap regulasi yang dikutip (mis. PP: 3 bulan "sejak tanggal pengiriman SPPT" kecuali keadaan kahar; Pergub: 3 bulan "sejak tanggal surat ketetapan pajak atau SPPT" kecuali keadaan di luar kekuasaan Wajib Pajak) — JANGAN menghilangkan kata "pengiriman/dikirim" dan JANGAN menyamakan tanggal dokumen, pengiriman, dan penerimaan, serta jangan menentukan tanggal kalender terakhir individu.',
+        );
+      }
       if (structuredNotes.relationNotes.length > 0) {
         systemPrefixes.push(
           `INFO STATUS REGULASI: ${structuredNotes.relationNotes.join(' ')} ` +
@@ -2291,6 +2494,33 @@ export class ChatService implements OnApplicationBootstrap {
       if (structuredNotes.counts.services > 0 || structuredNotes.counts.forms > 0) {
         systemPrefixes.push(
           'ATURAN CATATAN LAYANAN/FORMULIR: Gunakan juga informasi prosedur layanan dan referensi formulir resmi pada blok catatan pendukung bila relevan untuk melengkapi jawaban secara natural (tanpa menyebut istilah internal sistem).',
+        );
+      }
+      const asksPolarPermissionOrProhibition =
+        /\b(?:bolehkah|apakah\s+(?:data\s+.{0,40})?boleh|boleh\s+(?:diberikan|dibagikan|disebarkan)|bebas\s+dibagikan|wajibkah|dilarang)\b/i.test(
+          query,
+        );
+      if (asksPolarPermissionOrProhibition) {
+        systemPrefixes.push(
+          'JAWABAN LANGSUNG IZIN/LARANGAN: Jika pengguna bertanya apakah data/informasi boleh dibagikan secara bebas atau kepada siapa saja ("siapa saja", "bebas") dan kutipan memuat kewajiban merahasiakan/larangan, WAJIB awali kalimat pertama dengan jawaban tegas "Tidak. Data tidak boleh dibagikan secara bebas kepada siapa saja" (DILARANG mengawali dengan "Boleh dengan syarat"), lalu sebutkan dasar kewajiban kerahasiaan beserta pasalnya [1], baru jelaskan pengecualian terbatas sesuai peraturan perundang-undangan.',
+        );
+      }
+      const asksExemptionWithoutYear =
+        /\b(?:pembebasan|keringanan|bebas\s+pbb|bebas\s+100%)\b/i.test(query) &&
+        !/\b20\d{2}\b/.test(query) &&
+        !isReuseFollowup;
+      if (asksExemptionWithoutYear) {
+        systemPrefixes.push(
+          'KONSISTENSI TAHUN ACUAN: Pengguna tidak menyebut tahun pajak. Gunakan HANYA ketentuan tahun terbaru yang berlaku di kutipan secara konsisten (JANGAN mencampur tahun lama 2024/2025 dengan 2026). Jika batas nominal NJOP (mis. Rp2.000.000.000 rumah tapak / Rp650.000.000 rumah susun) tercantum di kutipan, langsung sebutkan batasnya secara lugas — DILARANG menulis pembuka bahwa batas NJOP tidak disebutkan. Akhiri dengan 1 kalimat singkat bahwa ini mengacu pada tahun terbaru dan tawarkan klarifikasi jika yang dimaksud tahun sebelumnya.',
+        );
+      }
+      const asksSimpleEverydayLanguage =
+        /\b(?:bahasa\s+(?:sehari[- ]hari|sederhana|simpel|gampang|awam)|lebih\s+(?:simpel|sederhana|singkat|gampang)|jelas(?:in|kan)\s+(?:lebih\s+)?(?:simpel|sederhana|singkat))\b/i.test(
+          query,
+        );
+      if (asksSimpleEverydayLanguage) {
+        systemPrefixes.push(
+          'GAYA BAHASA SEDERHANA: Tulis ulang dengan bahasa obrolan sehari-hari yang sangat ringkas, ramah, dan langsung ke inti (maksimal 1 paragraf pendek atau 3–4 poin singkat, panjang sekitar 300–550 karakter, gunakan sapaan natural seperti "kamu"/"Anda" tanpa jargon birokratis). Fokus HANYA pada ketentuan tahun terbaru (jangan ulang tahun 2024/2025 dan jangan tulis penyangkalan yang bertentangan dengan isi).',
         );
       }
       if (universalDecision?.has_presupposition) {
@@ -2321,10 +2551,17 @@ export class ChatService implements OnApplicationBootstrap {
           otherTopics.length > 0
             ? ` CAKUPAN LINTAS TOPIK: Selain ketentuan umum dan topik utama yang sedang Anda buka, peraturan ini secara keseluruhan juga memuat pembahasan tentang ${otherTopics.join(', ')}. Sebutkan hal tersebut secara ringkas dalam 1 kalimat di pembukaan, lalu fokuskan rincian ringkasan pada ketentuan umum dan ketentuan yang relevan dengan kutipan bernomor.`
             : '';
+        const asksClosingOrRepealSummary =
+          /\b(?:per\s+bab|semua\s+bab|seluruh\s+bab|penutup|peralihan|pencabutan|dicabut|aturan\s+yang\s+dicabut)\b/i.test(
+            query,
+          );
+        const rule3Summary = asksClosingOrRepealSummary
+          ? '(3) DILARANG menyalin daftar definisi Pasal 1 satu per satu, tetapi WAJIB menyertakan ringkasan BAB penutup/peralihan yang diminta: jelaskan tegas ketentuan pencabutan dan bedakan pencabutan langsung vs ketentuan peralihan bersyarat bila ada, atau nyatakan jujur bila pasal penutup hanya mengatur tanggal mulai berlaku tanpa klausul pencabutan; '
+          : '(3) DILARANG menghabiskan ruang jawaban dengan menyalin seluruh daftar definisi Pasal 1 satu per satu atau kalimat penutup standar ("mulai berlaku pada tanggal diundangkan") — cukup rangkum istilah kunci jika relevan; ';
         const commonSummaryRules =
           ` ATURAN WAJIB RINGKASAN: (1) WAJIB sebutkan judul lengkap peraturan ("${readableTitle}") secara jelas di pembukaan jawaban; ` +
           '(2) Susun ringkasan secara PROPORSIONAL mengikuti pilar/bab substansi utama dari awal hingga akhir (ruang lingkup/tujuan, mekanisme/tarif/kewajiban inti, pelaksanaan/pemeliharaan/integrasi, serta ketentuan penunjang penting yang ada pada kutipan) — jangan hanya berfokus pada 1 bab; ' +
-          '(3) DILARANG menghabiskan ruang jawaban dengan menyalin seluruh daftar definisi Pasal 1 satu per satu atau kalimat penutup standar ("mulai berlaku pada tanggal diundangkan") — cukup rangkum istilah kunci jika relevan; ' +
+          rule3Summary +
           '(4) DILARANG mengarang kepanjangan singkatan/akronim (mis. NIR, ZNT, DBKB, NJKP) atau mengklaim isi bab yang tidak ada di kutipan — tulis singkatannya apa adanya dan setiap klaim hukum wajib memiliki sitasi [n] yang valid serta menyebut nomor Pasal-nya bila tersedia; ' +
           '(5) Pastikan setiap penanda sitasi [n] benar-benar menunjuk ke nomor kutipan/pasal yang mendukung kalimat tersebut (jangan menukar [1] dengan [2], dan jangan mengulang daftar poin yang sama di pembuka dan isi); ' +
           '(6) Tulis angka, simbol perbandingan, dan satuan dalam teks biasa (mis. ≤ 10.000 m², bukan LaTeX seperti $\\le$).';
@@ -2426,9 +2663,48 @@ export class ChatService implements OnApplicationBootstrap {
           abortController.signal,
           { temperature: strategy.sampling.ragTemperature, maxTokens: budget.ragMaxTokens },
         );
+        const shouldVerifyLegalOpening =
+          structuredNotes.verifiedRelations.length > 0 &&
+          /\b(?:masih\s+berlaku|sudah\s+dicabut|dicabut|tidak\s+berlaku|status\s+(?:hukum|keberlakuan)|mencabut|huruf\s+[a-z])\b/i.test(
+            query,
+          );
+        let openingBuffer = '';
+        let openingVerified = !shouldVerifyLegalOpening;
+        let skipContradictedRemainder = false;
+        let skippedRemainderChars = 0;
+        if (shouldVerifyLegalOpening) {
+          this.writeEvent(res, { type: 'status', text: 'Memverifikasi status hukum…' });
+        }
+
+        const flushOpeningBuffer = () => {
+          if (openingVerified) return;
+          openingVerified = true;
+          const contradicted = detectLegalConclusionContradiction(
+            openingBuffer,
+            structuredNotes.verifiedRelations,
+          );
+          if (contradicted && !/[.!?]\s*$|\n\s*$/.test(openingBuffer)) {
+            skipContradictedRemainder = true;
+          }
+          const toEmit = contradicted
+            ? `${buildVerifiedLegalOpening(structuredNotes.verifiedRelations)}\n\n`
+            : openingBuffer;
+          openingBuffer = '';
+          if (toEmit) {
+            if (!writingStageSent) {
+              writingStageSent = true;
+              firstTokenMs = Date.now() - start;
+              this.writeEvent(res, { type: 'status', text: 'Menulis jawaban…' });
+            }
+            rawAnswer += toEmit;
+            this.writeEvent(res, { type: 'token', delta: toEmit });
+          }
+        };
+
         while (true) {
           const step = await stream.next();
           if (step.done) {
+            flushOpeningBuffer();
             modelUsed = step.value.model;
             llmMs = step.value.totalMs;
             break;
@@ -2439,13 +2715,36 @@ export class ChatService implements OnApplicationBootstrap {
             // internally when LLM_THINKING=true before streaming the final answer.
             continue;
           } else {
+            if (!openingVerified) {
+              openingBuffer += chunk.content;
+              const hasSentenceEnd = /[.!?](?:\s|\n)|\n/.test(openingBuffer);
+              if (hasSentenceEnd || openingBuffer.length >= 220) {
+                flushOpeningBuffer();
+              }
+              continue;
+            }
+            let emitText = chunk.content;
+            if (skipContradictedRemainder) {
+              const boundaryMatch = emitText.match(/[.!?](?:\s|\n)|\n/);
+              if (boundaryMatch && boundaryMatch.index !== undefined) {
+                skipContradictedRemainder = false;
+                emitText = emitText.slice(boundaryMatch.index + boundaryMatch[0].length);
+              } else {
+                skippedRemainderChars += emitText.length;
+                if (skippedRemainderChars >= 160) {
+                  skipContradictedRemainder = false;
+                }
+                continue;
+              }
+              if (!emitText) continue;
+            }
             if (!writingStageSent) {
               writingStageSent = true;
-              firstTokenMs = Date.now() - llmStart;
+              firstTokenMs = Date.now() - start;
               this.writeEvent(res, { type: 'status', text: 'Menulis jawaban…' });
             }
-            rawAnswer += chunk.content;
-            this.writeEvent(res, { type: 'token', delta: chunk.content });
+            rawAnswer += emitText;
+            this.writeEvent(res, { type: 'token', delta: emitText });
           }
         }
         if (llmMs === 0) llmMs = Date.now() - llmStart;
@@ -2454,8 +2753,7 @@ export class ChatService implements OnApplicationBootstrap {
       }
 
       if (detectedCalc) {
-        const pokokDigits = detectedCalc.result.pokok.split('.')[0];
-        if (!rawAnswer.replace(/[.,\s]/g, '').includes(pokokDigits)) {
+        if (!validateCalculationAnswer(rawAnswer, detectedCalc.scenarios)) {
           rawAnswer = `${detectedCalc.markdown}\n\n**Penjelasan Dasar Hukum:**\n${rawAnswer.trim()}`;
         }
       }
@@ -2468,7 +2766,15 @@ export class ChatService implements OnApplicationBootstrap {
         answer,
         references,
         model_used: modelUsed,
-        ...(detectedCalc ? { calculation: detectedCalc.result } : {}),
+        ...(detectedCalc
+          ? {
+              calculation: detectedCalc.result,
+              calculations: detectedCalc.scenarios.map((s) => ({
+                label: s.label,
+                ...s.result,
+              })),
+            }
+          : {}),
         tema_pajak: domain,
         mode_kapabilitas: mode,
         duration_ms: durationMs,
@@ -2518,6 +2824,22 @@ export class ChatService implements OnApplicationBootstrap {
         res.end();
       }
     } finally {
+      this.auditLogService?.record({
+        category: 'chat',
+        action: doneSent
+          ? 'stream_completed'
+          : abortController.signal.aborted
+            ? 'stream_aborted'
+            : 'stream_incomplete',
+        method: 'POST',
+        status: doneSent ? 200 : abortController.signal.aborted ? 499 : 500,
+        duration_ms: Date.now() - start,
+        request_id: requestId,
+        ...(!doneSent
+          ? { error_code: abortController.signal.aborted ? 'STREAM_ABORTED' : 'STREAM_ERROR' }
+          : {}),
+        component: 'chat_stream',
+      });
       clearInterval(heartbeat);
     }
   }

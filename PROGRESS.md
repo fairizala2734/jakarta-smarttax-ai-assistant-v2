@@ -1,18 +1,22 @@
 # Progress — Jakarta SmartTax AI Assistant v2.0
 
 ## 📍 LAST STATE
-- **Diperbarui:** 2026-12-14 14:42 WIB (Anti-Gravity Gemini)
-- **Fokus:** Perbaikan universal **4 bug jalur Katalog Dokumen** (berlaku untuk seluruh 9 jenis peraturan pada **`Original` GPU** & **`Lite` CPU**) melengkapi perbaikan Multi-Turn RAG / Adaptive Context Expansion sebelumnya.
-- **Branch & Repo:** `D:\jakarta-smarttax-ai-assistant-v2` (branch `original`, HEAD `98e1df7`, belum di-commit; perubahan lokal di `km-ingestion.service.ts`, `hybrid-search.service.ts`, `chat.service.ts`, `citation.util.ts`, `profile-strategy.ts` [khusus `ORIGINAL_RAG_SYSTEM_PROMPT`], `phase3-core.spec.ts`, `.agents/skills/response-quality-audit/SKILL.md`, `PROGRESS.md`; `LITE_STRATEGY` prompt tidak disentuh).
-- **Arsitektur v2.0 (dinyalakan/dimatikan manual oleh user):**
-  - PostgreSQL 16 + `pgvector` (`jst-v2-postgres`, port `5432`) + **`122` dokumen aktif (`122` superseded) / `4.882 / 4.882` chunk ter-embed & bertag `topic_tags` (`100%`)** + `km_structured_artifacts` (`76` legal_relations, `93` rules, `6` services, `4` forms, `2` table_csv).
-  - Dual-profile `llama-server` (`:8080/v1`) + NestJS 11 (`:8020`) + Next.js 15 (`:3002`).
-- **Validasi Terkini (2026-12-14 14:42 WIB):**
-  - Backend `nest build`: **0 error**; Vitest: **52/52 lulus** (`7/7` file uji).
-  - Verifikasi `jst-principal-advisor`: **`PASS WITH NOTES`** (0 temuan blocking; 1 catatan minor `LOW` *year inheritance* pada `isCatalogExpandFollowup` langsung ditutup).
+- **Diperbarui:** 2026-12-15 11:21 WIB (Anti-Gravity Gemini)
+- **Fokus:** Audit menyeluruh seluruh jalur streaming & post-processing terhadap risiko teks terpotong (`deduplicateRepeatedBlocks`, `alignPasalCitations`, `flushOpeningBuffer`, `SOCIAL_META_PREFIX_RE`, `maxTokens`, & `page.tsx`), plus hardening `skipContradictedRemainder` pada `flushOpeningBuffer()` di [chat.service.ts](file:///d:/jakarta-smarttax-ai-assistant-v2/backend/src/chat/chat.service.ts). Validasi: `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **57/57 PASS**. Siap restart backend `:8020`.
+- **Branch & Repo:** `D:\jakarta-smarttax-ai-assistant-v2` (branch `original`, HEAD **`8f8de09`**, perubahan lokal Wave 0–3B belum di-commit).
+- **File/Perubahan Lokal (Wave 0–3B):**
+  - Wave 0: `backend/test/phase3-core.spec.ts`, `frontend/package.json`, `backend/src/db/schema.ts`, `backend/src/db/database.module.ts`.
+  - Wave 1A: `ocr-normalize.util.ts`, `structured-context.service.ts`, `hybrid-search.service.ts`, `chat.service.ts`, `ocr-normalize.spec.ts`, `phase6-structured.spec.ts`.
+  - Wave 1B: `calculator.service.ts`, `chat.service.ts`, `phase3-core.spec.ts`.
+  - Wave 2A+2B: `chat.service.ts`, `hybrid-search.service.ts`, `phase3-core.spec.ts`.
+  - Wave 3A+3B: `health.module.ts`, `health.controller.ts` (single-source `12.288`/`8.192`, `storage_ready` vs `chat_ready`, live `InferenceQueueService.getStats()`), `knowledge.module.ts`, `knowledge.controller.ts` (single-source `BGE-M3`/`12.288`, `POST /api/rag/evaluate` mode `retrieval_only` vs `live_llm` + snapshot JSON lokal), `km-ingestion.service.ts` (normalisasi spasi ganda `legal_path`), `chat.service.ts` (terminal stream status logging via `AuditLogService` tanpa isi sensitif), `frontend/src/app/page.tsx` (tanda respons belum lengkap & blokir riwayat parsial saat disconnect/abort tanpa `done`), `frontend/src/components/IntelligenceAuditDashboard.tsx` (label `llama.cpp` + tombol terpisah `Uji Retrieval` & `Uji Live LLM`).
+- **Validasi Terkini (2026-12-15 10:35 WIB — Wave 0–3B):**
+  - Backend: `npm run build` **0 error**, `npx tsc --noEmit -p tsconfig.json` **0 error**, `npx vitest run` **57/57 PASS** (`7/7` file, `0` failed, `0` skipped).
+  - Frontend: `npx tsc --noEmit -p tsconfig.json` **0 error**, `node --test "tests/*.test.cjs"` **83/83 PASS** (`0` failed, `0` skipped).
+  - PostgreSQL: `6.624/6.624` embedded (`min_dim = 1024`, `max_dim = 1024`, `0` hilang).
+- **Bug/TODO:** Verifikasi diff `jst-principal-advisor`, lalu **Wave 4** (restart server oleh user + audit ulang live GPU 47 pesan + ≥ 50 pertanyaan baru + cek target performa).
 - **Next Step:**
-  1. User restart backend `:8020` dan uji manual jalur Katalog Dokumen (berbagai variasi redaksi, typo, follow-up *"iya mau lihat daftar lebih lengkap"*, & lintas 9 jenis regulasi) + Multi-Turn Pendalaman Ringkasan.
-  2. Commit & push branch `original`, lalu merge ke `main` (dan sync ke `lite`) atas instruksi user.
+  1. Terima hasil verifikasi diff dari `jst-principal-advisor` (tutup temuan jika ada), lalu laporkan kesiapan **Wave 4** kepada user.
 
 ---
 
@@ -251,3 +255,51 @@
   - `backend/src/chat/chat.service.ts`: menambah `parseCatalogPagination()` (mendukung rentang eksplisit seperti `"13 dst sampai 25"` → `offset=12, limit=13`, angka mulai `"mulai dari 25"`, maupun lanjutan implisit `"sisanya"`/`"lanjut"`/`"berikutnya"` dengan menghitung jumlah dokumen unik yang sudah tampil di history), nomor urut lanjutan (`13. .. 25.`) dan `INSTRUKSI DAFTAR LANJUTAN` pada `streamDocumentCatalog()`.
   - `backend/test/phase3-core.spec.ts`: menambah unit test `parseCatalogPagination` (rentang eksplisit & implisit `"sisanya"`). Validasi: `nest build` **0 error**, Vitest **52/52 PASS**. Siap uji manual user setelah restart backend `:8020`.
   - Penyesuaian default katalog `Original`: `ORIGINAL_STRATEGY.budget.catalogLimit` diubah `12 → 5` (daftar normal ringkas 5 item seperti `Lite`, sedangkan permintaan `"sebanyak-banyaknya"`/`"semua"`/`"lebih lengkap"`/`"lanjut"` tetap menampilkan `12–15` item per halaman di `Original` & `10` item di `Lite`). Validasi: `nest build` **0 error**, Vitest **52/52 PASS**.
+- Anti-Gravity Gemini — **Commit & Push `original` (`8f8de09`) + Penyusunan Laporan Progres & Evidence Visual 14 Desember 2026:**
+  - UAT manual live terbaru (`default-session`, 16 turn) lulus **8/8 PASS (`~9,5/10`)**: sapaan natural, katalog 9 jenis / default 5 / lengkap 15 / pagination `16–27` (sisa eksak 51), ringkasan `Pergub 21/2023` 8/8 BAB (`~9,5/10`), dan multi-turn deepening +6 pasal baru (`~9,4/10`).
+  - Seluruh perubahan kode di-commit & push ke `origin/original` (`8f8de09`, 8 file berubah).
+  - Menghasilkan laporan progres lengkap (`docs/PRD_Laporan_Progres_dan_Evidence_JST_2026-12-14.md` & `.docx`) beserta 3 gambar evidence visual di `docs/evidence/2026-12-14/` (`01_before_pergub21_screenshot.png`, `02_after_pergub21_summary_and_deepening.png`, `03_quality_progression_summary_chart.png`).
+
+## 📅 DAILY LOG - 2026-12-15
+- Anti-Gravity Gemini — **Wave 0 (Prasyarat Teknis & Baseline Audit GPU 2026-12-15):**
+  - Menyusun dan memvalidasi `implementation_plan.md` v2 (14 temuan audit + 7 revisi `JST-GPU-Handoff-7-Revisi.md`, `PASS WITH NOTES` oleh `jst-principal-advisor`, disetujui user).
+  - Implementasi Wave 0: `backend/test/phase3-core.spec.ts` (`makeMockAnswerReference` tutup 4 `TS2345`), `frontend/package.json` (tambah skrip `test`), `backend/src/db/schema.ts` (`vector(${loadAppConfig().embeddingDim})`), `backend/src/db/database.module.ts` (hard-stop guard anti-reset `embedding = NULL` bila `embedded_chunks > 0`).
+  - Validasi: BE `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **52/52 PASS**; FE `tsc --noEmit` 0 error, `node --test` **83/83 PASS**; PostgreSQL baseline **6.624/6.624 embedded (`1024-dim`)**. Berikutnya: implementasi Wave 1A (`P0-01`, `P0-03`).
+- Anti-Gravity Gemini — **Wave 1A (`P0-01` Validasi Status Hukum Pra-Tampil & `P0-03` OCR Non-Destruktif + Disambiguasi Pemicu Tenggat):**
+  - `ocr-normalize.util.ts`: tambah koreksi kontekstual `SPPI`→`SPPT`, `ayat (l)`→`ayat (1)`, `(41`→`(4)`, spasi ganda `Pasal  N` (dengan guard konteks non-pajak).
+  - `structured-context.service.ts`: tambah `extractVerifiedRelationsFromHits()` (ekstraksi huruf `a–z`, pencabutan penuh/sebagian/peralihan bersyarat/perubahan), `buildVerifiedLegalOpening()`, dan `detectLegalConclusionContradiction()` (deteksi penyangkalan & penukaran huruf).
+  - `hybrid-search.service.ts`: hapus chunk ekor yang sudah dijahit (`r.chunk_id`) & dedup hanya irisan tumpang tindih; tambah SQL candidate pull & `scoreProceduralDeadlineAlignment()` (pengajuan 3 bulan vs pelunasan 1 bulan vs keputusan 12 bulan); teruskan teks ternormalisasi OCR ke ONNX reranker.
+  - `chat.service.ts`: tambah verifikasi pembuka status hukum pra-tampil (batas buffer `≤ 220` char / kalimat pertama, `first_token_ms` saat token terlihat dikirim, 0 LLM call ekstra) + instruksi disambiguasi tenggat keberatan.
+  - Validasi: BE `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **55/55 PASS** (`+3` unit test baru di `ocr-normalize.spec.ts` & `phase6-structured.spec.ts`). Berikutnya: implementasi Wave 1B (`P0-02`, `P1-07`).
+- Anti-Gravity Gemini — **Wave 1B (`P0-02` State Kalkulator Multi-Turn & `P1-07` Multi-Skenario `calculations[]` + Validasi Pasangan Label-Nilai):**
+  - `calculator.service.ts`: tambah `extractCalcDelta()`, `mergeCalcFollowup()`, `reconstructFollowupFromHistory()` (rekonstruksi kumulatif > 4 turn, isolasi ganti objek yang mereset denda & pembebasan lama, tarif denda/bulan dinamis, `assumption_sources`), multi-skenario `scenarios[]` (`J1` hunian 40% & non-hunian 60%), dan `validateCalculationAnswer()` (validasi pasangan skenario + label + total agar dua total tak bisa tertukar).
+  - `chat.service.ts`: tambah `calcSessionState` per `room_id` (TTL 30 mnt, reset otomatis bila `history.length === 0`), longgarkan guard agar override 1 parameter (`pembebasan 50%`, `telat 6 bulan`, `denda 2%`) tetap diproses, tampilkan asumsi & tarif denda dinamis di `calcFacts`, kirim `calculations[]` + `calculation` (backward-compatible) di SSE `done`.
+  - Validasi: BE `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **56/56 PASS** (uji `C1→C2 === V6 === Rp9.084.600`, rantai > 4 turn, ganti objek, empty history, `J1`, dan uji negatif penukaran label dua total). Berikutnya: implementasi Wave 2A & 2B.
+- Anti-Gravity Gemini — **Wave 2A+2B (`P1-04` Drift Guard, `P1-05` Topic-Anchored Deepening & Izin/Larangan, `P1-06` Bab Penutup/Pencabutan, `P2-11` Katalog Kata Angka & Tahun/Gaya Bahasa):**
+  - `chat.service.ts`: tambah `shouldRejectRouterCleanQuery()` (0ms pre-search drift guard melindungi `NJOPTKP`, `keberatan`, tahun, dan menolak injeksi `pengurangan`/`pembebasan`/`keringanan`), `parseRequestedCatalogCount()` (angka kata `satu`–`dua puluh` + digit), `extractRelevantPriorExcerpt()`, serta instruksi kondisional via `systemPrefixes` untuk izin/larangan (`R1`), konsistensi tahun acuan (`T04`), gaya bahasa sederhana (`T09`), dan bab penutup/pencabutan (`A1/P1`).
+  - `hybrid-search.service.ts`: tambah Step 0 (*Topic-Matched Reservation*) di `selectProgressiveDeepeningHits()`, dukungan `asksClosingOrRepeal` & `asksCrossTaxScope` di `scoreSectionSemanticImportance()` dan `selectStratifiedSummaryHits()` (tanpa merusak `V7`/`V8`).
+  - Validasi: BE `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **57/57 PASS** (`+1` suite unit test Wave 2A+2B). Berikutnya: implementasi Wave 3A.
+- Anti-Gravity Gemini — **Wave 3A+3B (`P1-09` Telemetri Single-Source, `P1-10` Normalisasi `legal_path`, `P2-14` Reliabilitas Streaming & Terminal Audit Log, `P1-08` Dashboard Evaluate 2 Mode):**
+  - `health.module.ts`, `health.controller.ts`: single-source `context_policy` (`12.288`/`8.192`), `llm_runtime`, pemisahan `storage_ready` vs `chat_ready`, serta statistik antrean aktual dari `InferenceQueueService.getStats()`.
+  - `knowledge.module.ts`, `knowledge.controller.ts`: single-source `embedding_model`/`embedding_dim`/`num_ctx`/`temperature`/antrean + endpoint nyata `POST /api/rag/evaluate` (`retrieval_only` vs `live_llm`, snapshot JSON lokal di `backend/data/eval-snapshots.json`, 2 rubrik terpisah, `golden_items` dari dataset aktual).
+  - `km-ingestion.service.ts`: normalisasi spasi ganda pada `legal_path` saat ingest.
+  - `chat.service.ts`: catat terminal stream status (`stream_completed`/`stream_aborted`/`stream_incomplete`) dan durasi ke `AuditLogService` tanpa isi sensitif.
+  - `frontend/src/app/page.tsx` & `IntelligenceAuditDashboard.tsx`: tandai respons tanpa `done` sebagai belum lengkap (`failed: true`, otomatis terblokir dari riwayat tepercaya), perbarui label `llama.cpp`, dan pisahkan tombol `Uji Retrieval` vs `Uji Live LLM`.
+  - Validasi: BE `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **57/57 PASS**; FE `tsc --noEmit` 0 error, `node --test` **83/83 PASS**; PostgreSQL **6.624/6.624 embedded (`1024-dim`)**. Berikutnya: verifikasi diff `jst-principal-advisor` lalu Wave 4 live audit.
+- Anti-Gravity Gemini — **Penutupan 3 Temuan Diff Review `jst-principal-advisor` (`chat.service.ts`):**
+  - (1 `MEDIUM`) Format seluruh `detectedCalc.scenarios` ke `calcData` pada jalur gabungan Calculator + RAG (`L2389–2409`) agar dual-scenario + dasar hukum tidak hanya mengirim Skenario 1; (2 `LOW`) tambah *bounded eviction* (`max 500`) pada `calcSessionState`; (3 `LOW`) selaraskan `firstTokenMs` jalur RAG ke `Date.now() - start` agar TTFT end-to-end konsisten di semua rute.
+  - Validasi ulang: BE `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **57/57 PASS**. Siap untuk Wave 4 (restart layanan oleh user & audit ulang live GPU).
+- Anti-Gravity Gemini — **Fix Bug Dangling Lead-In pada `deduplicateRepeatedBlocks()` (`citation.util.ts`):**
+  - Root cause: saat `deduplicateRepeatedBlocks()` menghapus poin bullet yang mengulang kalimat pembuka (`≥ 0.8` Jaccard overlap), kalimat pengantar berakhiran `:` (*"Berikut adalah rincian mengenai pencabutan tersebut:"*) ikut tersisa menggantung di akhir jawaban sehingga tampak terpotong.
+  - Perbaikan: pangkas baris pengantar berakhiran `:` yang yatim di ekor jawaban bila `droppedAny === true` + tambah unit test regresi di `phase3-core.spec.ts`. Validasi: `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **57/57 PASS**. Siap user restart backend `:8020`.
+- Anti-Gravity Gemini — **Penutupan 5 Temuan Uji Ulang Codex (`A2`, `R1`, `P1`, `T04/T09`, `M1/M1b`, `C3`):**
+  - `citation.util.ts`: tambah `alignPasalCitations()` deterministik sebelum remapping sekuensial (memverifikasi `Pasal N` yang disebut di teks terhadap `hits[k-1]`, menyelaraskan ulang ke hit yang benar, atau mencabut marker palsu bila pasal tidak ada di kutipan).
+  - `hybrid-search.service.ts`: tambah `stemIndonesianToken()` (`kerahasiaan`→`rahasia`, `pelaporan`→`lapor`, `datanya`→`data`) + bobot kata spesifik vs generik di Step 0 `selectProgressiveDeepeningHits()` (`A2`); jamin 1 slot per BAB dulu + `maxCapLimit` 14 / `13.500` char + slot ganda pencabutan/peralihan (`Pasal 116` + `117`) di `selectStratifiedSummaryHits()` (`P1`); boost norma larangan/kerahasiaan `+4.2` ke `[1]` pada pertanyaan polar berbagi data (`R1`); turunkan bobot regulasi pembebasan `2024`/`2025` (`-3.8`) saat pertanyaan tanpa tahun menemukan aturan `2026` (`T04/T09`).
+  - `chat.service.ts`: tulis kepanjangan eksplisit `NJOPKP (Nilai Jual Objek Pajak Kena Pajak)` (`C3`); wajibkan pembedaan redaksi `"sejak tanggal pengiriman SPPT"` vs `"sejak tanggal surat ketetapan pajak atau SPPT"` (`M1/M1b`); wajibkan pembuka tegas `"Tidak. Data tidak boleh dibagikan secara bebas kepada siapa saja"` (`R1`); larang kontradiksi batas NJOP & fokus 1 tahun terbaru (`T04`); perketat ringkasnya `T09` (300–550 char, santai).
+  - Validasi: `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **57/57 PASS** (`+` unit test `alignPasalCitations` & `stemIndonesianToken`). Siap user restart backend `:8020` dan re-test 5 kasus.
+- Anti-Gravity Gemini — **Fix Visual Shrink/Cut-Off pada `deduplicateRepeatedBlocks()` (`citation.util.ts`):**
+  - Root cause: saat event `done`, `deduplicateRepeatedBlocks()` membandingkan bullet rincian di bawah kalimat pembuka terhadap kalimat pembuka itu sendiri dan menghapusnya, sehingga jawaban yang tampil saat streaming tiba-tiba menyusut menjadi 1 kalimat pendek.
+  - Perbaikan: hanya lakukan deduplikasi antar-baris berstruktur sama (`prev.isList === sig.isList`), sehingga duplikat bullet-vs-bullet atau paragraf-vs-paragraf tetap dibuang, sedangkan rincian terstruktur di bawah pembuka tetap utuh. Validasi: `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **57/57 PASS**. Siap user restart backend `:8020`.
+- Anti-Gravity Gemini — **Audit Menyeluruh Risiko Teks Terpotong di Seluruh Jalur Streaming & Post-Processing:**
+  - Memeriksa 6 titik potensi cut-off (`deduplicateRepeatedBlocks`, `alignPasalCitations`, `flushOpeningBuffer`, `SOCIAL_META_PREFIX_RE`, `maxTokens` `ORIGINAL_STRATEGY`, dan handler NDJSON `page.tsx`).
+  - Menutup 1 celah tambahan di `flushOpeningBuffer()` (`chat.service.ts`): tambah `skipContradictedRemainder` (maks 160 char hingga batas kalimat berikutnya) bila pembuka kontradiktif mencapai batas 220 char di tengah kalimat, sehingga tidak pernah muncul potongan kata/kalimat yatim setelah kesimpulan terverifikasi. Validasi: `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **57/57 PASS**.

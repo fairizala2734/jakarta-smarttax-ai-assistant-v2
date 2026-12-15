@@ -1,12 +1,20 @@
 import { describe, it, expect } from 'vitest';
-import { CalculatorService } from '../src/calculator/calculator.service';
+import { CalculatorService, validateCalculationAnswer } from '../src/calculator/calculator.service';
 import {
   CATALOG_EXPAND_LIST_RE,
+  extractRelevantPriorExcerpt,
   isPriorCatalogAssistantTurn,
   parseCatalogPagination,
+  parseRequestedCatalogCount,
   resolveCatalogFollowupRanks,
+  shouldRejectRouterCleanQuery,
 } from '../src/chat/chat.service';
-import { normalizeInlineLatex, remapSequentialCitations } from '../src/chat/citation.util';
+import {
+  alignPasalCitations,
+  AnswerReference,
+  normalizeInlineLatex,
+  remapSequentialCitations,
+} from '../src/chat/citation.util';
 import {
   explicitOtherTax,
   fastRoute,
@@ -34,6 +42,7 @@ import {
   SearchHit,
   selectProgressiveDeepeningHits,
   selectStratifiedSummaryHits,
+  stemIndonesianToken,
 } from '../src/retrieval/hybrid-search.service';
 
 describe('CalculatorService (decimal.js)', () => {
@@ -578,12 +587,40 @@ describe('v1 Full RAG Parity (Auto-Calc, Split Comparison, Missing Doc)', () => 
       expect(CATALOG_EXPAND_LIST_RE.test(q)).toBe(true);
     }
 
+    const makeMockAnswerReference = (
+      overrides: Partial<AnswerReference> & { number: number; title: string },
+    ): AnswerReference => ({
+      index: overrides.number,
+      document_id: `doc-${overrides.number}`,
+      chunk_id: `chunk-${overrides.number}`,
+      document_name: overrides.title,
+      doc_name: overrides.title,
+      source_type: 'pdf_regulasi',
+      page: 1,
+      page_number: 1,
+      legal_path: null,
+      text: '',
+      excerpt: '',
+      source_url: null,
+      pdf_url: null,
+      portal_label: null,
+      pdf_mode: null,
+      legal_status: null,
+      ...overrides,
+    });
+
     const catalogHistory = [
       { role: 'user', content: 'coba sebutin kepgub terbaru dong' },
       {
         role: 'assistant',
         content: 'Total Keputusan Gubernur aktif adalah 25 dokumen. Jika ingin melihat daftar lebih lengkap, silakan beri tahu.',
-        references: [{ number: 1, title: 'KEPUTUSAN GUBERNUR Nomor 27 Tahun 2026', legal_path: 'Tahun 2026' }],
+        references: [
+          makeMockAnswerReference({
+            number: 1,
+            title: 'KEPUTUSAN GUBERNUR Nomor 27 Tahun 2026',
+            legal_path: 'Tahun 2026',
+          }),
+        ],
       },
     ];
     expect(isPriorCatalogAssistantTurn(catalogHistory)).toBe(true);
@@ -606,11 +643,13 @@ describe('v1 Full RAG Parity (Auto-Calc, Split Comparison, Missing Doc)', () => 
       {
         role: 'assistant',
         content: '1. Kepgub 27/2026 [1]\n...\n12. Kepgub 124/2024 [12]',
-        references: Array.from({ length: 12 }, (_, i) => ({
-          number: i + 1,
-          title: `KEPUTUSAN GUBERNUR Nomor ${i + 1} Tahun 2025`,
-          legal_path: 'Tahun 2025',
-        })),
+        references: Array.from({ length: 12 }, (_, i) =>
+          makeMockAnswerReference({
+            number: i + 1,
+            title: `KEPUTUSAN GUBERNUR Nomor ${i + 1} Tahun 2025`,
+            legal_path: 'Tahun 2025',
+          }),
+        ),
       },
     ];
     expect(
@@ -619,5 +658,187 @@ describe('v1 Full RAG Parity (Auto-Calc, Split Comparison, Missing Doc)', () => 
       offset: 12,
       requestedLimit: null,
     });
+  });
+
+  it('Wave 1B: preserves ruko 60% across multi-turn chains (>4 turns), isolates object switches, supports dual scenarios (J1), and catches swapped labels', () => {
+    const calc = new CalculatorService();
+
+    // C1 -> C2 must equal V6 (Rp9.084.600)
+    const v6 = calc.tryExtractAndCalculate(
+      'Hitung simulasi PBB-P2 ruko dengan NJOP Rp3 miliar, NJOPTKP Rp60 juta, NJKP 60%, tarif 0,5% tanpa pembebasan, telat 3 bulan dengan denda 1% per bulan.',
+    );
+    expect(v6).not.toBeNull();
+    expect(v6!.result.pokok).toBe('8820000');
+    expect(v6!.result.denda).toBe('264600');
+    expect(v6!.result.total).toBe('9084600');
+
+    const c1History = [
+      {
+        role: 'user',
+        content:
+          'Hitung simulasi PBB-P2 ruko dengan NJOP Rp3 miliar, NJOPTKP Rp60 juta, NJKP 60%, tarif 0,5% tanpa pembebasan.',
+      },
+      { role: 'assistant', content: 'Pokok PBB-P2 adalah Rp8.820.000.' },
+    ];
+    const c2 = calc.reconstructFollowupFromHistory(
+      c1History,
+      'Kalau telat 3 bulan, berapa totalnya? Pakai denda 1% per bulan.',
+    );
+    expect(c2).not.toBeNull();
+    expect(c2!.result.njkp_persen).toBe('60');
+    expect(c2!.result.pokok).toBe('8820000');
+    expect(c2!.result.denda).toBe('264600');
+    expect(c2!.result.total).toBe('9084600');
+
+    // Chain > 4 turns: C1 -> C2 (3 bln) -> C3 (6 bln) -> C4 (denda 2% per bulan) -> C5 (pembebasan 50%)
+    const longHistory = [
+      ...c1History,
+      { role: 'user', content: 'Kalau telat 3 bulan, berapa totalnya? Pakai denda 1% per bulan.' },
+      { role: 'user', content: 'Kalau telat 6 bulan?' },
+      { role: 'user', content: 'Kalau denda 2% per bulan?' },
+    ];
+    const c5 = calc.reconstructFollowupFromHistory(longHistory, 'Kalau pembebasan 50%?');
+    expect(c5).not.toBeNull();
+    expect(c5!.result.njkp_persen).toBe('60');
+    expect(c5!.result.pembebasan_persen).toBe('50');
+    expect(c5!.result.bulan_terlambat).toBe(6);
+    expect(c5!.result.tarif_denda_per_bulan_persen).toBe('2');
+    expect(c5!.result.pokok).toBe('4410000'); // 50% of 8,820,000
+    expect(c5!.result.denda).toBe('529200'); // 4,410,000 * 6 * 2%
+    expect(c5!.result.total).toBe('4939200');
+    expect(c5!.markdown).toContain('6 bulan × 2%');
+
+    // Object switch resets late penalty & exemption so old ruko penalty does not leak to rumah tinggal
+    const switched = calc.reconstructFollowupFromHistory(
+      longHistory,
+      'Kalau ganti ke rumah tinggal dengan NJOP yang sama?',
+    );
+    expect(switched).not.toBeNull();
+    expect(switched!.result.njkp_persen).toBe('40');
+    expect(switched!.result.bulan_terlambat).toBe(0);
+    expect(switched!.result.pembebasan_persen).toBe('0');
+    expect(switched!.result.pokok).toBe('5880000');
+
+    // Empty history must never inherit cached state
+    expect(calc.reconstructFollowupFromHistory([], 'Kalau telat 3 bulan?', v6!.input)).toBeNull();
+
+    // J1: Dual scenarios (hunian 40% = Rp5.880.000, non-hunian 60% = Rp8.820.000)
+    const j1 = calc.tryExtractAndCalculate(
+      'Hitung PBB-P2 untuk NJOP Rp3 miliar. Saya belum tahu ini masuk hunian atau bukan. Tolong tampilkan dua skenario, tanpa pembebasan, NJOPTKP Rp60 juta dan tarif 0,5%.',
+    );
+    expect(j1).not.toBeNull();
+    expect(j1!.scenarios).toHaveLength(2);
+    expect(j1!.scenarios[0].result.pokok).toBe('5880000');
+    expect(j1!.scenarios[1].result.pokok).toBe('8820000');
+
+    // Positive & Negative label-value pairing validation
+    const validDualText =
+      'Skenario Hunian (40%): Pokok PBB-P2 Rp 5.880.000.\nSkenario Non-Hunian (60%): Pokok PBB-P2 Rp 8.820.000.';
+    const swappedDualText =
+      'Skenario Hunian (40%): Pokok PBB-P2 Rp 8.820.000.\nSkenario Non-Hunian (60%): Pokok PBB-P2 Rp 5.880.000.';
+    expect(validateCalculationAnswer(validDualText, j1!.scenarios)).toBe(true);
+    expect(validateCalculationAnswer(swappedDualText, j1!.scenarios)).toBe(false);
+  });
+
+  it('Wave 2A+2B: rejects router NJOPTKP drift, parses Indonesian number words, extracts topic-relevant excerpts, and preserves closing/topic sections', () => {
+    // I1 drift guard: router injecting "pengurangan" into NJOPTKP query must be rejected
+    expect(
+      shouldRejectRouterCleanQuery(
+        'Saya punya dua rumah di Jakarta. Apakah pengurang NJOPTKP Rp60 juta bisa dipakai untuk keduanya?',
+        'pengurangan NJOPTKP dua rumah',
+      ),
+    ).toBe(true);
+    expect(
+      shouldRejectRouterCleanQuery(
+        'Berapa tarif PBB-P2 Jakarta?',
+        'tarif PBB-P2 DKI Jakarta',
+      ),
+    ).toBe(false);
+
+    // K1/V10 Indonesian number words & digits
+    expect(parseRequestedCatalogCount('Ada berapa dokumen Peraturan Gubernur di katalog? Sebutkan lima contoh terbaru.')).toBe(5);
+    expect(parseRequestedCatalogCount('Berikan 5 contoh Peraturan Gubernur terbaru di katalog.')).toBe(5);
+    expect(parseRequestedCatalogCount('Tampilkan dua belas dokumen terbaru')).toBe(12);
+    expect(parseRequestedCatalogCount('Ada berapa dokumen di katalog?')).toBeNull();
+
+    // A2/V3 targeted prior excerpt pulls confidentiality paragraph past char 900
+    const longPrior = `${'A'.repeat(1200)}\n\nBAB VII Kerahasiaan Data: Pasal 21 ayat (1) mewajibkan pejabat menjaga kerahasiaan data Wajib Pajak.`;
+    const excerpt = extractRelevantPriorExcerpt(
+      longPrior,
+      'Tolong jelaskan lebih rinci terutama kerahasiaan datanya',
+      400,
+    );
+    expect(excerpt).toContain('Pasal 21');
+    expect(excerpt.toLowerCase()).toContain('kerahasiaan');
+
+    // A1/P1 closing & repeal scoring when explicitly requested vs free summary (V7)
+    const closingText = 'Pasal 23 Peraturan Gubernur ini mulai berlaku pada tanggal diundangkan.';
+    expect(scoreSectionSemanticImportance('Pasal 23', closingText, new Set(), true, false)).toBeLessThan(0);
+    expect(scoreSectionSemanticImportance('Pasal 23', closingText, new Set(), true, true)).toBeGreaterThan(0);
+
+    const repealWithLembaran =
+      'Pasal 116 Peraturan Daerah Nomor 16 Tahun 2011 (Lembaran Daerah Tahun 2011 Nomor 16) dicabut dan dinyatakan tidak berlaku.';
+    expect(scoreSectionSemanticImportance('Pasal 116', repealWithLembaran, new Set(), true, true)).toBeGreaterThan(3);
+
+    // Structured bullet under an opening prose sentence is preserved (no visual cut-off on done),
+    // while true duplicate bullets (bullet repeating bullet) are still cleanly removed.
+    const openingWithBulletAndDup =
+      'Peraturan Daerah Nomor 16 Tahun 2011 tentang Pajak Bumi dan Bangunan Perdesaan dan Perkotaan telah dicabut berdasarkan Peraturan Daerah Nomor 1 Tahun 2024 Pasal 116 huruf k [1].\n\n' +
+      'Berikut rinciannya:\n' +
+      '- Peraturan Daerah Nomor 16 Tahun 2011 tentang Pajak Bumi dan Bangunan Perdesaan dan Perkotaan telah dicabut berdasarkan Peraturan Daerah Nomor 1 Tahun 2024 Pasal 116 huruf k [1].\n' +
+      '- Peraturan Daerah Nomor 16 Tahun 2011 tentang Pajak Bumi dan Bangunan Perdesaan dan Perkotaan telah dicabut berdasarkan Peraturan Daerah Nomor 1 Tahun 2024 Pasal 116 huruf k [1].';
+    const remappedNoDangle = remapSequentialCitations(openingWithBulletAndDup, [
+      {
+        chunk_id: 'c1',
+        document_id: 'd1',
+        title: 'PERATURAN DAERAH Nomor 1 Tahun 2024',
+        theme_code: 'PBB-P2',
+        page_number: 51,
+        legal_path: 'Pasal 116',
+        content: 'k. Peraturan Daerah Nomor 16 Tahun 2011 dicabut dan dinyatakan tidak berlaku.',
+        source_url: null,
+        pdf_url: null,
+        portal_label: null,
+        pdf_mode: null,
+        legal_status: null,
+        scores: { vector: 1, fts: 0, trgm: 0, pasal_boost: 0, passage_boost: 0, rerank_logit: null, final: 1 },
+      },
+    ]);
+    expect(remappedNoDangle.answer).not.toMatch(/:\s*$/);
+    expect(remappedNoDangle.answer).toContain('Berikut rinciannya:');
+    expect((remappedNoDangle.answer.match(/^- /gm) || []).length).toBe(1);
+
+    // Deterministic Pasal-to-Citation alignment (prevents shifted citations like A2 [8] Pasal 15 -> Pasal 18)
+    const mkHit = (pasal: string, text: string): SearchHit => ({
+      chunk_id: `c-${pasal}`,
+      document_id: 'd-21',
+      title: 'PERATURAN GUBERNUR Nomor 21 Tahun 2023',
+      theme_code: 'PBB-P2',
+      page_number: 8,
+      legal_path: `BAB IV > Pasal ${pasal}`,
+      content: `Pasal ${pasal} ${text}`,
+      source_url: null,
+      pdf_url: null,
+      portal_label: null,
+      pdf_mode: null,
+      legal_status: null,
+      scores: { vector: 1, fts: 0, trgm: 0, pasal_boost: 0, passage_boost: 0, rerank_logit: null, final: 1 },
+    });
+    const alignedHits = [
+      mkHit('14', 'Pemeliharaan pasif dilakukan berdasarkan permohonan.'),
+      mkHit('15', 'Pemeliharaan aktif dilakukan oleh Bapenda.'),
+      mkHit('18', 'Pendanaan bersumber dari APBD.'),
+    ];
+    const shiftedAnswer =
+      'Pemeliharaan aktif dilakukan oleh Bapenda [3] (Pasal 15 ayat (1)). Pendataan massal [1] (Pasal 9 ayat (2)).';
+    const aligned = alignPasalCitations(shiftedAnswer, alignedHits);
+    expect(aligned).toContain('[2] (Pasal 15 ayat (1))'); // rebound from [3] (Pasal 18) to [2] (Pasal 15)
+    expect(aligned).not.toContain('[1] (Pasal 9'); // stripped false marker since Pasal 9 is absent
+
+    // Indonesian affix stemmer: kerahasiaan -> rahasia matches merahasiakan
+    expect(stemIndonesianToken('kerahasiaan')).toBe('rahasia');
+    expect(stemIndonesianToken('merahasiakan')).toBe('rahasia');
+    expect(stemIndonesianToken('pelaporan')).toBe('lapor');
+    expect(stemIndonesianToken('datanya')).toBe('data');
   });
 });

@@ -5,6 +5,7 @@ import { loadAppConfig } from '../config/env';
 import { getProfileStrategy } from '../config/profile-strategy';
 import { OnnxEmbeddingService } from './onnx-embedding.service';
 import { OnnxRerankerService } from './onnx-reranker.service';
+import { normalizeOcrForDisplay } from './ocr-normalize.util';
 import {
   documentMatches,
   expandTaxQuery,
@@ -19,6 +20,61 @@ import {
   stripDocumentFilter,
   stripNegatedRegulations,
 } from './legal-parser';
+
+export function scoreProceduralDeadlineAlignment(
+  query: string,
+  content: string,
+  title = '',
+): number {
+  const q = (query || '').toLowerCase();
+  if (!/\bkeberatan\b/.test(q)) return 0;
+
+  const asksPaymentAfterDecision =
+    /\b(?:pelunasan|melunasi|membayar\s+setelah|bayar\s+setelah|jatuh\s+tempo\s+setelah\s+keputusan)\b/.test(q);
+  const asksDecisionTime =
+    /\b(?:penerbitan\s+keputusan|keputusan\s+keberatan|berapa\s+lama\s+(?:diputus|keputusan|selesai\s+diproses))\b/.test(q);
+  const asksFiling =
+    !asksPaymentAfterDecision &&
+    !asksDecisionTime &&
+    /\b(?:mengajukan|pengajuan|diajukan|tenggat|batas\s+waktu|jangka\s+waktu|syarat|cara|keliru|salah)\b/.test(q);
+
+  if (!asksFiling && !asksPaymentAfterDecision && !asksDecisionTime) return 0;
+
+  const text = normalizeOcrForDisplay(content || '').toLowerCase();
+  const hasFilingActionAndWindow =
+    /(?:keberatan\s+(?:diajukan|harus\s+diajukan)|pengajuan\s+keberatan|jangka\s+waktu\s+3\s*\(?tiga\)?\s*bulan)[\s\S]{0,280}(?:3\s*\(?tiga\)?\s*bulan|paling\s+lama\s+3\s*\(?tiga\)?\s*bulan)/i.test(
+      text,
+    ) ||
+    /(?:3\s*\(?tiga\)?\s*bulan)[\s\S]{0,220}(?:dikirim|diterima|tanggal\s+(?:surat|sppt|ketetapan)|keadaan\s+kahar|di\s+luar\s+kekuasaan)/i.test(
+      text,
+    );
+  const hasPostDecisionPaymentOnly =
+    /(?:dilunasi|pelunasan|dibayar\s+lunas|pembayaran)[\s\S]{0,200}(?:1\s*\(?satu\)?\s*bulan|keputusan\s+keberatan)/i.test(
+      text,
+    ) && !hasFilingActionAndWindow;
+  const hasDecisionWindow =
+    /(?:memberi\s+keputusan|menerbitkan\s+keputusan|keputusan\s+atas\s+keberatan)[\s\S]{0,180}(?:12\s*\(?dua\s+belas\)?\s*bulan|paling\s+lama\s+12)/i.test(
+      text,
+    );
+
+  if (asksFiling) {
+    if (hasFilingActionAndWindow) {
+      const isHigherOrRegional = /\b(?:peraturan\s+pemerintah|pp\b|peraturan\s+gubernur|pergub\b)/i.test(title);
+      return isHigherOrRegional ? 3.8 : 3.2;
+    }
+    if (hasPostDecisionPaymentOnly) return -2.5;
+    return 0;
+  }
+  if (asksPaymentAfterDecision) {
+    if (hasPostDecisionPaymentOnly) return 3.4;
+    if (hasFilingActionAndWindow) return -1.5;
+    return 0;
+  }
+  if (asksDecisionTime) {
+    return hasDecisionWindow ? 3.4 : 0;
+  }
+  return 0;
+}
 
 export interface SearchHit {
   chunk_id: string;
@@ -134,6 +190,29 @@ function extractTopSectionKey(legalPath: string | null, chunkIndex: number): str
   return raw.split(/\s*>\s*/)[0].slice(0, 40) || `Bagian ${chunkIndex + 1}`;
 }
 
+export function stemIndonesianToken(raw: string): string {
+  let w = (raw || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (w.length < 5) return w;
+  // Strip possessive/clitic suffix (-nya, -ku, -mu)
+  if (w.endsWith('nya') && w.length > 6) w = w.slice(0, -3);
+  // Circumfixes: ke-...-an (kerahasiaan -> rahasia), pe-...-an (pelaporan -> lapor), per-...-an
+  if (w.startsWith('ke') && w.endsWith('an') && w.length > 7) {
+    return w.slice(2, -2);
+  }
+  if (w.startsWith('per') && w.endsWith('an') && w.length > 8) {
+    return w.slice(3, -2);
+  }
+  if (w.startsWith('pe') && w.endsWith('an') && w.length > 7) {
+    return w.slice(2, -2);
+  }
+  if ((w.startsWith('me') || w.startsWith('di')) && w.endsWith('kan') && w.length > 8) {
+    return w.slice(2, -3);
+  }
+  if (w.startsWith('ber') && w.length > 6) return w.slice(3);
+  if (w.endsWith('kan') && w.length > 6) return w.slice(0, -3);
+  return w;
+}
+
 export function extractChapterLabel(
   kmLegalPath: unknown,
   legalPath: string | null,
@@ -174,25 +253,41 @@ export function scoreSectionSemanticImportance(
   content: string,
   queryFocusTerms: Set<string>,
   preferPbbDomain = true,
+  asksClosingOrRepeal = false,
 ): number {
   const text = (content || '').trim();
   const len = text.length;
   let score = 0;
 
+  const hasRepealOrTransitionalSubstance =
+    /\b(?:dicabut|tidak\s+berlaku|tetap\s+berlaku\s+sepanjang|ketentuan\s+peralihan|ketentuan\s+penutup)\b/i.test(
+      text,
+    );
+
   // 1. Structural boilerplate penalties (universal across Indonesian regulations)
   if (
-    /\bmulai\s+berlaku\s+pada\s+tanggal\s+diundangkan\b/i.test(text) ||
-    /\bagar\s+setiap\s+orang\s+mengetahuinya\b/i.test(text) ||
-    /\bmemerintahkan\s+pengundangan\b/i.test(text)
+    !asksClosingOrRepeal &&
+    (/\bmulai\s+berlaku\s+pada\s+tanggal\s+diundangkan\b/i.test(text) ||
+      /\bagar\s+setiap\s+orang\s+mengetahuinya\b/i.test(text) ||
+      /\bmemerintahkan\s+pengundangan\b/i.test(text))
   ) {
     score -= 7.0;
+  } else if (
+    asksClosingOrRepeal &&
+    /\bmulai\s+berlaku\s+pada\s+tanggal\s+diundangkan\b/i.test(text)
+  ) {
+    // When user explicitly asks for all chapters / closing / repeal clauses, keep closing section eligible
+    score += 2.2;
   }
   if (
-    /\b(?:menimbang|mengingat)\s*:/i.test(text) ||
-    /\blembaran\s+(?:negara|daerah)\b/i.test(text) ||
-    /^(?:\d+\.\s+){3,}/i.test(text)
+    (/\b(?:menimbang|mengingat)\s*:/i.test(text) ||
+      (/\blembaran\s+(?:negara|daerah)\b/i.test(text) && !hasRepealOrTransitionalSubstance) ||
+      /^(?:\d+\.\s+){3,}/i.test(text))
   ) {
     score -= 6.5;
+  }
+  if (asksClosingOrRepeal && hasRepealOrTransitionalSubstance) {
+    score += 4.0;
   }
   if (
     len < 360 &&
@@ -456,6 +551,10 @@ export function selectStratifiedSummaryHits(
     const maxTotalChars = options.maxTotalChars ?? 11_500;
     const focusTerms = extractSummaryQueryFocusTerms(options.queryText);
     const preferPbb = !options.domain || options.domain === 'pbb-p2';
+    const asksClosingOrRepeal =
+      /\b(?:per\s+bab|semua\s+bab|seluruh\s+bab|penutup|peralihan|pencabutan|dicabut|aturan\s+yang\s+dicabut)\b/i.test(
+        options.queryText || '',
+      );
 
     const scored = mergedSections.map((s) => ({
       ...s,
@@ -464,6 +563,7 @@ export function selectStratifiedSummaryHits(
         s.hit.content,
         focusTerms,
         preferPbb,
+        asksClosingOrRepeal,
       ),
     }));
 
@@ -475,11 +575,17 @@ export function selectStratifiedSummaryHits(
       chapterGroups.get(s.chapter)!.push(s);
     }
     const substantiveChapters = Array.from(chapterGroups.entries()).filter(
-      ([, items]) => Math.max(...items.map((x) => x.importance)) > -2.0,
+      ([, items]) => asksClosingOrRepeal || Math.max(...items.map((x) => x.importance)) > -2.0,
     );
+    const maxCapLimit = asksClosingOrRepeal
+      ? Math.min(14, Math.max(12, substantiveChapters.length + 2))
+      : 11;
+    const effectiveMaxTotalChars = asksClosingOrRepeal
+      ? Math.max(maxTotalChars, 13_500)
+      : maxTotalChars;
     const adaptiveCap =
       substantiveChapters.length > 0
-        ? Math.min(Math.max(cap, substantiveChapters.length + 2), 11)
+        ? Math.min(Math.max(cap, substantiveChapters.length + 2), maxCapLimit)
         : Math.min(Math.max(cap, 8), 10);
 
     const picked = new Map<number, (typeof scored)[number]>();
@@ -487,18 +593,35 @@ export function selectStratifiedSummaryHits(
     const tryPick = (item: (typeof scored)[number]): boolean => {
       if (picked.has(item.orderIdx)) return false;
       const itemLen = item.hit.content.length;
-      if (picked.size >= 4 && totalChars + itemLen > maxTotalChars) return false;
+      if (picked.size >= 4 && totalChars + itemLen > effectiveMaxTotalChars) return false;
       picked.set(item.orderIdx, item);
       totalChars += itemLen;
       return true;
     };
 
     if (substantiveChapters.length >= 2) {
-      // Stage A: Guarantee the highest-importance section from EVERY substantive chapter (BAB)
+      // Stage A: Guarantee the highest-importance section from EVERY substantive chapter (BAB) FIRST
       for (const [, items] of substantiveChapters) {
         const best = [...items].sort((a, b) => b.importance - a.importance)[0];
         if (best && picked.size < adaptiveCap) {
           tryPick(best);
+        }
+      }
+      // Stage A2: When user explicitly asks for repeal/closing, ensure BOTH direct-repeal
+      // and deferred/transitional articles in the closing chapter (e.g. Pasal 116 + Pasal 117) are included
+      if (asksClosingOrRepeal) {
+        const extraRepeal = [...scored]
+          .filter(
+            (s) =>
+              !picked.has(s.orderIdx) &&
+              /\b(?:dicabut\s+dan\s+dinyatakan\s+tidak\s+berlaku|tetap\s+berlaku\s+sepanjang|ketentuan\s+peralihan)\b/i.test(
+                s.hit.content,
+              ),
+          )
+          .sort((a, b) => b.importance - a.importance)
+          .slice(0, 2);
+        for (const item of extraRepeal) {
+          if (picked.size < adaptiveCap) tryPick(item);
         }
       }
     } else {
@@ -685,6 +808,40 @@ export function selectProgressiveDeepeningHits(
     else addedNewCount += 1;
     return true;
   };
+
+  // 0. Topic-Anchored Reservation (with Indonesian affix stemming):
+  //    When the deepening query names explicit substance topics (e.g. "kerahasiaan" -> stem "rahasia"
+  //    matching "merahasiakan"), lock matching sections FIRST (from prior OR unseen) with higher weight
+  //    for specific terms over generic legal nouns ("kewajiban", "data").
+  if (focusTerms.size > 0) {
+    const GENERIC_FOCUS = new Set(['kewajiban', 'ketentuan', 'pelaksanaan', 'aturan', 'peraturan', 'data', 'datanya']);
+    const weightedStems = Array.from(focusTerms).map((t) => ({
+      raw: t,
+      stem: stemIndonesianToken(t),
+      weight: GENERIC_FOCUS.has(t) ? 0.5 : 3.0,
+    }));
+    const topicMatched = mergedSections
+      .map((s) => {
+        const hay = `${s.key} ${s.chapter || ''} ${s.hit.content}`.toLowerCase();
+        let topicScore = 0;
+        let specificHits = 0;
+        for (const ws of weightedStems) {
+          if (hay.includes(ws.raw) || (ws.stem.length >= 4 && hay.includes(ws.stem))) {
+            topicScore += ws.weight;
+            if (ws.weight >= 3.0) specificHits += 1;
+          }
+        }
+        return { item: s, topicScore, specificHits };
+      })
+      .filter((x) => x.topicScore > 0)
+      .sort((a, b) => b.specificHits - a.specificHits || b.topicScore - a.topicScore || b.item.importance - a.item.importance);
+    const topicQuota = Math.min(4, Math.max(2, Math.floor(maxHits / 3)));
+    let topicPicked = 0;
+    for (const { item } of topicMatched) {
+      if (topicPicked >= topicQuota || picked.size >= maxHits) break;
+      if (tryPick(item)) topicPicked += 1;
+    }
+  }
 
   // 1. Preserve highest-importance prior anchor sections so zero core substance is lost
   const priorPool = mergedSections
@@ -1257,9 +1414,24 @@ export class HybridSearchService implements OnApplicationBootstrap {
             }
           }
           const otherTopics = formatOtherTopicLabels(allDocTopicSet, domain);
-          const relevantRows = docChunksRes.rows.filter((r) =>
-            isChunkRelevantToDomain(r.metadata_json?.topic_tags, domain),
-          );
+          const asksFullDocScope =
+            /\b(?:per\s+bab|semua\s+bab|seluruh\s+bab|selain\s+pbb|lintas\s+pajak|penutup|peralihan|pencabutan|dicabut)\b/i.test(
+              normQuery,
+            );
+          const asksCrossTaxScope =
+            /\b(?:selain\s+pbb|lintas\s+pajak|seluruh\s+jenis\s+pajak|semua\s+bab|seluruh\s+bab|per\s+bab)\b/i.test(
+              normQuery,
+            );
+          const relevantRows = asksCrossTaxScope
+            ? docChunksRes.rows
+            : docChunksRes.rows.filter(
+                (r) =>
+                  isChunkRelevantToDomain(r.metadata_json?.topic_tags, domain) ||
+                  (asksFullDocScope &&
+                    /\b(?:dicabut|tidak\s+berlaku|tetap\s+berlaku\s+sepanjang|ketentuan\s+peralihan|ketentuan\s+penutup|mulai\s+berlaku\s+pada\s+tanggal\s+diundangkan)\b/i.test(
+                      r.content || '',
+                    )),
+              );
           const summarySourceRows =
             relevantRows.length > 0 ? relevantRows : docChunksRes.rows;
 
@@ -1796,26 +1968,64 @@ export class HybridSearchService implements OnApplicationBootstrap {
           );
           contRes.rows.forEach((r) => {
             const parentHit = map.get(splitTop.chunk_id);
+            const normLegalPath = (lp?: string | null) =>
+              (lp || '').replace(/\s{2,}/g, ' ').trim().toLowerCase();
             if (parentHit && !parentHit.content.includes(r.content.slice(0, 40))) {
               parentHit.content = `${parentHit.content.trim()}\n${r.content.trim()}`;
               parentHit.scores.final += 0.5;
             }
-            // Remove unstitched sibling chunks of the same repeal article (e.g. truncated head/tail
-            // slices of Pasal 116) so the LLM sees one unambiguous, complete revocation clause.
+            // Remove the stitched closing tail chunk itself so [2] never repeats the tail of [1].
+            if (r.chunk_id !== splitTop.chunk_id) {
+              map.delete(r.chunk_id);
+            }
+            // Remove only proven overlapping sibling slices of the exact same repeal article
+            // (preserving unique items/clauses in other sections or non-overlapping chunks).
+            const parentPath = normLegalPath(splitTop.legal_path);
+            const tailPrefix = r.content.trim().slice(0, 60);
             for (const [cid, h] of map.entries()) {
-              if (
-                cid !== splitTop.chunk_id &&
-                h.document_id === splitTop.document_id &&
-                h.legal_path &&
-                splitTop.legal_path &&
-                h.legal_path === splitTop.legal_path
-              ) {
+              if (cid === splitTop.chunk_id || h.document_id !== splitTop.document_id) continue;
+              const samePath = parentPath && normLegalPath(h.legal_path) === parentPath;
+              const overlapsTail = tailPrefix.length >= 25 && h.content.includes(tailPrefix);
+              if (samePath && overlapsTail) {
                 map.delete(cid);
               }
             }
           });
         }
       }
+    }
+
+    // Targeted candidate pull for procedural objection filing deadline queries (ensures OCR-noisy
+    // filing clauses like "3 (tiga) bulan ... dikirim/SPPI" enter the rerank pool before reranking).
+    const asksObjectionFilingSql =
+      !docPattern &&
+      /\bkeberatan\b/i.test(query) &&
+      /\b(?:mengajukan|pengajuan|diajukan|tenggat|batas\s+waktu|jangka\s+waktu|syarat|cara|keliru)\b/i.test(query) &&
+      !/\b(?:pelunasan|melunasi|bayar\s+setelah\s+keputusan)\b/i.test(query);
+    if (asksObjectionFilingSql) {
+      const objRes = await this.pool.query<RawRow>(
+        `SELECT
+          c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+          c.page_number, c.legal_path, c.content,
+          d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+          1.0::float AS score
+         FROM document_chunks c
+         JOIN documents d ON d.id = c.document_id
+         WHERE d.status = 'active'
+           AND d.theme_code = $1
+           AND c.content ~* 'keberatan'
+           AND c.content ~* '3\\s*\\(?tiga\\)?\\s*bulan'
+         ORDER BY
+           CASE WHEN c.content ~* '(dikirim|keadaan kahar|sppt|sppi|ketetapan)' THEN 0 ELSE 1 END,
+           COALESCE((regexp_match(d.title, 'Tahun\\s+(\\d{4})', 'i'))[1]::int, 0) DESC,
+           c.chunk_index ASC
+         LIMIT 6`,
+        [domain],
+      );
+      objRes.rows.forEach((r, idx) => {
+        const h = upsert(r);
+        h.scores.final += 1.4 / (rrfK + idx + 1);
+      });
     }
 
     const allCandidates = Array.from(map.values()).filter((h) =>
@@ -1938,7 +2148,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
         query,
         toRerank.map((h) => ({
           id: h.chunk_id,
-          text: `${h.title}${h.legal_path ? ` (${h.legal_path})` : ''}\n${h.content}`,
+          text: `${h.title}${h.legal_path ? ` (${h.legal_path.replace(/\s{2,}/g, ' ')})` : ''}\n${normalizeOcrForDisplay(h.content)}`,
         })),
       );
       for (const hit of toRerank) {
@@ -1978,14 +2188,30 @@ export class HybridSearchService implements OnApplicationBootstrap {
             /(?:pembebasan\s+pokok|2\.000\.000\.000|650\.000\.000|pengurangan\s+pokok|keringanan\s+pokok)/i.test(
               hit.content,
             );
+          const hasNewerExemption2026 =
+            asksExemption &&
+            !/\b20\d{2}\b/.test(query) &&
+            toRerank.some((c) => /nomor\s+339\s+tahun\s+2026|tahun\s+2026/i.test(c.title));
           const exemptionRecencyAdjust = asksExemption
             ? isSubstantive339
-              ? 4.0
-              : /(?:pembebasan|keringanan)/i.test(hit.title) &&
-                  /\b(?:201\d|202[0-3])\b/.test(hit.title)
-                ? -3.5
+              ? 4.5
+              : /(?:pembebasan|keringanan|kebijakan\s+pajak\s+bumi)/i.test(hit.title) &&
+                  (/\b(?:201\d|202[0-3])\b/.test(hit.title) ||
+                    (hasNewerExemption2026 && /\b202[45]\b/.test(hit.title)))
+                ? -3.8
                 : 0
             : 0;
+          const asksPolarPrivacy =
+            /\b(?:bolehkah|apakah\s+.{0,40}boleh|bebas\s+dibagikan|diberikan\s+kepada\s+siapa\s+saja|dibagikan\s+bebas|disebarkan)\b/i.test(
+              query,
+            ) && /\b(?:data|informasi|rahasia|kerahasiaan)\b/i.test(query);
+          const privacyProhibitionAdjust =
+            asksPolarPrivacy &&
+            /\b(?:wajib\s+merahasiakan|kerahasiaan|dilarang\s+memberikan|dirahasiakan)\b/i.test(
+              hit.content,
+            )
+              ? 4.2
+              : 0;
           const tanahKosongAdjust =
             asksTanahKosong &&
             /persentase\s+nilai\s+jual\s+objek\s+pajak/i.test(hit.title) &&
@@ -2021,11 +2247,17 @@ export class HybridSearchService implements OnApplicationBootstrap {
             /persyaratan\s+administrasi\s+pelayanan/i.test(hit.title)
               ? rw.syaratBoost
               : 0;
+          const proceduralDeadlineAdjust = scoreProceduralDeadlineAlignment(
+            query,
+            hit.content,
+            hit.title,
+          );
           const titleTopicOverlap =
             !docPattern &&
             repealedPenalty >= 0 &&
             exemptionRecencyAdjust >= 0 &&
             kelebihanAdjust >= 0 &&
+            proceduralDeadlineAdjust >= 0 &&
             !/^pasal\s+1\b/i.test(legalPathTrim)
               ? computeTitleTopicOverlap(query, hit.title)
               : 0;
@@ -2040,6 +2272,8 @@ export class HybridSearchService implements OnApplicationBootstrap {
             exemptionRecencyAdjust > 0 ||
             tanahKosongAdjust > 0 ||
             syaratAdjust > 0 ||
+            proceduralDeadlineAdjust > 0 ||
+            privacyProhibitionAdjust > 0 ||
             (titleTopicAdjust > 0 && logit >= rw.rerankMinLogit - 1.5)
           ) {
             protectedChunkIds.add(hit.chunk_id);
@@ -2058,6 +2292,8 @@ export class HybridSearchService implements OnApplicationBootstrap {
             exemptionRecencyAdjust +
             tanahKosongAdjust +
             syaratAdjust +
+            proceduralDeadlineAdjust +
+            privacyProhibitionAdjust +
             titleTopicAdjust;
         }
       }

@@ -466,7 +466,7 @@ export class KmIngestionService {
                 rec.recordId,
                 idx,
                 rec.pageNumber,
-                refMeta.legalPath,
+                refMeta.legalPath ? refMeta.legalPath.replace(/\s{2,}/g, ' ').trim() : null,
                 rec.scopeContext,
                 rec.text,
                 JSON.stringify(rec.evidenceRefs),
