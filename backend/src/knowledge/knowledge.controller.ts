@@ -26,8 +26,9 @@ import { HybridSearchService } from '../retrieval/hybrid-search.service';
 import { OnnxEmbeddingService } from '../retrieval/onnx-embedding.service';
 import { KmUploadService } from './km-upload.service';
 import { KmIngestionService } from './km-ingestion.service';
+import { DirectSourceIngestionService } from './direct-source-ingestion.service';
 
-const ALLOWED_DOMAINS = new Set(['PBB-P2', 'PBJT', 'BPHTB', 'REKLAME', 'PAT']);
+const ALLOWED_DOMAINS = new Set(['PBB-P2', 'JPB', 'PBJT', 'BPHTB', 'REKLAME', 'PAT']);
 
 interface EvalGoldenCase {
   id: string;
@@ -113,6 +114,7 @@ export class KnowledgeController {
     @Inject(PG_POOL) private readonly pool: Pool,
     private readonly kmUploadService: KmUploadService,
     private readonly kmIngestionService: KmIngestionService,
+    private readonly directSourceIngestionService: DirectSourceIngestionService,
     private readonly inferenceQueueService: InferenceQueueService,
     private readonly embeddingService: OnnxEmbeddingService,
     private readonly hybridSearchService: HybridSearchService,
@@ -184,6 +186,65 @@ export class KnowledgeController {
         'ZIP tersimpan. Pengindeksan belum selesai. Unggah ulang ZIP yang sama untuk melanjutkan.',
       );
     }
+  }
+
+  @Post('ingest-pdf')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: 25 * 1024 * 1024 },
+    }),
+  )
+  async ingestPdf(
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @Body('domain') rawDomain?: string,
+    @Body('kontributor') rawContributor?: string,
+  ) {
+    if (!file || !file.buffer) {
+      throw new BadRequestException('File PDF wajib diunggah.');
+    }
+    const domain = (rawDomain || 'PBB-P2').trim();
+    if (!ALLOWED_DOMAINS.has(domain)) {
+      throw new UnprocessableEntityException('Kategori pajak tidak valid.');
+    }
+    const contributor = (rawContributor || 'Internal Bapenda').trim();
+    const ingestion = await this.directSourceIngestionService.ingestPdf(
+      file.buffer,
+      file.originalname || 'dokumen.pdf',
+      domain,
+      contributor,
+    );
+    const dashboard = await this.getTelemetry();
+    return { ingestion, dashboard };
+  }
+
+  @Post('ingest-excel')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: 25 * 1024 * 1024 },
+    }),
+  )
+  async ingestExcel(
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @Body('category') rawCategory?: string,
+    @Body('domain') rawDomain?: string,
+    @Body('kontributor') rawContributor?: string,
+  ) {
+    if (!file || !file.buffer) {
+      throw new BadRequestException('File Excel (.xlsx) atau CSV wajib diunggah.');
+    }
+    const domain = (rawCategory || rawDomain || 'PBB-P2').trim();
+    if (!ALLOWED_DOMAINS.has(domain)) {
+      throw new UnprocessableEntityException('Kategori pajak tidak valid.');
+    }
+    const contributor = (rawContributor || 'Internal Bapenda').trim();
+    const ingestion = await this.directSourceIngestionService.ingestExcelOrCsv(
+      file.buffer,
+      file.originalname || 'data.xlsx',
+      domain,
+      contributor,
+    );
+    const dashboard = await this.getTelemetry();
+    return { ingestion, dashboard };
   }
 
   @Get('documents')
@@ -263,10 +324,13 @@ export class KnowledgeController {
       title: string;
       theme_code: string;
       source_format: string;
+      contributor: string;
       created_at: Date;
       chunk_count: number;
     }>(`
-      SELECT d.id, d.title, d.theme_code, d.source_format, d.created_at, COUNT(c.id)::int AS chunk_count
+      SELECT d.id, d.title, d.theme_code, d.source_format,
+             COALESCE(NULLIF(d.metadata_json->>'contributor', ''), NULLIF(d.portal_label, ''), 'KM Collector') AS contributor,
+             d.created_at, COUNT(c.id)::int AS chunk_count
       FROM documents d
       LEFT JOIN document_chunks c ON c.document_id = d.id
       WHERE d.status = 'active'
@@ -329,7 +393,7 @@ export class KnowledgeController {
       source_type: mapSourceType(r.source_format),
       doc_name: r.title,
       domain: r.theme_code,
-      contributor: 'KM Collector',
+      contributor: r.contributor || 'KM Collector',
       ingested_at: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
     }));
 

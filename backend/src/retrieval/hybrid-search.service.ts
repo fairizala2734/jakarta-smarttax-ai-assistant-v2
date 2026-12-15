@@ -174,7 +174,15 @@ export interface SearchResponse {
 }
 
 const SINGLE_DOC_SUMMARY_RE =
-  /\b(?:ringkas(?:in|an|kan)?|rangkum(?:an|kan)?|ikhtisar|poin[- ]poin|poin\s+(?:utama|inti)|inti\s+(?:dari|isi)|gambaran\s+umum|secara\s+keseluruhan|garis\s+besar|isi\s+(?:pokok|utama))\b/i;
+  /\b(?:ringkas(?:in|an|kan)?|rangkum(?:an|kan)?|ikhtisar|poin[- ]poin|poin\s+(?:utama|inti)|inti\s+(?:dari|isi)|gambaran\s+umum|secara\s+(?:keseluruhan|menyeluruh|rinci|lengkap)|keseluruhan\s+dokumen|seluruh\s+(?:isi|dokumen|aturan|keputusan)|garis\s+besar|isi\s+(?:pokok|utama))\b/i;
+
+function truncateSectionLabel(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const cut = clean.slice(0, maxLen);
+  const lastSpace = cut.lastIndexOf(' ');
+  return (lastSpace >= Math.floor(maxLen * 0.5) ? cut.slice(0, lastSpace) : cut).trim();
+}
 
 function extractTopSectionKey(legalPath: string | null, chunkIndex: number): string {
   const raw = (legalPath || '').trim();
@@ -187,7 +195,11 @@ function extractTopSectionKey(legalPath: string | null, chunkIndex: number): str
   if (diktumMatch) return diktumMatch[1];
   const lampiranMatch = raw.match(/\b(Lampiran(?:\s+[IVX\d]+)?)\b/i);
   if (lampiranMatch) return lampiranMatch[1];
-  return raw.split(/\s*>\s*/)[0].slice(0, 40) || `Bagian ${chunkIndex + 1}`;
+  const segments = raw.split(/\s*>\s*/).filter(Boolean);
+  if (segments.length >= 2 && /^BAB\s+[IVXLCDM]+/i.test(segments[0])) {
+    return truncateSectionLabel(segments[1], 64);
+  }
+  return truncateSectionLabel(segments[0] || '', 48) || `Bagian ${chunkIndex + 1}`;
 }
 
 export function stemIndonesianToken(raw: string): string {
@@ -461,10 +473,15 @@ export function selectStratifiedSummaryHits(
   const pageMax = pages.length > 0 ? Math.max(...pages) : null;
 
   // 1. Group chunks by top-level section key and merge short sibling ayats
+  // Exclude TOC / Daftar Isi chunks when substantive sections exist so TOC never steals BAB slots.
+  const nonTocSorted = sorted.filter(
+    (h) => !/^\s*Daftar\s+(?:Isi|Tabel|Gambar|Lampiran)\b/i.test(h.legal_path || ''),
+  );
+  const workingSorted = nonTocSorted.length > 0 ? nonTocSorted : sorted;
   const sectionOrder: string[] = [];
   const sectionGroups = new Map<string, SearchHit[]>();
-  for (let i = 0; i < sorted.length; i += 1) {
-    const h = sorted[i];
+  for (let i = 0; i < workingSorted.length; i += 1) {
+    const h = workingSorted[i];
     const key = extractTopSectionKey(h.legal_path, h.chunk_index ?? i);
     if (!sectionGroups.has(key)) {
       sectionGroups.set(key, []);
@@ -552,7 +569,7 @@ export function selectStratifiedSummaryHits(
     const focusTerms = extractSummaryQueryFocusTerms(options.queryText);
     const preferPbb = !options.domain || options.domain === 'pbb-p2';
     const asksClosingOrRepeal =
-      /\b(?:per\s+bab|semua\s+bab|seluruh\s+bab|penutup|peralihan|pencabutan|dicabut|aturan\s+yang\s+dicabut)\b/i.test(
+      /\b(?:per\s+bab|semua\s+bab|seluruh\s+bab|keseluruhan|menyeluruh|secara\s+(?:rinci|lengkap)|seluruh\s+(?:isi|dokumen)|penutup|peralihan|pencabutan|dicabut|aturan\s+yang\s+dicabut)\b/i.test(
         options.queryText || '',
       );
 
@@ -607,9 +624,27 @@ export function selectStratifiedSummaryHits(
           tryPick(best);
         }
       }
-      // Stage A2: When user explicitly asks for repeal/closing, ensure BOTH direct-repeal
-      // and deferred/transitional articles in the closing chapter (e.g. Pasal 116 + Pasal 117) are included
+      // Stage A2: When user explicitly asks for repeal/closing/full-doc overview, ensure:
+      // - Diktum (operative decree clauses) if present
+      // - Quantitative/agenda table section (e.g. target tahunan + penanggung jawab) if present
+      // - Direct-repeal and transitional closing articles (e.g. Pasal 116 + Pasal 117) if present
       if (asksClosingOrRepeal) {
+        const diktumItem = [...scored]
+          .filter((s) => !picked.has(s.orderIdx) && /^Diktum\b/i.test(s.key))
+          .sort((a, b) => a.orderIdx - b.orderIdx)[0];
+        if (diktumItem && picked.size < adaptiveCap) tryPick(diktumItem);
+
+        const tableAgendaItem = [...scored]
+          .filter(
+            (s) =>
+              !picked.has(s.orderIdx) &&
+              /\b(?:indikator\s+kinerja|penanggung\s+jawab|2025\s+2026\s+2027|target\s+20\d{2})\b/i.test(
+                s.hit.content,
+              ),
+          )
+          .sort((a, b) => b.importance - a.importance)[0];
+        if (tableAgendaItem && picked.size < adaptiveCap) tryPick(tableAgendaItem);
+
         const extraRepeal = [...scored]
           .filter(
             (s) =>
@@ -731,10 +766,14 @@ export function selectProgressiveDeepeningHits(
   const newQuota = options.profile === 'original' ? 6 : 3;
   const maxHits = priorQuota + newQuota;
 
+  const nonTocSorted = sorted.filter(
+    (h) => !/^\s*Daftar\s+(?:Isi|Tabel|Gambar|Lampiran)\b/i.test(h.legal_path || ''),
+  );
+  const workingSorted = nonTocSorted.length > 0 ? nonTocSorted : sorted;
   const sectionOrder: string[] = [];
   const sectionGroups = new Map<string, SearchHit[]>();
-  for (let i = 0; i < sorted.length; i += 1) {
-    const h = sorted[i];
+  for (let i = 0; i < workingSorted.length; i += 1) {
+    const h = workingSorted[i];
     const key = extractTopSectionKey(h.legal_path, h.chunk_index ?? i);
     if (!sectionGroups.has(key)) {
       sectionGroups.set(key, []);
@@ -843,10 +882,19 @@ export function selectProgressiveDeepeningHits(
     }
   }
 
-  // 1. Preserve highest-importance prior anchor sections so zero core substance is lost
+  // 1. Preserve prior anchor sections across EVERY chapter already covered (so BAB IV / Monitoring /
+  //    Evaluasi / closing provisions from Turn 2 are never dropped during Turn 3 deepening),
+  //    then fill remaining priorQuota by highest importance.
   const priorPool = mergedSections
     .filter((s) => s.isPrior && s.importance > -4.0)
     .sort((a, b) => b.importance - a.importance);
+  const coveredPriorChapters = new Set<string>();
+  for (const item of priorPool) {
+    if (preservedPriorCount >= priorQuota) break;
+    if (item.chapter && !coveredPriorChapters.has(item.chapter)) {
+      if (tryPick(item)) coveredPriorChapters.add(item.chapter);
+    }
+  }
   for (const item of priorPool) {
     if (preservedPriorCount >= priorQuota) break;
     tryPick(item);
@@ -1133,6 +1181,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
     query: string,
     domain = 'PBB-P2',
     topK = 6,
+    options?: { priorDocumentId?: string | null },
   ): Promise<SearchResponse> {
     const t0 = Date.now();
 
@@ -1175,7 +1224,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
       };
     }
 
-    return this.searchSingle(query, domain, topK);
+    return this.searchSingle(query, domain, topK, options);
   }
 
   private async hasMatchingDocument(query: string, domain: string): Promise<boolean> {
@@ -1263,6 +1312,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
     rawQuery: string,
     domain: string,
     topK: number,
+    options?: { priorDocumentId?: string | null },
   ): Promise<SearchResponse> {
     const t0 = Date.now();
 
@@ -1301,7 +1351,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
     const effectiveQuery = stripNegatedRegulations(query);
     const effectiveNorm = effectiveQuery.toLowerCase();
     const docRefMatch = effectiveNorm.match(
-      /\b(pergub|perda|kepgub|kepbapenda|pmk|pp|uu)\s+(?:nomor\s+)?(\d+)\s+(?:tahun\s+)?(\d{4})\b/i,
+      /\b(pergub|perda|kepgub|kepbapenda|kepkaban|pmk|pp|uu)\s+(?:nomor\s+)?(\d+)\s+(?:tahun\s+)?(\d{4})\b/i,
     );
     const isHkpdQuery = /\b(?:uu|undang[ -]undang)\s+hkpd\b/i.test(effectiveNorm);
     const fullKindMap: Record<string, string> = {
@@ -1309,6 +1359,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
       perda: 'peraturan daerah',
       kepgub: 'keputusan gubernur',
       kepbapenda: 'keputusan kepala badan',
+      kepkaban: 'keputusan kepala badan',
       pmk: 'peraturan menteri keuangan',
       pp: 'peraturan pemerintah',
       uu: 'undang-undang',
@@ -1364,6 +1415,39 @@ export class HybridSearchService implements OnApplicationBootstrap {
           }
         }
       }
+      // (c) Informal single-document summary/overview query without number/year
+      //     (e.g. "jelasin secara rinci dari keseluruhan dokumen kepkaban tentang roadmap itu"
+      //      or follow-up "jelasin secara keseluruhan" anchored to priorDocumentId)
+      if (!fuzzyDocId && SINGLE_DOC_SUMMARY_RE.test(normQuery)) {
+        const informalKindMatch = effectiveNorm.match(
+          /\b(kepkaban|kepbapenda|keputusan\s+kepala\s+badan|pergub|peraturan\s+gubernur|perda|peraturan\s+daerah|kepgub|keputusan\s+gubernur|pmk|peraturan\s+menteri\s+keuangan)\b/i,
+        );
+        if (informalKindMatch) {
+          const rawKind = informalKindMatch[1].toLowerCase().replace(/\s+/g, ' ');
+          const targetKind = fullKindMap[rawKind] || rawKind;
+          const kindSimRes = await this.pool.query<{ id: string; sim: number }>(
+            `SELECT id, similarity(title, $3)::float AS sim
+             FROM documents
+             WHERE status = 'active' AND theme_code = $1
+               AND title ~* $2
+             ORDER BY sim DESC
+             LIMIT 2`,
+            [domain, targetKind, effectiveQuery],
+          );
+          if (kindSimRes.rows.length === 1) {
+            fuzzyDocId = kindSimRes.rows[0].id;
+          } else if (
+            kindSimRes.rows.length >= 2 &&
+            kindSimRes.rows[0].sim >= 0.1 &&
+            kindSimRes.rows[0].sim >= kindSimRes.rows[1].sim + 0.04
+          ) {
+            fuzzyDocId = kindSimRes.rows[0].id;
+          }
+        }
+        if (!fuzzyDocId && options?.priorDocumentId) {
+          fuzzyDocId = options.priorDocumentId;
+        }
+      }
     }
     const hasExplicitDoc = Boolean(docPattern || fuzzyDocId);
     const isComparisonQuery = /\b(?:banding(?:kan|in)?|bedanya|perbedaan|vs\b|dibanding(?:kan)?)\b/i.test(
@@ -1415,7 +1499,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
           }
           const otherTopics = formatOtherTopicLabels(allDocTopicSet, domain);
           const asksFullDocScope =
-            /\b(?:per\s+bab|semua\s+bab|seluruh\s+bab|selain\s+pbb|lintas\s+pajak|penutup|peralihan|pencabutan|dicabut)\b/i.test(
+            /\b(?:per\s+bab|semua\s+bab|seluruh\s+bab|keseluruhan|menyeluruh|secara\s+(?:rinci|lengkap)|seluruh\s+(?:isi|dokumen)|selain\s+pbb|lintas\s+pajak|penutup|peralihan|pencabutan|dicabut)\b/i.test(
               normQuery,
             );
           const asksCrossTaxScope =

@@ -1,23 +1,25 @@
 # Progress — Jakarta SmartTax AI Assistant v2.0
 
 ## 📍 LAST STATE
-- **Diperbarui:** 2026-12-15 11:21 WIB (Anti-Gravity Gemini)
-- **Fokus:** Audit menyeluruh seluruh jalur streaming & post-processing terhadap risiko teks terpotong (`deduplicateRepeatedBlocks`, `alignPasalCitations`, `flushOpeningBuffer`, `SOCIAL_META_PREFIX_RE`, `maxTokens`, & `page.tsx`), plus hardening `skipContradictedRemainder` pada `flushOpeningBuffer()` di [chat.service.ts](file:///d:/jakarta-smarttax-ai-assistant-v2/backend/src/chat/chat.service.ts). Validasi: `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **57/57 PASS**. Siap restart backend `:8020`.
-- **Branch & Repo:** `D:\jakarta-smarttax-ai-assistant-v2` (branch `original`, HEAD **`8f8de09`**, perubahan lokal Wave 0–3B belum di-commit).
-- **File/Perubahan Lokal (Wave 0–3B):**
-  - Wave 0: `backend/test/phase3-core.spec.ts`, `frontend/package.json`, `backend/src/db/schema.ts`, `backend/src/db/database.module.ts`.
-  - Wave 1A: `ocr-normalize.util.ts`, `structured-context.service.ts`, `hybrid-search.service.ts`, `chat.service.ts`, `ocr-normalize.spec.ts`, `phase6-structured.spec.ts`.
-  - Wave 1B: `calculator.service.ts`, `chat.service.ts`, `phase3-core.spec.ts`.
-  - Wave 2A+2B: `chat.service.ts`, `hybrid-search.service.ts`, `phase3-core.spec.ts`.
-  - Wave 3A+3B: `health.module.ts`, `health.controller.ts` (single-source `12.288`/`8.192`, `storage_ready` vs `chat_ready`, live `InferenceQueueService.getStats()`), `knowledge.module.ts`, `knowledge.controller.ts` (single-source `BGE-M3`/`12.288`, `POST /api/rag/evaluate` mode `retrieval_only` vs `live_llm` + snapshot JSON lokal), `km-ingestion.service.ts` (normalisasi spasi ganda `legal_path`), `chat.service.ts` (terminal stream status logging via `AuditLogService` tanpa isi sensitif), `frontend/src/app/page.tsx` (tanda respons belum lengkap & blokir riwayat parsial saat disconnect/abort tanpa `done`), `frontend/src/components/IntelligenceAuditDashboard.tsx` (label `llama.cpp` + tombol terpisah `Uji Retrieval` & `Uji Live LLM`).
-- **Validasi Terkini (2026-12-15 10:35 WIB — Wave 0–3B):**
-  - Backend: `npm run build` **0 error**, `npx tsc --noEmit -p tsconfig.json` **0 error**, `npx vitest run` **57/57 PASS** (`7/7` file, `0` failed, `0` skipped).
-  - Frontend: `npx tsc --noEmit -p tsconfig.json` **0 error**, `node --test "tests/*.test.cjs"` **83/83 PASS** (`0` failed, `0` skipped).
-  - PostgreSQL: `6.624/6.624` embedded (`min_dim = 1024`, `max_dim = 1024`, `0` hilang).
-- **Bug/TODO:** Verifikasi diff `jst-principal-advisor`, lalu **Wave 4** (restart server oleh user + audit ulang live GPU 47 pesan + ≥ 50 pertanyaan baru + cek target performa).
+- **Diperbarui:** 2026-12-15 16:51 WIB (Anti-Gravity Gemini)
+- **Fokus:** Polesan final 3 temuan uji ulang Codex (`JST-Penilaian-Kualitas-Jawaban-Road-Map-2026-12-15.md`, skor `7,33 → 8,00/10` menuju `9+/10`): isolasi halaman outline/Sistematika 3+ BAB (p.20) agar `BAB II` asli (p.21–29) terambil, pemotongan label di batas kata utuh + pembukaan natural tanpa daftar label mentah, serta preservasi lintas-BAB (termasuk `BAB IV Monitoring & Evaluasi`) pada pendalaman Turn 3.
+- **Branch & Repo:** `D:\jakarta-smarttax-ai-assistant-v2` (branch `original`, HEAD `f528115`, perubahan lokal belum di-commit).
+- **File/Perubahan Lokal:**
+  - `backend/package.json`, `backend/package-lock.json`: `pdf-parse@1.1.1`.
+  - `backend/src/knowledge/direct-source-ingestion.service.ts`: ingesti langsung PDF & Excel/CSV setara KM, pemetaan halaman eksak per baris, isolasi `Daftar Isi` + halaman outline `>= 3 BAB` (p.20), `truncateAtWordBoundary`, preservasi header tabel, kolom `contributor`.
+  - `backend/src/knowledge/knowledge.module.ts`, `knowledge.controller.ts`: `POST /api/rag/ingest-pdf` & `POST /api/rag/ingest-excel` (25 MB, 6 kategori).
+  - `backend/src/retrieval/hybrid-search.service.ts`: `truncateSectionLabel` di batas kata utuh, `SINGLE_DOC_SUMMARY_RE` menyeluruh, alias `kepkaban`, `priorDocumentId`, pengecualian `Daftar Isi`, serta preservasi 1 anchor per BAB sebelumnya pada `selectProgressiveDeepeningHits` (menjaga `BAB IV` tetap hadir di Turn 3).
+  - `backend/src/chat/chat.service.ts`: pembuka ringkasan natural tanpa menyalin daftar `selectedOutline` mentah, wajib sebut identitas resmi dokumen, dan instruksi transparansi bila ada dua jadwal berbeda di sumber.
+  - `frontend/src/components/IntelligenceAuditDashboard.tsx`: hapus tab/form `Contoh kasus`, batasi Excel ke `.xlsx/.csv` (25 MB).
+  - `backend/test/direct-ingest.spec.ts`: 5 unit test PASS.
+- **Validasi Terkini (2026-12-15 16:50 WIB):**
+  - Backend: `npm run build` **0 error**, `npx tsc --noEmit -p tsconfig.json` **0 error**, `npx vitest run` **62/62 PASS** (`8/8` file).
+  - Frontend: `npx tsc --noEmit -p tsconfig.json` **0 error**, `node --test "tests/*.test.cjs"` **83/83 PASS**.
+  - Dry-run PDF asli `KepKaban 234/2026` (**205 chunk**): p.20 terisolasi `Daftar Isi`; Turn 2 memilih `Diktum` (p.3), `BAB I` (p.14), `BAB II > 2.2 Sensus Pajak` (p.27), `BAB III` (p.30/51/70), `BAB IV` (p.77), `BAB V` (p.79); Turn 3 mempertahankan `BAB IV Monitoring & Evaluasi` (p.77) + merinci `1.3`/`1.8`/`2.8`/`2.11`/`2.12`; 0 potongan tengah kata.
+- **Bug/TODO:** Siap user restart backend (`:8020`), unggah ulang `KepKaban 234/2026` (replace otomatis via SHA-256), lalu uji ulang atau langsung commit & push.
 - **Next Step:**
-  1. Terima hasil verifikasi diff dari `jst-principal-advisor` (tutup temuan jika ada), lalu laporkan kesiapan **Wave 4** kepada user.
-
+  1. User restart backend (`:8020`) dan unggah ulang PDF `KepKaban 234/2026` untuk menerapkan 205 chunk terbaru (isolasi p.20 + label utuh), lalu uji ulang 3 pertanyaan.
+  2. Commit & push atas instruksi user.
 ---
 
 ## 📊 Ringkasan Progres Per Fase (Sesuai Struktur PRD v2.0)
@@ -303,3 +305,16 @@
 - Anti-Gravity Gemini — **Audit Menyeluruh Risiko Teks Terpotong di Seluruh Jalur Streaming & Post-Processing:**
   - Memeriksa 6 titik potensi cut-off (`deduplicateRepeatedBlocks`, `alignPasalCitations`, `flushOpeningBuffer`, `SOCIAL_META_PREFIX_RE`, `maxTokens` `ORIGINAL_STRATEGY`, dan handler NDJSON `page.tsx`).
   - Menutup 1 celah tambahan di `flushOpeningBuffer()` (`chat.service.ts`): tambah `skipContradictedRemainder` (maks 160 char hingga batas kalimat berikutnya) bila pembuka kontradiktif mencapai batas 220 char di tengah kalimat, sehingga tidak pernah muncul potongan kata/kalimat yatim setelah kesimpulan terverifikasi. Validasi: `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **57/57 PASS**.
+- Anti-Gravity Gemini — **Ingesti Langsung PDF & Excel/CSV Setara Paket KM + Hapus Tab Contoh Kasus:**
+  - Tambah `backend/src/knowledge/direct-source-ingestion.service.ts` (+ `pdf-parse@1.1.1`), daftarkan di `knowledge.module.ts`, dan ekspos `POST /api/rag/ingest-pdf` & `POST /api/rag/ingest-excel` di `knowledge.controller.ts` (arsip file asli + SHA-256 dedup, pemecahan struktur `BAB`/`Pasal`/`Diktum`/sub-bab/`Lampiran`/sheet Excel dengan `km_legal_path` & `topic_tags` setara KM, terisolasi dari `supersedes` KM, tolak `.xls`, auto-backfill embedding ONNX).
+  - Perbarui `frontend/src/components/IntelligenceAuditDashboard.tsx`: hapus tab/form `Contoh kasus` (`user_reasoning`), batasi Excel ke `.xlsx/.csv` (maks 25 MB), dan baca `errData.message || errData.detail`.
+  - Validasi: BE `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **61/61 PASS** (`+4` tes di `backend/test/direct-ingest.spec.ts`); FE `tsc --noEmit` 0 error, `node --test` **83/83 PASS**; dry-run baca-saja pada PDF asli 94 halaman `KepKaban_No_234_Tahun_2026_Road_Map-2025-2029.pdf` menghasilkan **168 chunk** bersih (deteksi `BAB I–V`, `Diktum`, `Lampiran`, 0 artefak kerning). Berikutnya: user restart backend/frontend untuk uji unggah langsung.
+- Anti-Gravity Gemini — **Penutupan Temuan P0+P1 Audit Codex pada Ingesti Langsung PDF & Ringkasan Menyeluruh:**
+  - `direct-source-ingestion.service.ts`: tracking `pageNumber` per baris + flush di batas halaman agar setiap chunk membawa nomor halaman PDF eksak, isolasi halaman `Daftar Isi/Tabel/Gambar` & bullet `Sistematika Penulisan`, guard sub-bab agar baris tabel Lampiran (`1.44`, `2.15`, `3.7`) tidak membentuk heading palsu, serta preservasi header tabel lintas halaman.
+  - `hybrid-search.service.ts` & `chat.service.ts`: perluas `SINGLE_DOC_SUMMARY_RE`, tambah alias `kepkaban` + fallback resolusi dokumen informal & `priorDocumentId`, pertahankan sub-bab `BAB X > ...` di `extractTopSectionKey`, kecualikan `Daftar Isi` di `selectStratifiedSummaryHits`, reservasi slot `Diktum` + tabel agenda kuantitatif, serta wajib sebut identitas resmi dokumen di pembuka.
+  - Validasi: BE `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **62/62 PASS** (`+1` tes isolasi TOC & akurasi halaman p.82/p.84); dry-run PDF asli `KepKaban 234/2026` mengonfirmasi 6/6 halaman target Codex (`p.35`, `p.39`, `p.46/76`, `p.77–78`, `p.82`, `p.84`) 100% eksak dan `selectStratifiedSummaryHits` mencakup `Diktum` + `BAB I–V`. Siap restart backend & unggah ulang PDF oleh user.
+- Anti-Gravity Gemini — **Polesan Final 3 Temuan Uji Ulang Codex (Naturalitas, BAB II p.21–29, & Kontinuitas BAB IV di Turn 3):**
+  - `direct-source-ingestion.service.ts`: deteksi halaman outline `>= 3 BAB` (isolasi p.20 `1.5 Sistematika` agar `BAB II` asli p.21–29 terambil) + `truncateAtWordBoundary` agar 0 potongan tengah kata.
+  - `hybrid-search.service.ts`: `truncateSectionLabel` di batas kata utuh, kecualikan `Daftar Isi` pada deepening, dan kunci minimal 1 anchor per BAB dari turn sebelumnya di `selectProgressiveDeepeningHits` agar `BAB IV Monitoring & Evaluasi` tidak hilang di Turn 3.
+  - `chat.service.ts`: hapus kewajiban menyalin `selectedOutline` mentah di pembuka ringkasan agar bahasa natural, serta tambah instruksi transparansi bila sumber memuat dua versi jadwal.
+  - Validasi: BE `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **62/62 PASS**; dry-run PDF asli (`205 chunk`) mengonfirmasi p.20 terisolasi, Turn 2 mencakup `BAB II` asli (p.27) + `BAB IV` (p.77), Turn 3 mempertahankan `BAB IV` (p.77), dan 0 potongan tengah kata.

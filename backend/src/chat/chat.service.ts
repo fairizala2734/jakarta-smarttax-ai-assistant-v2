@@ -2258,10 +2258,19 @@ export class ChatService implements OnApplicationBootstrap {
             ? Math.min(12, budget.ragTopK + 4)
             : Math.min(7, budget.ragTopK + 2)
           : budget.ragTopK;
+        const priorUniqueDocIds = Array.from(
+          new Set(priorHits.map((h) => h.document_id).filter(Boolean)),
+        );
+        const priorSingleDocId =
+          (isDeepenFollowup || isShortContextual || isReuseFollowup) &&
+          priorUniqueDocIds.length === 1
+            ? priorUniqueDocIds[0]
+            : null;
         const searchResult = await this.hybridSearchService.search(
           retrievalQuery,
           domain,
           effectiveTopK,
+          priorSingleDocId ? { priorDocumentId: priorSingleDocId } : undefined,
         );
         hits = searchResult.hits;
         missingRequestedDoc = searchResult.missing_requested_doc;
@@ -2560,7 +2569,7 @@ export class ChatService implements OnApplicationBootstrap {
           : '(3) DILARANG menghabiskan ruang jawaban dengan menyalin seluruh daftar definisi Pasal 1 satu per satu atau kalimat penutup standar ("mulai berlaku pada tanggal diundangkan") — cukup rangkum istilah kunci jika relevan; ';
         const commonSummaryRules =
           ` ATURAN WAJIB RINGKASAN: (1) WAJIB sebutkan judul lengkap peraturan ("${readableTitle}") secara jelas di pembukaan jawaban; ` +
-          '(2) Susun ringkasan secara PROPORSIONAL mengikuti pilar/bab substansi utama dari awal hingga akhir (ruang lingkup/tujuan, mekanisme/tarif/kewajiban inti, pelaksanaan/pemeliharaan/integrasi, serta ketentuan penunjang penting yang ada pada kutipan) — jangan hanya berfokus pada 1 bab; ' +
+          '(2) Susun ringkasan secara PROPORSIONAL mengikuti struktur dan pilar/bab substansi utama dari awal hingga akhir (ketentuan diktum/keputusan bila ada, tujuan/ruang lingkup, setiap BAB penting yang ada di kutipan termasuk mekanisme/monitoring & evaluasi bila tersedia, contoh kegiatan beserta target tahunan & penanggung jawab bila tersedia pada tabel kutipan, serta fungsi lampiran) — jangan hanya berfokus pada 1 bab; ' +
           rule3Summary +
           '(4) DILARANG mengarang kepanjangan singkatan/akronim (mis. NIR, ZNT, DBKB, NJKP) atau mengklaim isi bab yang tidak ada di kutipan — tulis singkatannya apa adanya dan setiap klaim hukum wajib memiliki sitasi [n] yang valid serta menyebut nomor Pasal-nya bila tersedia; ' +
           '(5) Pastikan setiap penanda sitasi [n] benar-benar menunjuk ke nomor kutipan/pasal yang mendukung kalimat tersebut (jangan menukar [1] dengan [2], dan jangan mengulang daftar poin yang sama di pembuka dan isi); ' +
@@ -2573,8 +2582,8 @@ export class ChatService implements OnApplicationBootstrap {
             commonSummaryRules
           : documentSummaryMeta.is_stratified_subset
             ? `CAKUPAN DOKUMEN BERBASIS HIERARKI & SUBSTANSI: Peraturan ini memiliki ${documentSummaryMeta.indexed_sections.length} bagian terindeks (${pageRange}). ` +
-              `Kutipan [1]..[${documentSummaryMeta.selected_chunks}] telah dipilih berdasarkan hierarki BAB dan kepentingan substansi utama (${selectedOutline}). ` +
-              `Sebutkan secara natural dan ringkas bahwa ringkasan berikut merangkum pokok pengaturan dari pasal-pasal inti tersebut (${selectedOutline}), lalu sintesis seluruh kutipan secara komprehensif, proporsional per tema/bab, natural, dan tanpa pengulangan.` +
+              `Kutipan [1]..[${documentSummaryMeta.selected_chunks}] telah dipilih berdasarkan hierarki BAB dan kepentingan substansi utama. ` +
+              `Awali jawaban secara natural dan mengalir dengan menyebut identitas lengkap dokumen ("${readableTitle}") serta gambaran umum tujuannya (JANGAN mendaftar mentah judul-judul sub-bab atau potongan label di paragraf pembuka), lalu sintesis seluruh kutipan secara komprehensif, proporsional per tema/bab, dan tanpa pengulangan.` +
               outlineNote +
               multiTopicNote +
               commonSummaryRules
@@ -2586,6 +2595,16 @@ export class ChatService implements OnApplicationBootstrap {
         systemPrefixes.push(
           `MODE RINGKASAN REGULASI (${readableTitle}): ${scopeGuidance}`,
         );
+      } else {
+        const distinctHitTitles = Array.from(
+          new Set(hits.map((h) => (h.title || '').trim()).filter(Boolean)),
+        );
+        if (distinctHitTitles.length === 1 && hits.length >= 2) {
+          const singleDocTitle = this.formatReadableDocTitle(distinctHitTitles[0]);
+          systemPrefixes.push(
+            `IDENTITAS DOKUMEN TUNGGAL: Seluruh kutipan merujuk pada satu dokumen ("${singleDocTitle}"). Sebutkan nama/nomor/tahun resmi dokumen tersebut secara jelas pada kalimat pembuka jawaban agar pengguna langsung mengetahui dokumen yang dirujuk.`,
+          );
+        }
       }
       if (deepeningMeta) {
         const docLabel = deepeningMeta.document_title
@@ -2601,8 +2620,8 @@ export class ChatService implements OnApplicationBootstrap {
             : '';
         systemPrefixes.push(
           `MODE PENDALAMAN MULTI-TURN${docLabel}: Pengguna meminta penjelasan lebih lengkap dan rinci dari jawaban sebelumnya.${outlineStr}${otherTopicsStr} ` +
-            'ATURAN WAJIB: (1) Pertahankan seluruh substansi dan fakta hukum inti dari jawaban sebelumnya tanpa mengubah atau mengontradiksi makna hukum; ' +
-            '(2) Perkaya secara progresif dengan rincian pasal, ayat, syarat, mekanisme, atau pengecualian BARU dari kutipan bernomor [1], [2], dst. yang belum dibahas sebelumnya; ' +
+            'ATURAN WAJIB: (1) Pertahankan seluruh substansi dan fakta kunci dari jawaban sebelumnya (termasuk ketentuan monitoring/evaluasi, ruang lingkup, atau mekanisme penting yang sudah dibahas) tanpa menghilangkan atau mengontradiksi makna hukum; ' +
+            '(2) Perkaya secara progresif dengan rincian pasal, ayat, syarat, kegiatan, target tahunan, penanggung jawab, atau mekanisme BARU dari kutipan bernomor [1], [2], dst. yang belum dibahas sebelumnya — bila menemukan dua jadwal berbeda di kutipan, sebutkan keduanya secara transparan; ' +
             '(3) DILARANG memperpanjang jawaban hanya dengan mengulang kalimat atau basa-basi tanpa tambahan informasi substantif; ' +
             '(4) Setiap rincian hukum wajib disertai penanda sitasi [n] yang akurat serta nomor Pasal-nya bila tersedia.',
         );
