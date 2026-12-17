@@ -65,10 +65,28 @@ const CATALOG_TYPE_MATCHERS: ReadonlyArray<readonly [number, RegExp]> = [
 ];
 
 export const CATALOG_EXPAND_LIST_RE =
-  /\b(?:lebih\s+(?:banyak|lengkap)|sebanyak[- ]?banyaknya|sebisa(?:nya|mu)|semua(?:nya)?|selengkapnya|tampil(?:in|kan)\s+(?:lebih|semua|lagi|daft?ar|datftar)|sebut(?:in|kan)\s+(?:lebih|semua|lagi|sebisa|sebanyak|\d{1,3})|lihat\s+(?:daft?ar|datftar|lebih|semua)|daft?ar(?:nya)?\s+(?:lebih\s+)?lengkap|datftar|yang\s+lain(?:nya)?|sisanya|selebihnya|lainnya|ada\s+lagi|lanjut(?:kan|in)?|selanjutnya|berikutnya|dst\b|paparkan\s+(?:semua|lebih|regulasi|daft?ar|peraturan))\b/i;
+  /\b(?:lebih\s+(?:banyak|lengkap)|sebanyak[- ]?banyaknya|sebisa(?:nya|mu)|semua(?:nya)?|selengkapnya|tampil(?:in|kan)\s+(?:lebih|semua|lagi|daft?ar|datftar)|sebut(?:in|kan)\s+(?:lebih|semua|lagi|sebisa|sebanyak|\d{1,3})|lihat\s+(?:daft?ar|datftar|lebih|semua)|daft?ar(?:nya)?\s+(?:lebih\s+)?lengkap|datftar|yang\s+lain(?:nya)?|sisanya|selebihnya|lainnya|ada\s+lagi|lanjut(?:kan|in)?|selanjutn?y?a|berikutnya|dst\b|paparkan\s+(?:semua|lebih|regulasi|daft?ar|peraturan))\b/i;
 
 const CATALOG_NEXT_PAGE_RE =
-  /\b(?:lanjut(?:kan|in)?|selanjutnya|berikutnya|sisanya|selebihnya|yang\s+belum\s+disebut|yang\s+lain(?:nya)?|halaman\s+berikutnya|dst\b)\b/i;
+  /\b(?:lanjut(?:kan|in)?|selanjutn?y?a|berikutnya|sisanya|selebihnya|yang\s+belum\s+disebut|yang\s+lain(?:nya)?|halaman\s+berikutnya|dst\b)\b/i;
+
+const NON_CATALOG_SUBSTANCE_RE =
+  /\b(?:target|rencana\s+kerja|peta|fokus\s+kerja|area\s+fokus|integrasi|indikator|kegiatan|tahap(?:an)?|penggabungan|jadwal|kapan|berapa\s+persen)\b/i;
+
+export function isNonCatalogSubstantiveQuery(query: string): boolean {
+  return NON_CATALOG_SUBSTANCE_RE.test((query || '').trim());
+}
+
+const PERSONAL_NOP_RE = /\b\d{2}\.\d{2}\.\d{3}\.\d{3}\.\d{3}[-.]\d{4}\.\d\b/g;
+
+/**
+ * Deterministically redacts full 18-digit Indonesian NOP numbers from outgoing text
+ * across BOTH `original` and `lite` profiles so personal taxpayer identifiers are never echoed.
+ */
+export function redactPersonalNop(text: string): string {
+  if (!text) return text;
+  return text.replace(PERSONAL_NOP_RE, '[NOP dirahasiakan]');
+}
 
 const ID_NUMBER_WORDS: Record<string, number> = {
   satu: 1,
@@ -129,6 +147,8 @@ const ROUTER_ANCHOR_TERMS: RegExp[] = [
   /\bdenda\b/i,
   /\b(?:pembebasan\b|keringanan\b|pengurangan\b|bebas\s+(?:pbb\b|100%|pajak\b|pokok\b))/i,
   /\b20(?:1\d|2\d)\b/i,
+  /\b(?:kapan|siapa|dimana|di\s+mana)\b/i,
+  /\d+\s*%/,
 ];
 
 export function shouldRejectRouterCleanQuery(
@@ -212,14 +232,17 @@ export function parseCatalogPagination(
   query: string,
   history?: HistoryTurnInput[],
 ): { offset: number; requestedLimit: number | null } {
-  // 1. Explicit range: e.g. "13 sampai 25", "13-25", "13 s/d 25", "13 dst ... sampai 25"
+  // 1. Explicit item range: e.g. "13 sampai 25", "5-15", "13 s/d 25", "13 dst ... sampai 25"
+  // Guard: NEVER match 4-digit year ranges (e.g. "2024-2026") or year-prefixed ranges ("tahun 24-26").
   const rangeMatch = query.match(
-    /\b(\d{1,3})\s*(?:(?:-|–|s\.?\/?d\.?|sampai(?:\s+dengan)?|hingga)|dst\.?(?:\s+\w+){0,4}\s+(?:sampai(?:\s+dengan)?|hingga))\s*(\d{1,3})\b/i,
+    /(?<!\d)(\d{1,3})\s*(?:(?:-|–|s\.?\/?d\.?|sampai(?:\s+dengan)?|hingga)|dst\.?(?:\s+\w+){0,4}\s+(?:sampai(?:\s+dengan)?|hingga))\s*(\d{1,3})(?!\d)/i,
   );
-  if (rangeMatch) {
+  if (rangeMatch && rangeMatch.index !== undefined) {
+    const prefixBefore = query.slice(0, rangeMatch.index);
+    const precededByYearWord = /\b(?:tahun|thn|th\.?)\s*$/i.test(prefixBefore);
     const startNum = Number(rangeMatch[1]);
     const endNum = Number(rangeMatch[2]);
-    if (startNum >= 1 && startNum <= 200 && endNum >= startNum && endNum <= 250) {
+    if (!precededByYearWord && startNum >= 1 && startNum <= 200 && endNum >= startNum && endNum <= 250) {
       return {
         offset: startNum - 1,
         requestedLimit: Math.min(15, endNum - startNum + 1),
@@ -227,10 +250,10 @@ export function parseCatalogPagination(
     }
   }
 
-  // 2. Explicit start number: e.g. "13 dst", "mulai dari 13", "lanjut 13"
+  // 2. Explicit start number: e.g. "13 dst", "6 hingga seterusnya", "mulai dari 13", "lanjut 13"
   const startMatch =
-    query.match(/\b(\d{1,3})\s*(?:dst\b|seterusnya|ke\s*atas|sampai\s+habis)/i) ||
-    query.match(/\b(?:lanjut(?:kan|in)?(?:\s+sebut(?:kan|in))?|mulai(?:\s+dari)?|dari|nomor|urutan)\s*(?:ke[- ]?)?(\d{1,3})\b/i);
+    query.match(/(?<!\d)(\d{1,3})\s*(?:dst\b|(?:hingga|sampai(?:\s+dengan)?)\s+(?:seterusnya|habis)|seterusnya|ke\s*atas|sampai\s+habis)/i) ||
+    query.match(/\b(?:lanjut(?:kan|in)?(?:\s+sebut(?:kan|in))?|mulai(?:\s+dari)?|dari|nomor|urutan)\s*(?:ke[- ]?)?(\d{1,3})(?!\d)/i);
   if (startMatch) {
     const startNum = Number(startMatch[1]);
     if (startNum >= 2 && startNum <= 200) {
@@ -361,6 +384,152 @@ const CALC_FOLLOWUP_RE =
 
 const TAX_DOMAIN_SIGNAL_RE =
   /\b(?:pajak|pbb|pbb-?p2|njop|njoptkp|njkp|tarif|denda|sanksi|sppt|spop|lspop|znt|dbkb|perda|pergub|kepgub|kepbapenda|kepkaban|ingub|uu\b|hkpd|pp\b|pmk|pasal|ayat|pembebasan|pengurangan|keringanan|keberatan|pembetulan|pembatalan|pemindahbukuan|pbk|restitusi|bayar|pembayaran|tunggakan|piutang|objek|subjek|wajib\s+pajak|bapenda|reklame|pbjt|bphtb|air\s+tanah|retribusi|hunian|rumah|apartemen|rusun|ruko|kavling|tanah|bangunan|regulasi|peraturan|aturan|database)\b/i;
+
+const CORPUS_SUBSTANTIVE_QUERY_RE =
+  /\b(?:roadmap|road\s+map|geospasial|geoportal|smarttax|indikator|target|monitoring|evaluasi|tata\s+kelola|infrastruktur|ruang\s+data|diktum|lampiran|pedoman|rencana\s+strategis|keamanan\s+data|data\s+security)\b/i;
+
+const SPECIFIC_INTERROGATIVE_RE =
+  /\b(?:kapan|berapa|siapa|dimana|di\s+mana|bagaimana|gimana|mengapa|kenapa|bolehkah|wajibkah|apakah)\b/i;
+
+const CONVERSATION_RECAP_RE =
+  /\b(?:(?:(?:tadi\s+)?kita\s+(?:(?:lagi|sedang|tadi|sudah|udah)\s+)?(?:bahas|membahas|ngobrol(?:in)?|bicarain|omongin))|(?:seluruh\s+)?pembahasan\s+kita|(?:topik|apa\s+saja|apa\s+aja)\s+yang\s+(?:kita|sudah|udah|tadi)\s+(?:bahas|bicarakan|obrolkan|ngobrolin)|(?:rangkum|ringkas|rekap)(?:kan|in)?\s+(?:seluruh\s+)?(?:obrolan|percakapan|pembahasan|diskusi)\s+kita)\b/i;
+
+/**
+ * Detects meta-conversation recap requests (e.g. "berdasarkan seluruh pembahasan kita diatas,
+ * menurut kamu kita lagi bahas apa aja?") so they summarize actual session history instead of
+ * falling into `social_t3_repair` apology templates.
+ */
+export function isConversationRecapQuery(query: string): boolean {
+  return CONVERSATION_RECAP_RE.test((query || '').trim());
+}
+
+/**
+ * Extracts substantive prior user questions from conversation history for recap synthesis,
+ * skipping bare greetings (e.g. "p", "halo") and the current recap prompt itself.
+ */
+export function buildConversationRecapUserContent(
+  history: HistoryTurnInput[] | undefined,
+  currentQuery: string,
+): string {
+  const normCurrent = (currentQuery || '').trim().toLowerCase();
+  const priorUsers = (Array.isArray(history) ? history : [])
+    .filter((h) => h && h.role === 'user' && h.content)
+    .map((h) => redactPersonalNop(String(h.content).replace(/\s+/g, ' ').trim()))
+    .filter(
+      (txt) =>
+        txt.length >= 4 &&
+        txt.toLowerCase() !== normCurrent &&
+        !/^(?:p|hi|hai|halo|hello|tes|test|oke|ok|makasih|terima\s+kasih|thanks|siap)$/i.test(txt),
+    );
+  const numbered = priorUsers.slice(-12).map((q, idx) => `${idx + 1}. ${q}`).join('\n');
+  return (
+    `Daftar pertanyaan/topik yang sudah dibahas pengguna dalam sesi ini:\n` +
+    `${numbered || '(Belum ada topik substantif sebelumnya)'}\n\n` +
+    `Permintaan pengguna: ${currentQuery}`
+  );
+}
+
+/**
+ * Returns true ONLY for genuinely vague 1–3 word fragments without specific question
+ * structure or numeric/percentage metrics (e.g. "pbb", "tarif", "aturan").
+ * Prevents specific short queries (e.g. "Kapan Ruang Data Security mencapai 80%?")
+ * from being rejected into the `clarify` route.
+ */
+export function isTrulyAmbiguousClarifyQuery(query: string): boolean {
+  const trimmed = (query || '').trim();
+  if (!trimmed) return true;
+  if (hasRequestedDocument(trimmed) || trimmed.length > 45) return false;
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length >= 4) return false;
+  if (/\d+\s*%|\b\d{2,}\b/.test(trimmed)) return false;
+  if (SPECIFIC_INTERROGATIVE_RE.test(trimmed) && words.length >= 3) return false;
+  if (CORPUS_SUBSTANTIVE_QUERY_RE.test(trimmed) && words.length >= 2) return false;
+  return true;
+}
+
+/**
+ * Determines whether the prior user message should be prepended to the current query
+ * for retrieval. Returns true ONLY for genuinely elliptical/anaphoric follow-ups
+ * (deictic pronouns like "itu"/"tersebut"/"tadi", deepening/reuse requests, or very
+ * short possessive follow-ups like "syaratnya apa?"). Prevents self-contained short
+ * questions with their own explicit subject (e.g. "Kapan Ruang Data Security mencapai 80%?")
+ * from being polluted by an unrelated previous turn's topic.
+ */
+export function shouldPrependPriorUserQuery(params: {
+  query: string;
+  discourseAct?: string | null;
+  isDeepenFollowup: boolean;
+  isReuseFollowup: boolean;
+}): boolean {
+  const trimmed = (params.query || '').trim();
+  if (!trimmed) return false;
+  if (params.isDeepenFollowup || params.isReuseFollowup) return true;
+  if (trimmed.length >= 95) return false;
+  if (CONTEXTUAL_TURN_RE.test(trimmed)) return true;
+  if (
+    /\b(?:jelas(?:in|kan)\s+lebih|lebih\s+(?:detail|lanjut|jelas|lengkap|rinci)|detailnya)\b/i.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (
+    params.discourseAct === 'followup' &&
+    words.length <= 3 &&
+    !/\d+\s*%/.test(trimmed) &&
+    !CORPUS_SUBSTANTIVE_QUERY_RE.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Isolates prior roomMemory so old conversation summaries are attached ONLY on
+ * genuine follow-ups / contextual turns, never on `new_query` or `topic_shift`.
+ */
+export function shouldAttachRoomMemory(params: {
+  discourseAct?: string | null;
+  isDeepenFollowup: boolean;
+  isReuseFollowup: boolean;
+  isContextualTurn: boolean;
+}): boolean {
+  if (params.discourseAct === 'topic_shift') return false;
+  if (
+    params.isDeepenFollowup ||
+    params.isReuseFollowup ||
+    params.isContextualTurn ||
+    params.discourseAct === 'followup'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns the dominant document title when >= 65% of hits (and at least 2 hits)
+ * come from a single document, so 1 cross-referenced regulation hit never erases
+ * the main document identity instruction.
+ */
+export function findDominantHitTitle(hits: SearchHit[]): string | null {
+  if (!hits || hits.length < 2) return null;
+  const counts = new Map<string, { title: string; count: number }>();
+  for (const h of hits) {
+    const title = (h.title || '').trim();
+    if (!title) continue;
+    const key = title.toLowerCase();
+    const cur = counts.get(key) || { title, count: 0 };
+    cur.count += 1;
+    counts.set(key, cur);
+  }
+  if (counts.size === 0) return null;
+  const best = Array.from(counts.values()).sort((a, b) => b.count - a.count)[0];
+  if (best.count >= 2 && best.count / hits.length >= 0.65) {
+    return best.title;
+  }
+  return null;
+}
 
 export function expandTaxAbbreviationsForLlm(input: string): string {
   const pairs: Array<[RegExp, RegExp, string]> = [
@@ -996,7 +1165,7 @@ export class ChatService implements OnApplicationBootstrap {
       requestId: string;
       turnId: string;
       routerMs: number;
-      route: 'account_handoff' | 'clarify' | 'reformat_previous';
+      route: 'account_handoff' | 'clarify' | 'reformat_previous' | 'conversation_recap';
       systemPrompt: string;
       userContent: string;
       priorReferences?: AnswerReference[];
@@ -1007,6 +1176,10 @@ export class ChatService implements OnApplicationBootstrap {
     const strategy = getProfileStrategy(cfg.aiProfile);
     this.writeEvent(res, { type: 'status', text: 'Menyusun balasan…' });
 
+    const safeUserContent =
+      params.route === 'account_handoff'
+        ? params.userContent.replace(PERSONAL_NOP_RE, '[NOP pengguna]')
+        : params.userContent;
     const release = await this.inferenceQueueService.acquire();
     let rawAnswer = '';
     let modelUsed = cfg.llmModel;
@@ -1017,7 +1190,7 @@ export class ChatService implements OnApplicationBootstrap {
       const stream = this.llmClientService.streamChatCompletion(
         [
           { role: 'system', content: params.systemPrompt },
-          { role: 'user', content: `${params.userContent}${params.noThinkSuffix}` },
+          { role: 'user', content: `${safeUserContent}${params.noThinkSuffix}` },
         ],
         abortSignal,
         {
@@ -1046,10 +1219,11 @@ export class ChatService implements OnApplicationBootstrap {
 
     const durationMs = Date.now() - params.startedAt;
     const sanitizedPrior = sanitizeClientReferences(params.priorReferences);
-    const { answer: finalAnswer, references: finalReferences } =
+    const { answer: remappedAnswer, references: finalReferences } =
       params.route === 'reformat_previous'
         ? filterAndRemapPriorReferences(rawAnswer, sanitizedPrior)
         : { answer: rawAnswer.trim(), references: sanitizedPrior };
+    const finalAnswer = redactPersonalNop(remappedAnswer);
     this.writeEvent(res, {
       type: 'done',
       answer: finalAnswer,
@@ -1523,6 +1697,24 @@ export class ChatService implements OnApplicationBootstrap {
           ].join('\n');
         };
         const calcFacts = detectedCalc.scenarios.map(formatScenarioFacts).join('\n\n');
+        // Conditional residential exemption grounding: keep decimal.js pokok-sebelum-insentif intact,
+        // and fetch active exemption policy dynamically from DB when any scenario is residential
+        // without applied exemption and NJOP <= Rp2B.
+        const hasEligibleResidentialScenario = detectedCalc.scenarios.some(
+          (s) =>
+            s.object_category === 'hunian' &&
+            Number(s.result.pembebasan_persen) === 0 &&
+            Number(s.result.njop_total) <= 2_000_000_000,
+        );
+        const activeExemptionPolicy = hasEligibleResidentialScenario
+          ? await this.hybridSearchService.findActiveResidentialExemptionPolicy(domain)
+          : null;
+        const exemptionPromptNote = activeExemptionPolicy
+          ? `\n\nCatatan kebijakan insentif aktif dari basis regulasi (${this.formatReadableDocTitle(activeExemptionPolicy.title)}):\n` +
+            `${normalizeOcrForDisplay(activeExemptionPolicy.content).slice(0, 700)}\n` +
+            `INSTRUKSI WAJIB: Sajikan rincian angka sistem di atas sebagai **pokok PBB-P2 sebelum insentif** (DILARANG mengubah angka sistem). ` +
+            `Di bawah rincian perhitungan, tambahkan 1 paragraf catatan bersyarat yang merujuk pada "${this.formatReadableDocTitle(activeExemptionPolicy.title)}" [1] bahwa apabila objek memenuhi syarat pembebasan penuh yang berlaku pada kutipan (mis. batas NJOP, wajib pajak orang pribadi ber-NIK, dan ketentuan jumlah objek), pokok yang dibayar berpotensi menjadi Rp0; pastikan pada SPPT resmi.`
+          : '';
 
         const calcMessages: ChatMessage[] = [
           {
@@ -1532,8 +1724,8 @@ export class ChatService implements OnApplicationBootstrap {
           {
             role: 'user',
             content:
-              `Pertanyaan pengguna: ${query}\n\n` +
-              `Data angka hasil perhitungan sistem (tampilkan semua komponen rincian ini secara lengkap dan natural):\n${calcFacts}${noThinkSuffix}`,
+              `Pertanyaan pengguna: ${redactPersonalNop(query)}\n\n` +
+              `Data angka hasil perhitungan sistem (tampilkan semua komponen rincian ini secara lengkap dan natural):\n${calcFacts}${exemptionPromptNote}${noThinkSuffix}`,
           },
         ];
 
@@ -1581,12 +1773,16 @@ export class ChatService implements OnApplicationBootstrap {
         if (!validateCalculationAnswer(finalCalcAnswer, detectedCalc.scenarios)) {
           finalCalcAnswer = detectedCalc.markdown;
         }
+        const { answer: citedCalcAnswer, references: calcReferences } = activeExemptionPolicy
+          ? remapSequentialCitations(finalCalcAnswer, [activeExemptionPolicy])
+          : { answer: finalCalcAnswer, references: [] };
+        finalCalcAnswer = redactPersonalNop(citedCalcAnswer);
 
         const durationMs = Date.now() - start;
         this.writeEvent(res, {
           type: 'done',
           answer: finalCalcAnswer,
-          references: [],
+          references: calcReferences,
           model_used: modelUsed,
           response_source: 'calculator',
           calculation: detectedCalc.result,
@@ -1725,6 +1921,29 @@ export class ChatService implements OnApplicationBootstrap {
         return;
       }
 
+      // Fast pre-check BEFORE router: meta-conversation recap ("kita lagi bahas apa aja?")
+      // summarizes the actual topics discussed in req.history instead of hitting repair/RAG.
+      if (isConversationRecapQuery(query) && Array.isArray(req.history) && req.history.length > 0) {
+        await this.streamSimpleRoute(res, abortController.signal, {
+          query,
+          domain,
+          mode,
+          noThinkSuffix,
+          startedAt: start,
+          requestId,
+          turnId,
+          routerMs: 0,
+          route: 'conversation_recap',
+          systemPrompt:
+            'Anda adalah Asisten AI Jakarta SmartTax. Rangkum secara singkat, kronologis, dan alami topik-topik yang telah dibahas dalam percakapan ini HANYA berdasarkan daftar riwayat pertanyaan pengguna yang diberikan (2–4 kalimat atau poin ringkas). DILARANG meminta maaf seolah salah paham dan DILARANG mengarang topik di luar daftar riwayat.',
+          userContent: buildConversationRecapUserContent(req.history, query),
+          maxTokens: 320,
+        });
+        doneSent = true;
+        res.end();
+        return;
+      }
+
       // Fast pre-check BEFORE router: pure time-of-day questions or user scolding with zero tax signal
       // bypass both the router and RAG (saves a full 1.7B CPU inference call + prevents false RAG hits).
       const isPureTimeOrScold =
@@ -1775,6 +1994,7 @@ export class ChatService implements OnApplicationBootstrap {
         !preHasSpecificDocRef &&
         !SUBSTANTIVE_FACT_CHECK_RE.test(query) &&
         !REGISTER_OBJECT_SERVICE_RE.test(query) &&
+        !isNonCatalogSubstantiveQuery(query) &&
         !SUBSTANTIVE_CATALOG_EXCLUSION_RE.test(query) &&
         /\b(?:ada\s+berapa|ada\s+brp|berapa\s+banyak|berapa\s+(?:dokumen|regulasi|peraturan|pergub|perda|kepgub|pmk|pp|uu|ingub|se)|jumlah\s+(?:dokumen|regulasi|peraturan|pergub|perda|kepgub|pmk|pp|uu|ingub|se)|punya\s+berapa|total\s+(?:dokumen|regulasi|peraturan))\b/i.test(
           query,
@@ -1788,6 +2008,7 @@ export class ChatService implements OnApplicationBootstrap {
         !preHasSpecificDocRef &&
         !SUBSTANTIVE_FACT_CHECK_RE.test(query) &&
         !REGISTER_OBJECT_SERVICE_RE.test(query) &&
+        !isNonCatalogSubstantiveQuery(query) &&
         !SUBSTANTIVE_CATALOG_EXCLUSION_RE.test(query) &&
         isPriorCatalogAssistantTurn(req.history) &&
         CATALOG_EXPAND_LIST_RE.test(query);
@@ -1920,6 +2141,7 @@ export class ChatService implements OnApplicationBootstrap {
           !hasSpecificDocRef &&
           !isSubstantiveFactCheck &&
           !isRegisterObjectService &&
+          !isNonCatalogSubstantiveQuery(query) &&
           !SUBSTANTIVE_CATALOG_EXCLUSION_RE.test(query) &&
           (universalDecision.requested_limit !== null ||
             /\b(?:regulasi|peraturan|aturan|kebijakan|daft?ar|datftar|list|terbaru|apa\s+saja|apa\s+aja|tahun\s+20\d{2}|jenis|pergub|perda|kepgub|pmk|permenkeu|pp|uu|kepbapenda|kepkaban|ingub|instruksi\s+gubernur|surat\s+edaran|berapa\s+banyak|ada\s+berapa|ada\s+brp|punya\s+berapa|jumlah\s+(?:dokumen|regulasi|peraturan)|database|basis\s+data|sebanyak|selengkapnya|paparkan)\b/i.test(
@@ -1939,7 +2161,9 @@ export class ChatService implements OnApplicationBootstrap {
           const parsedCount = countMatch ? Number(countMatch[1] || countMatch[2]) : null;
           const fallbackLimit =
             parsedCount && parsedCount >= 1 && parsedCount <= 15 ? parsedCount : null;
-          const filteredRanks = resolveCatalogFollowupRanks(query, req.history);
+          const filteredRanks = isPriorCatalogAssistantTurn(req.history)
+            ? resolveCatalogFollowupRanks(query, req.history)
+            : extractCatalogHierarchyRanks(query);
           const pagination = parseCatalogPagination(query, req.history);
           await this.streamDocumentCatalog(res, abortController.signal, {
             query,
@@ -1985,8 +2209,7 @@ export class ChatService implements OnApplicationBootstrap {
 
         if (
           universalDecision.tool_route === 'clarify' &&
-          !hasRequestedDocument(query) &&
-          query.trim().length <= 45
+          isTrulyAmbiguousClarifyQuery(query)
         ) {
           const hint = universalDecision.clarification_hint
             ? `\nCatatan arah klarifikasi: ${universalDecision.clarification_hint}`
@@ -2017,12 +2240,15 @@ export class ChatService implements OnApplicationBootstrap {
               h?.role === 'user' &&
               h.content &&
               String(h.content).trim() !== query &&
-              TAX_DOMAIN_SIGNAL_RE.test(String(h.content)),
+              (TAX_DOMAIN_SIGNAL_RE.test(String(h.content)) ||
+                CORPUS_SUBSTANTIVE_QUERY_RE.test(String(h.content))),
           );
+        const hasSubstantiveDomainSignal =
+          TAX_DOMAIN_SIGNAL_RE.test(query) || CORPUS_SUBSTANTIVE_QUERY_RE.test(query);
         const isPureNonTaxOffTopic =
           universalDecision.tool_route === 'passage_rag' &&
           !hasSpecificDocRef &&
-          !TAX_DOMAIN_SIGNAL_RE.test(query) &&
+          !hasSubstantiveDomainSignal &&
           !REUSE_FOLLOWUP_RE.test(query) &&
           !CONTEXTUAL_TURN_RE.test(query) &&
           !prevUserHasTaxContext;
@@ -2040,7 +2266,7 @@ export class ChatService implements OnApplicationBootstrap {
         if (
           (universalDecision.tool_route === 'social_or_meta' &&
             !hasRequestedDocument(query) &&
-            !(isSubstantiveFactCheck && TAX_DOMAIN_SIGNAL_RE.test(query))) ||
+            !(isSubstantiveFactCheck && hasSubstantiveDomainSignal)) ||
           isPureNonTaxOffTopic ||
           isPurePermissionToAsk
         ) {
@@ -2206,14 +2432,12 @@ export class ChatService implements OnApplicationBootstrap {
           !hasRequestedDocument(query) && safeCleanQuery && !cleanDroppedKeySignal
             ? safeCleanQuery
             : query;
-        const isShortContextual =
-          (CONTEXTUAL_TURN_RE.test(query) ||
-            universalDecision?.discourse_act === 'followup' ||
-            isDeepenFollowup ||
-            /\b(?:jelas(?:in|kan)\s+lebih|lebih\s+(?:detail|lanjut|jelas|lengkap|rinci)|detailnya)\b/i.test(
-              query,
-            )) &&
-          query.trim().length < 95;
+        const isShortContextual = shouldPrependPriorUserQuery({
+          query,
+          discourseAct: universalDecision?.discourse_act,
+          isDeepenFollowup,
+          isReuseFollowup,
+        });
         if (
           (isShortContextual || isReuseFollowup || isDeepenFollowup) &&
           !hasRequestedDocument(retrievalQuery) &&
@@ -2261,7 +2485,10 @@ export class ChatService implements OnApplicationBootstrap {
         const priorUniqueDocIds = Array.from(
           new Set(priorHits.map((h) => h.document_id).filter(Boolean)),
         );
+        const isNormativeCrossDocQuestion =
+          /\b(?:kerahasiaan|rahasia|boleh(?:kah)?|dibagikan|disebarkan|dilarang)\b/i.test(query);
         const priorSingleDocId =
+          !isNormativeCrossDocQuestion &&
           (isDeepenFollowup || isShortContextual || isReuseFollowup) &&
           priorUniqueDocIds.length === 1
             ? priorUniqueDocIds[0]
@@ -2404,7 +2631,15 @@ export class ChatService implements OnApplicationBootstrap {
       }));
 
       let userBody = `${JSON.stringify(structuredContext)}\n\n`;
-      if (roomMemory) {
+      if (
+        roomMemory &&
+        shouldAttachRoomMemory({
+          discourseAct: universalDecision?.discourse_act,
+          isDeepenFollowup,
+          isReuseFollowup,
+          isContextualTurn: CONTEXTUAL_TURN_RE.test(query),
+        })
+      ) {
         userBody += `Ringkasan percakapan sebelumnya (bukan sumber hukum): ${roomMemory.slice(0, 400)}\n\n`;
       }
       if (detectedCalc) {
@@ -2494,6 +2729,13 @@ export class ChatService implements OnApplicationBootstrap {
           'DISAMBIGUASI TENGGAT KEBERATAN: Bedakan tegas tenggat PENGAJUAN keberatan (3 bulan) dari tenggat PELUNASAN pasca-keputusan (1 bulan). WAJIB bedakan redaksi titik awal setiap regulasi yang dikutip (mis. PP: 3 bulan "sejak tanggal pengiriman SPPT" kecuali keadaan kahar; Pergub: 3 bulan "sejak tanggal surat ketetapan pajak atau SPPT" kecuali keadaan di luar kekuasaan Wajib Pajak) — JANGAN menghilangkan kata "pengiriman/dikirim" dan JANGAN menyamakan tanggal dokumen, pengiriman, dan penerimaan, serta jangan menentukan tanggal kalender terakhir individu.',
         );
       }
+      const asksProceduralSyaratHint =
+        /\b(?:syarat|persyaratan|berkas|lampiran|prosedur|tata\s+cara)\b/i.test(query);
+      if (asksProceduralSyaratHint) {
+        systemPrefixes.push(
+          'KELENGKAPAN SYARAT PROSEDURAL: Jika kutipan memuat persyaratan formal DAN daftar dokumen pendukung/lampiran wajib (mis. pada ayat berikutnya) atau perbedaan redaksi awal tenggat antar-regulasi, WAJIB sajikan seluruhnya secara terpisah dan jelas dengan sitasi masing-masing; jaga ketepatan negasi/batasan (mis. larangan mengajukan permohonan lain atas ketetapan yang diajukan keberatan, BUKAN larangan mengajukan keberatan itu sendiri).',
+        );
+      }
       if (structuredNotes.relationNotes.length > 0) {
         systemPrefixes.push(
           `INFO STATUS REGULASI: ${structuredNotes.relationNotes.join(' ')} ` +
@@ -2569,10 +2811,10 @@ export class ChatService implements OnApplicationBootstrap {
           : '(3) DILARANG menghabiskan ruang jawaban dengan menyalin seluruh daftar definisi Pasal 1 satu per satu atau kalimat penutup standar ("mulai berlaku pada tanggal diundangkan") — cukup rangkum istilah kunci jika relevan; ';
         const commonSummaryRules =
           ` ATURAN WAJIB RINGKASAN: (1) WAJIB sebutkan judul lengkap peraturan ("${readableTitle}") secara jelas di pembukaan jawaban; ` +
-          '(2) Susun ringkasan secara PROPORSIONAL mengikuti struktur dan pilar/bab substansi utama dari awal hingga akhir (ketentuan diktum/keputusan bila ada, tujuan/ruang lingkup, setiap BAB penting yang ada di kutipan termasuk mekanisme/monitoring & evaluasi bila tersedia, contoh kegiatan beserta target tahunan & penanggung jawab bila tersedia pada tabel kutipan, serta fungsi lampiran) — jangan hanya berfokus pada 1 bab; ' +
+          '(2) Susun ringkasan secara PROPORSIONAL mengikuti struktur dan pilar/bab substansi utama dari awal hingga akhir (ketentuan diktum/keputusan bila ada termasuk tanggal mulai berlaku & kondisi penyesuaian, tujuan/ruang lingkup, skala/angka inti & seluruh pilar/area fokus yang ada di kutipan, mekanisme monitoring & evaluasi bila tersedia, serta contoh kegiatan beserta target tahunan & penanggung jawab) — prioritaskan substansi keputusan & target inti dibanding metodologi penyusunan, dan bedakan tegas target/rencana dari realisasi; ' +
           rule3Summary +
-          '(4) DILARANG mengarang kepanjangan singkatan/akronim (mis. NIR, ZNT, DBKB, NJKP) atau mengklaim isi bab yang tidak ada di kutipan — tulis singkatannya apa adanya dan setiap klaim hukum wajib memiliki sitasi [n] yang valid serta menyebut nomor Pasal-nya bila tersedia; ' +
-          '(5) Pastikan setiap penanda sitasi [n] benar-benar menunjuk ke nomor kutipan/pasal yang mendukung kalimat tersebut (jangan menukar [1] dengan [2], dan jangan mengulang daftar poin yang sama di pembuka dan isi); ' +
+          '(4) DILARANG mengarang kepanjangan singkatan/akronim (mis. NIR, ZNT, DBKB, NJKP), DILARANG mengubah makna istilah teknis/asing (pertahankan apa adanya, mis. desk analysis bukan analisis deskriptif), dan DILARANG memetakan item spesifik ke tahun/kategori tertentu jika kutipan hanya mencantumkan jumlah agregat tanpa rincian per item (nyatakan jujur bila tidak dirinci); ' +
+          '(5) Jika kutipan memuat dua angka atau jadwal berbeda untuk kegiatan/ketentuan yang sama, WAJIB sebutkan keduanya beserta sumber/halamannya secara transparan; pastikan setiap penanda sitasi [n] benar-benar mendukung kalimat tersebut dan tidak mengulang daftar poin yang sama di pembuka dan isi; ' +
           '(6) Tulis angka, simbol perbandingan, dan satuan dalam teks biasa (mis. ≤ 10.000 m², bukan LaTeX seperti $\\le$).';
         const scopeGuidance = documentSummaryMeta.is_partial_corpus_extract
           ? `PERINGATAN CAKUPAN PARSIAL (WAJIB DISAMPAIKAN JUJUR): Basis data sistem saat ini baru mengindeks sebagian pasal dari peraturan ini (${pageRange}; bagian terindeks: ${indexedOutline}). ` +
@@ -2596,13 +2838,11 @@ export class ChatService implements OnApplicationBootstrap {
           `MODE RINGKASAN REGULASI (${readableTitle}): ${scopeGuidance}`,
         );
       } else {
-        const distinctHitTitles = Array.from(
-          new Set(hits.map((h) => (h.title || '').trim()).filter(Boolean)),
-        );
-        if (distinctHitTitles.length === 1 && hits.length >= 2) {
-          const singleDocTitle = this.formatReadableDocTitle(distinctHitTitles[0]);
+        const dominantTitle = findDominantHitTitle(hits);
+        if (dominantTitle) {
+          const singleDocTitle = this.formatReadableDocTitle(dominantTitle);
           systemPrefixes.push(
-            `IDENTITAS DOKUMEN TUNGGAL: Seluruh kutipan merujuk pada satu dokumen ("${singleDocTitle}"). Sebutkan nama/nomor/tahun resmi dokumen tersebut secara jelas pada kalimat pembuka jawaban agar pengguna langsung mengetahui dokumen yang dirujuk.`,
+            `IDENTITAS DOKUMEN DOMINAN: Mayoritas kutipan merujuk pada satu dokumen utama ("${singleDocTitle}"). Sebutkan nama/nomor/tahun resmi dokumen tersebut secara jelas pada kalimat pembuka jawaban agar pengguna langsung mengetahui dokumen utama yang dirujuk.`,
           );
         }
       }
@@ -2777,7 +3017,11 @@ export class ChatService implements OnApplicationBootstrap {
         }
       }
 
-      const { answer, references } = remapSequentialCitations(rawAnswer, contextHits);
+      const { answer: remappedRagAnswer, references } = remapSequentialCitations(
+        rawAnswer,
+        contextHits,
+      );
+      const answer = redactPersonalNop(remappedRagAnswer);
       const durationMs = Date.now() - start;
 
       this.writeEvent(res, {
