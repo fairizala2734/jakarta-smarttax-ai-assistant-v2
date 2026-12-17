@@ -281,7 +281,7 @@ export function alignPasalCitations(text: string, hits: SearchHit[]): string {
 
   // Pattern A: "[k] (Pasal N ...)" or "[k] Pasal N"
   let out = text.replace(
-    /\[(\d{1,2})[a-z]?\](\s*\(?\s*Pasal\s+(\d{1,3})\b)/gi,
+    /\[(\d{1,4})[a-z]?\](\s*\(?\s*Pasal\s+(\d{1,3})\b)/gi,
     (full, numStr: string, trailing: string, pasalNum: string) => {
       const idx = Number(numStr);
       if (idx >= 1 && idx <= hits.length && hitMatchesPasal(hits[idx - 1], pasalNum)) {
@@ -294,7 +294,7 @@ export function alignPasalCitations(text: string, hits: SearchHit[]): string {
 
   // Pattern B: "Pasal N ... [k]" (within 40 chars on the same line, without another Pasal in between)
   out = out.replace(
-    /(\bPasal\s+(\d{1,3})\b(?:(?!\bPasal\s+\d)[^\n[\]]){0,40})\[(\d{1,2})[a-z]?\]/gi,
+    /(\bPasal\s+(\d{1,3})\b(?:(?!\bPasal\s+\d)[^\n[\]]){0,40})\[(\d{1,4})[a-z]?\]/gi,
     (full, prefix: string, pasalNum: string, numStr: string) => {
       const idx = Number(numStr);
       if (idx >= 1 && idx <= hits.length && hitMatchesPasal(hits[idx - 1], pasalNum)) {
@@ -311,17 +311,20 @@ export function alignPasalCitations(text: string, hits: SearchHit[]): string {
 export function remapSequentialCitations(
   answerText: string,
   hits: SearchHit[],
+  startNumber = 1,
 ): { answer: string; references: AnswerReference[] } {
+  const safeStart =
+    Number.isInteger(startNumber) && startNumber >= 1 ? startNumber : 1;
   // Normalize malformed model wrappers like [referensi: [1]] or [Referensi: 1] -> [1]
   // and clean any inline LaTeX math operators/units into readable plain text.
   const cleanedAnswer = alignPasalCitations(
     normalizeInlineLatex(deduplicateRepeatedBlocks(answerText))
-      .replace(/\[(?:referensi|kutipan|sumber)\s*:\s*\[(\d{1,2}[a-z]?)\]\]/gi, '[$1]')
-      .replace(/\[(?:referensi|kutipan|sumber)\s*:\s*(\d{1,2}[a-z]?)\]/gi, '[$1]'),
+      .replace(/\[(?:referensi|kutipan|sumber)\s*:\s*\[(\d{1,4}[a-z]?)\]\]/gi, '[$1]')
+      .replace(/\[(?:referensi|kutipan|sumber)\s*:\s*(\d{1,4}[a-z]?)\]/gi, '[$1]'),
     hits,
   );
 
-  const hasAnyValidMarker = /\[\d{1,2}[a-z]?\]/i.test(cleanedAnswer);
+  const hasAnyValidMarker = /\[\d{1,4}[a-z]?\]/i.test(cleanedAnswer);
   const workingText =
     !hasAnyValidMarker && hits.length > 0
       ? injectGroundedFallbackCitations(cleanedAnswer, hits)
@@ -330,23 +333,33 @@ export function remapSequentialCitations(
   const oldToNew = new Map<number, number>();
   const orderedHits: SearchHit[] = [];
 
-  const remapped = workingText.replace(/\[(\d{1,2})[a-z]?\]/gi, (_match, numStr) => {
+  const remapped = workingText.replace(/\[(\d{1,4})[a-z]?\]/gi, (_match, numStr) => {
     const idx = Number(numStr);
-    if (!Number.isInteger(idx) || idx < 1 || idx > hits.length) {
+    // Support both 1-based local prompt indices [1..hits.length] and already-offset indices [safeStart..safeStart+hits.length-1]
+    const hitOffset =
+      Number.isInteger(idx) && idx >= 1 && idx <= hits.length
+        ? idx - 1
+        : safeStart > 1 &&
+            Number.isInteger(idx) &&
+            idx >= safeStart &&
+            idx < safeStart + hits.length
+          ? idx - safeStart
+          : -1;
+    if (hitOffset < 0) {
       return '';
     }
-    let nextNum = oldToNew.get(idx);
+    let nextNum = oldToNew.get(hitOffset);
     if (!nextNum) {
-      nextNum = orderedHits.length + 1;
-      oldToNew.set(idx, nextNum);
-      orderedHits.push(hits[idx - 1]);
+      nextNum = safeStart + orderedHits.length;
+      oldToNew.set(hitOffset, nextNum);
+      orderedHits.push(hits[hitOffset]);
     }
     return `[${nextNum}]`;
   });
 
   const references: AnswerReference[] = orderedHits.map((h, i) => ({
-    number: i + 1,
-    index: i + 1,
+    number: safeStart + i,
+    index: safeStart + i,
     document_id: h.document_id,
     chunk_id: h.chunk_id,
     document_name: h.title,
@@ -468,7 +481,7 @@ export function filterAndRemapPriorReferences(
   const oldToNew = new Map<number, number>();
   const ordered: AnswerReference[] = [];
 
-  const remapped = trimmed.replace(/\[(\d{1,2})[a-z]?\]/gi, (_m, numStr) => {
+  const remapped = trimmed.replace(/\[(\d{1,4})[a-z]?\]/gi, (_m, numStr) => {
     const idx = Number(numStr);
     const matched =
       byNumber.get(idx) ??

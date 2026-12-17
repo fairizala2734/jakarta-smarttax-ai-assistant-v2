@@ -42,8 +42,13 @@ export interface ProfileBudget {
     sourceReserve: number;
     systemReserve: number;
   };
+  /** Per-slot context window enforced by llama-server (-c / --parallel). */
+  slotCtxLimit: number;
   ragTopK: number;
+  /** Standard Q&A output token cap (kept concise on lite CPU: 750). */
   ragMaxTokens: number;
+  /** Maximum output token cap for adaptive deep-dive mode (original: 4400, lite: 1400). */
+  deepDiveMaxTokens: number;
   calcMaxTokens: number;
   socialMaxTokens: number;
   catalogMaxTokens: number;
@@ -84,6 +89,8 @@ export interface ProfileStrategy {
   };
   prompts: {
     ragSystemPrompt: string;
+    overviewSystemPrompt: string;
+    deepDiveSystemPrompt: string;
     calcSystemPrompt: string;
     catalogSystemPrompt: string;
     socialSystemBase: string;
@@ -113,13 +120,55 @@ const LITE_RAG_SYSTEM_PROMPT =
 const ORIGINAL_RAG_SYSTEM_PROMPT =
   'Jawab dalam bahasa Indonesia yang jernih, alami, dan mudah dipindai, HANYA dari kutipan bernomor.\n' +
   'Gaya penyajian (Answer-First & Scannable):\n' +
-  '- Awali langsung dengan 1-2 kalimat yang menjawab inti pertanyaan (DILARANG membuka dengan "Berdasarkan kutipan yang diberikan", DILARANG menempelkan judul peraturan HURUF KAPITAL semua, dan tanpa basa-basi penutup bertele-tele atau emoji berlebihan).\n' +
+  '- Awali langsung dengan jawaban inti atas pertanyaan pengguna (DILARANG membuka dengan "Berdasarkan kutipan yang diberikan", DILARANG mengulang pengenalan/ringkasan umum dokumen sumber bila tidak diperlukan oleh pertanyaan, DILARANG menempelkan judul peraturan HURUF KAPITAL semua, dan tanpa basa-basi penutup bertele-tele).\n' +
   '- Sajikan rincian dalam daftar bernomor (1., 2., 3.) atau poin ringkas dengan kata kunci ditebalkan agar cepat dibaca — padatkan substansi pasal tanpa menyalin paragraf hukum mentah yang panjang, kecuali pengguna secara eksplisit meminta penjelasan detail atau kutipan utuh.\n' +
   '- Gunakan nama resmi peraturan dari sumber (jangan meniru typo pengguna seperti "Kephub").\n' +
   '- Istilah baku PBB-P2 (DILARANG mengarang kepanjangan lain): NJOP (Nilai Jual Objek Pajak), NJOPTKP (NJOP Tidak Kena Pajak), NJKP (NJOP Kena Pajak), SPPT (Surat Pemberitahuan Pajak Terutang), NOP (Nomor Objek Pajak), ZNT (Zona Nilai Tanah), NIR (Nilai Indikasi Rata-Rata), DBKB (Daftar Biaya Komponen Bangunan), JPB (Jenis Penggunaan Bangunan).\n' +
   '- Jaga ketepatan makna hukum (tarif, persentase, syarat, pengecualian, negasi, pihak, NJOP); tulis angka/persen normal (0,5% atau 100%, DILARANG format LaTeX seperti $$...$$ atau $0,5\\%$), bedakan target/rencana dari realisasi, pertahankan istilah teknis/asing apa adanya, jangan memetakan item ke tahun tertentu jika sumber hanya menyebut jumlah agregat, bila kutipan memuat dua jadwal/angka berbeda untuk target yang sama awali kalimat pertama dengan menyatakan secara eksplisit bahwa dokumen memuat dua jadwal/angka berbeda lalu sebutkan keduanya tanpa memilih satu sebagai kepastian tunggal, dan koreksi secara lugas serta sopan bila asumsi pengguna keliru.\n' +
   '- Sertakan nomor Pasal dan ayat secara eksplisit di dalam kalimat bila tersedia; tandai sitasi cukup dengan [1], [2] saja (DILARANG menulis "[PERATURAN ...]" atau "[Referensi: ...]").\n' +
   '- Abaikan definisi umum yang tidak ditanyakan serta artefak OCR; gunakan dokumen yang diminta pengguna dan sampaikan jujur bila kutipan kosong atau tidak mendukung tanpa mengarang.';
+
+const LITE_OVERVIEW_SYSTEM_PROMPT =
+  'Jawab dalam bahasa Indonesia yang jernih, alami, dan terstruktur, HANYA dari kutipan bernomor.\n' +
+  'Aturan wajib:\n' +
+  '- Langsung ke inti tanpa pembuka kaku ("Berdasarkan kutipan..."), tanpa ALL-CAPS, dan tanpa terjemahan janggal.\n' +
+  '- Pakai nama resmi peraturan dari sumber.\n' +
+  '- Ikuti struktur ringkasan/keypoint/peta bagian sesuai instruksi mode dokumen tanpa mengarang bagian di luar kutipan.\n' +
+  '- Jaga ketepatan hukum (tarif, syarat, pengecualian, negasi, NJOP); tulis angka normal (0,5%, bukan LaTeX), bedakan target/rencana dari realisasi.\n' +
+  '- Istilah baku: NJOP (Nilai Jual Objek Pajak), NJOPTKP (NJOP Tidak Kena Pajak), SPPT (Surat Pemberitahuan Pajak Terutang), NOP (Nomor Objek Pajak), ZNT (Zona Nilai Tanah), DBKB (Daftar Biaya Komponen Bangunan), JPB (Jenis Penggunaan Bangunan).\n' +
+  '- Sebutkan Pasal & ayat bila ada; sitasi cukup [1], [2] (bukan "[Referensi: ...]").\n' +
+  '- Pastikan kalimat terakhir tuntas dan akhiri dengan penawaran tindak lanjut sesuai instruksi mode dokumen.';
+
+const LITE_DEEP_DIVE_SYSTEM_PROMPT =
+  'Jawab dalam bahasa Indonesia yang jernih, rinci, dan SANGAT TERSTRUKTUR, HANYA dari kutipan bernomor.\n' +
+  'Aturan wajib:\n' +
+  '- Anda sedang berada dalam mode PENJELASAN MENDALAM (deep-dive). DILARANG meringkas terlalu singkat atau berhenti di 4-5 poin bila kutipan memuat ketentuan lebih banyak.\n' +
+  '- WAJIB susun jawaban secara terstruktur dengan subjudul/judul tebal per BAB atau topik dan poin bernomor/bullet dengan kata kunci ditebalkan (DILARANG menulis dinding paragraf panjang tanpa poin agar enak dibaca).\n' +
+  '- Uraikan secara sistematis per Pasal, ayat, diktum, syarat, tarif, pengecualian, angka, dan jadwal yang tertulis pada kutipan bernomor tanpa mengarang fakta di luar kutipan.\n' +
+  '- Pakai nama resmi peraturan dari sumber; tulis angka/persen normal (0,5%, bukan LaTeX); jaga ketepatan negasi dan istilah baku PBB-P2 (NJOP, NJOPTKP, NJKP, SPPT, NOP, ZNT, DBKB, JPB).\n' +
+  '- Sertakan nomor Pasal/ayat secara eksplisit dan tandai setiap rincian dengan sitasi [n] yang akurat.\n' +
+  '- Hindari pengulangan kalimat dan pastikan kalimat terakhir tuntas.';
+
+const ORIGINAL_OVERVIEW_SYSTEM_PROMPT =
+  'Jawab dalam bahasa Indonesia yang jernih, alami, dan mudah dipindai, HANYA dari kutipan bernomor.\n' +
+  'Gaya penyajian Overview Dokumen:\n' +
+  '- Awali langsung dengan identitas resmi dokumen dan gambaran umum tujuannya (DILARANG membuka dengan "Berdasarkan kutipan yang diberikan", DILARANG ALL-CAPS, tanpa basa-basi bertele-tele).\n' +
+  '- Susun ringkasan, keypoint utama, dan peta struktur BAB/bagian secara proporsional mengikuti instruksi tier dokumen.\n' +
+  '- Istilah baku PBB-P2 (DILARANG mengarang kepanjangan lain): NJOP (Nilai Jual Objek Pajak), NJOPTKP (NJOP Tidak Kena Pajak), NJKP (NJOP Kena Pajak), SPPT (Surat Pemberitahuan Pajak Terutang), NOP (Nomor Objek Pajak), ZNT (Zona Nilai Tanah), NIR (Nilai Indikasi Rata-Rata), DBKB (Daftar Biaya Komponen Bangunan), JPB (Jenis Penggunaan Bangunan).\n' +
+  '- Jaga ketepatan makna hukum (tarif, persentase, syarat, pengecualian, negasi, pihak, NJOP); tulis angka/persen normal (bukan LaTeX), bedakan target/rencana dari realisasi, dan sebutkan transparan bila ada dua angka/jadwal berbeda.\n' +
+  '- Sertakan nomor Pasal/ayat bila tersedia; tandai sitasi cukup dengan [n] saja.\n' +
+  '- Abaikan artefak OCR dan sampaikan jujur bila kutipan terbatas tanpa mengarang.';
+
+const ORIGINAL_DEEP_DIVE_SYSTEM_PROMPT =
+  'Jawab dalam bahasa Indonesia yang jernih, mendalam, dan SANGAT TERSTRUKTUR, HANYA dari kutipan bernomor.\n' +
+  'Gaya penyajian Deep-Dive (Rinci, Terstruktur, & Mudah Dipindai):\n' +
+  '- LANGSUNG masuk ke inti pembahasan tanpa paragraf pengenalan/ringkasan umum dokumen sumber kecuali benar-benar diperlukan untuk menjawab pertanyaan pengguna (rujukan dokumen cukup ditandai dengan sitasi [n]).\n' +
+  '- Anda sedang memaparkan penjelasan RINCI dan LENGKAP untuk bagian dokumen yang diberikan. Uraikan setiap ketentuan substantif, Pasal, ayat, diktum, syarat, tarif, batas nominal, pengecualian, prosedur, jadwal, dan pihak yang ada di kutipan bernomor — jangan memangkas rincian penting demi singkat.\n' +
+  '- WAJIB sajikan dalam format visual yang rapi: gunakan heading/subjudul tebal per BAB/topik, daftar bernomor atau bullet poin dengan **kata kunci ditebalkan**, dan pecah penjelasan panjang menjadi poin-poin ringkas (DILARANG menulis dinding paragraf panjang tanpa poin agar nyaman dibaca).\n' +
+  '- Istilah baku PBB-P2 (DILARANG mengarang kepanjangan lain): NJOP (Nilai Jual Objek Pajak), NJOPTKP (NJOP Tidak Kena Pajak), NJKP (NJOP Kena Pajak), SPPT (Surat Pemberitahuan Pajak Terutang), NOP (Nomor Objek Pajak), ZNT (Zona Nilai Tanah), NIR (Nilai Indikasi Rata-Rata), DBKB (Daftar Biaya Komponen Bangunan), JPB (Jenis Penggunaan Bangunan).\n' +
+  '- Jaga ketepatan makna hukum (tarif, persentase, syarat, pengecualian, negasi, pihak); tulis angka/persen normal (bukan LaTeX), pertahankan istilah teknis/asing apa adanya, dan DILARANG mengarang isi di luar kutipan.\n' +
+  '- Sertakan nomor Pasal dan ayat secara eksplisit di dalam kalimat; tandai sitasi cukup dengan [n] saja sesuai nomor kutipan yang diberikan.\n' +
+  '- Hindari pengulangan kalimat/basa-basi dan pastikan kalimat terakhir tuntas.';
 
 const SHARED_CALC_SYSTEM_PROMPT =
   'Anda adalah asisten Jakarta SmartTax untuk PBB-P2 DKI Jakarta yang ramah dan komunikatif. ' +
@@ -154,12 +203,14 @@ const LITE_STRATEGY: ProfileStrategy = {
     contextPolicy: {
       limit: 8192,
       roomBudget: 6792,
-      replyReserve: 1200,
+      replyReserve: 1400,
       sourceReserve: 2600,
       systemReserve: 1200,
     },
+    slotCtxLimit: 8192,
     ragTopK: 5,
     ragMaxTokens: 750,
+    deepDiveMaxTokens: 1400,
     calcMaxTokens: 650,
     socialMaxTokens: 200,
     catalogMaxTokens: 550,
@@ -192,6 +243,8 @@ const LITE_STRATEGY: ProfileStrategy = {
   },
   prompts: {
     ragSystemPrompt: LITE_RAG_SYSTEM_PROMPT,
+    overviewSystemPrompt: LITE_OVERVIEW_SYSTEM_PROMPT,
+    deepDiveSystemPrompt: LITE_DEEP_DIVE_SYSTEM_PROMPT,
     calcSystemPrompt: SHARED_CALC_SYSTEM_PROMPT,
     catalogSystemPrompt: LITE_CATALOG_SYSTEM_PROMPT,
     socialSystemBase: SHARED_SOCIAL_BASE,
@@ -211,8 +264,10 @@ const ORIGINAL_STRATEGY: ProfileStrategy = {
       sourceReserve: 4800,
       systemReserve: 1400,
     },
+    slotCtxLimit: 12288,
     ragTopK: 8,
     ragMaxTokens: 3200,
+    deepDiveMaxTokens: 4400,
     calcMaxTokens: 1000,
     socialMaxTokens: 320,
     catalogMaxTokens: 1200,
@@ -245,6 +300,8 @@ const ORIGINAL_STRATEGY: ProfileStrategy = {
   },
   prompts: {
     ragSystemPrompt: ORIGINAL_RAG_SYSTEM_PROMPT,
+    overviewSystemPrompt: ORIGINAL_OVERVIEW_SYSTEM_PROMPT,
+    deepDiveSystemPrompt: ORIGINAL_DEEP_DIVE_SYSTEM_PROMPT,
     calcSystemPrompt: SHARED_CALC_SYSTEM_PROMPT,
     catalogSystemPrompt: LITE_CATALOG_SYSTEM_PROMPT,
     socialSystemBase: SHARED_SOCIAL_BASE,
@@ -355,17 +412,17 @@ export function buildUniversalRouterPrompt(domain: string, localTime: LocalTimeC
     'Klasifikasikan HANYA dari `latest_message` (pakai `previous_user_message` HANYA untuk lanjutan tanpa subjek seperti "jelasin lebih dong" atau "ringkas 3 poin"). Keluarkan HANYA 1 JSON valid:\n' +
     '{"discourse_act":"new_query|followup|topic_shift|repair|reformat_previous|social_or_meta","tool_route":"document_catalog|passage_rag|calculator|account_handoff|clarify|social_or_meta","clean_query":"...","temporal_scope":"latest|specific_year|historical|none","year_from":null,"year_to":null,"requested_limit":null,"needs_clarification":false,"clarification_hint":"","has_presupposition":false,"style":"concise|detailed","confidence":"high|low"}\n' +
     'Rute:\n' +
-    '- document_catalog: daftar regulasi terbaru/per tahun atau jumlah/jenis dokumen di database (mis. "ada berapa pergub/kepgub/perda/pmk" atau lanjutan "kalo pergub?") TANPA nomor spesifik; isi `"requested_limit"` (1-15) bila sebut jumlah.\n' +
-    '- passage_rag: isi aturan/tarif/syarat/sanksi/pasal, cek kebenaran info/hoax, atau penjelasan 1 peraturan spesifik. Urai singkatan/typo ekstrim (mis. "kbrtn"->"keberatan") dan standarkan `clean_query` ke 7 bentuk baku (UU/PP/PMK/Perda/Pergub/Kepgub/Kepbapenda + Nomor X Tahun YYYY) TANPA tukar jenis.\n' +
-    '- calculator: hitung PBB-P2. account_handoff: cek tagihan/NOP/e-SPPT pribadi. clarify: terlalu ambigu ("pbb").\n' +
-    '- social_or_meta: sapaan, terima kasih, reaksi paham tanpa pertanyaan, izin bertanya ("mo nanya"), tanya waktu, atau teguran.\n' +
+    '- document_catalog: daftar/jumlah/jenis regulasi di database TANPA nomor spesifik; isi `"requested_limit"` (1-15) bila sebut jumlah.\n' +
+    '- passage_rag: isi aturan/tarif/syarat/sanksi/pasal, cek hoax, atau 1 peraturan spesifik. Urai typo ("kbrtn"->"keberatan") & standarkan ke 7 bentuk baku (UU/PP/PMK/Perda/Pergub/Kepgub/Kepbapenda + Nomor X Tahun YYYY) TANPA tukar jenis.\n' +
+    '- calculator: hitung PBB-P2. account_handoff: cek tagihan/NOP/e-SPPT pribadi. clarify: ambigu ("pbb").\n' +
+    '- social_or_meta: sapaan, terima kasih, reaksi, izin bertanya ("mo nanya"), tanya waktu, teguran.\n' +
     'Contoh (field opsional default null/false):\n' +
     '{"latest_message":"walah, banyak juga yak"} -> {"discourse_act":"social_or_meta","tool_route":"social_or_meta","clean_query":"reaksi","confidence":"high"}\n' +
     '{"latest_message":"gw cmn bereaksi, ngapa lu ngejelasin"} -> {"discourse_act":"repair","tool_route":"social_or_meta","clean_query":"teguran","confidence":"high"}\n' +
-    '{"latest_message":"regulasi pbb-p2 dki jakarta yang terbaru apa","previous_user_message":"mo nanya"} -> {"discourse_act":"new_query","tool_route":"document_catalog","clean_query":"daftar regulasi PBB-P2 terbaru","temporal_scope":"latest","confidence":"high"}\n' +
-    '{"latest_message":"coba sebutin 10 regulasi terbaru"} -> {"discourse_act":"new_query","tool_route":"document_catalog","clean_query":"10 regulasi PBB-P2 terbaru","temporal_scope":"latest","requested_limit":10,"confidence":"high"}\n' +
-    '{"latest_message":"ada berapa dokumen pergub di database"} -> {"discourse_act":"new_query","tool_route":"document_catalog","clean_query":"jumlah Pergub di database","confidence":"high"}\n' +
-    '{"latest_message":"kalo kepgub?","previous_user_message":"ada berapa dokumen pergub di database"} -> {"discourse_act":"followup","tool_route":"document_catalog","clean_query":"jumlah Kepgub di database","confidence":"high"}\n' +
+    '{"latest_message":"regulasi pbb-p2 terbaru apa","previous_user_message":"mo nanya"} -> {"discourse_act":"new_query","tool_route":"document_catalog","clean_query":"daftar regulasi PBB-P2 terbaru","temporal_scope":"latest","confidence":"high"}\n' +
+    '{"latest_message":"sebutin 10 regulasi terbaru"} -> {"discourse_act":"new_query","tool_route":"document_catalog","clean_query":"10 regulasi PBB-P2 terbaru","temporal_scope":"latest","requested_limit":10,"confidence":"high"}\n' +
+    '{"latest_message":"ada berapa pergub di database"} -> {"discourse_act":"new_query","tool_route":"document_catalog","clean_query":"jumlah Pergub di database","confidence":"high"}\n' +
+    '{"latest_message":"kalo kepgub?","previous_user_message":"ada berapa pergub di database"} -> {"discourse_act":"followup","tool_route":"document_catalog","clean_query":"jumlah Kepgub di database","confidence":"high"}\n' +
     '{"latest_message":"peraturan menkeu no99 thn 2025 ttg apa"} -> {"discourse_act":"new_query","tool_route":"passage_rag","clean_query":"penjelasan PMK Nomor 99 Tahun 2025","temporal_scope":"specific_year","year_from":2025,"year_to":2025,"confidence":"high"}\n' +
     '{"latest_message":"ringkas jadi 3 poin singkat"} -> {"discourse_act":"reformat_previous","tool_route":"passage_rag","clean_query":"ringkas 3 poin singkat","confidence":"high"}'
   );

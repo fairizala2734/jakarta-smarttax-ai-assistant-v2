@@ -9,6 +9,15 @@ import {
   HybridSearchService,
   SearchHit,
 } from '../retrieval/hybrid-search.service';
+import {
+  FocusedDocumentMeta,
+  isDocumentReferenceOrConfirmationQuery,
+  WHOLE_DOC_MULTI_BAB_RE,
+} from '../retrieval/section-expansion.util';
+import {
+  computeDynamicMaxTokens,
+  normalizeChapterIdentifier,
+} from '../retrieval/document-adaptive-plan.util';
 import { extractKindAndNumberWithoutYear } from '../retrieval/legal-parser';
 import { normalizeOcrForDisplay } from '../retrieval/ocr-normalize.util';
 import {
@@ -73,8 +82,24 @@ const CATALOG_NEXT_PAGE_RE =
 const NON_CATALOG_SUBSTANCE_RE =
   /\b(?:target|rencana\s+kerja|peta|fokus\s+kerja|area\s+fokus|integrasi|indikator|kegiatan|tahap(?:an)?|penggabungan|jadwal|kapan|berapa\s+persen)\b/i;
 
+export const IN_DOCUMENT_COUNT_SUBJECT_RE =
+  /\b(?:modul|fitur|platform|aplikasi|komponen|pilar|area\s+fokus|tahap(?:an)?|kegiatan|indikator|pasal|bab|ayat|diktum|lampiran|layanan|menu|subsistem)\b/i;
+
+const CATALOG_REGULATION_NOUN_RE =
+  /\b(?:regulasi|peraturan|aturan|pergub|perda|kepgub|pmk|permenkeu|pp\b|uu\b|kepbapenda|kepkaban|ingub|surat\s+edaran|database|basis\s+data)\b/i;
+
+/**
+ * Returns true when the query asks about counting or listing internal document components
+ * (e.g. "ada berapa modul di platform jakarta smarttax") rather than counting regulations
+ * in the catalog database.
+ */
+export function isInDocumentSubstantiveCountQuery(query: string): boolean {
+  const q = (query || '').trim();
+  return IN_DOCUMENT_COUNT_SUBJECT_RE.test(q) && !CATALOG_REGULATION_NOUN_RE.test(q);
+}
+
 export function isNonCatalogSubstantiveQuery(query: string): boolean {
-  return NON_CATALOG_SUBSTANCE_RE.test((query || '').trim());
+  return NON_CATALOG_SUBSTANCE_RE.test((query || '').trim()) || isInDocumentSubstantiveCountQuery(query);
 }
 
 const PERSONAL_NOP_RE = /\b\d{2}\.\d{2}\.\d{3}\.\d{3}\.\d{3}[-.]\d{4}\.\d\b/g;
@@ -146,6 +171,7 @@ const ROUTER_ANCHOR_TERMS: RegExp[] = [
   /\btarif\b/i,
   /\bdenda\b/i,
   /\b(?:pembebasan\b|keringanan\b|pengurangan\b|bebas\s+(?:pbb\b|100%|pajak\b|pokok\b))/i,
+  /\b(?:jst|smarttax|platform|modul|roadmap)\b/i,
   /\b20(?:1\d|2\d)\b/i,
   /\b(?:kapan|siapa|dimana|di\s+mana)\b/i,
   /\d+\s*%/,
@@ -386,7 +412,38 @@ const TAX_DOMAIN_SIGNAL_RE =
   /\b(?:pajak|pbb|pbb-?p2|njop|njoptkp|njkp|tarif|denda|sanksi|sppt|spop|lspop|znt|dbkb|perda|pergub|kepgub|kepbapenda|kepkaban|ingub|uu\b|hkpd|pp\b|pmk|pasal|ayat|pembebasan|pengurangan|keringanan|keberatan|pembetulan|pembatalan|pemindahbukuan|pbk|restitusi|bayar|pembayaran|tunggakan|piutang|objek|subjek|wajib\s+pajak|bapenda|reklame|pbjt|bphtb|air\s+tanah|retribusi|hunian|rumah|apartemen|rusun|ruko|kavling|tanah|bangunan|regulasi|peraturan|aturan|database)\b/i;
 
 const CORPUS_SUBSTANTIVE_QUERY_RE =
-  /\b(?:roadmap|road\s+map|geospasial|geoportal|smarttax|indikator|target|monitoring|evaluasi|tata\s+kelola|infrastruktur|ruang\s+data|diktum|lampiran|pedoman|rencana\s+strategis|keamanan\s+data|data\s+security)\b/i;
+  /\b(?:roadmap|road\s+map|geospasial|geoportal|smarttax|\bjst\b|modul|platform|fitur|subsistem|komponen|pilar|indikator|target|monitoring|evaluasi|tata\s+kelola|infrastruktur|ruang\s+data|diktum|lampiran|pedoman|rencana\s+strategis|keamanan\s+data|data\s+security)\b/i;
+
+const PURE_SOCIAL_REPAIR_RE =
+  /^(?:(?:halo+|hai+|hi|hello|selamat\s+(?:pagi|siang|sore|malam)|makasih|terima\s+kasih|thanks|oke|ok|sip|siap|mantap|paham)[\s!.,]*)$/i;
+
+/**
+ * Prevents the Universal Router's `social_or_meta` route from hijacking genuine
+ * corpus/document substance queries (e.g. "modul jst", "modul-modul di platform
+ * jakarta smarttax", "jelaskan isi dokumen roadmap") into chatbot small-talk replies.
+ */
+const PURE_CONTINUE_FOLLOWUP_RE =
+  /^(?:lanjut(?:kan|in)?|terus(?:kan|in)?|next|berikutnya|selanjutnya|lagi)(?:\s+(?:dong|ya|kak))?[.!?]*$/i;
+
+export const WHOLE_DOC_ANAPHORIC_SUMMARY_RE =
+  /\b(?:(?:ringkas(?:in|an|kan)?|rangkum(?:an|kan)?|jelas(?:in|kan)|papar(?:kan|in)|uraikan|detail(?:nya|kan)?)\s+(?:(?:isi|keseluruhan|seluruh|pokok|inti|detail(?:nya)?|rincian(?:nya)?)\s+){0,3}dokumen\s+(?:tersebut|itu|ini)|(?:apa\s+(?:saja|aja)\s+)?(?:detail(?:nya)?\s+|rincian(?:nya)?\s+)?isi\s+dokumen\s+(?:tersebut|itu|ini)|keseluruhan\s+dokumen(?:\s+(?:tersebut|itu|ini))?|per\s+bab|tiap[- ]?tiap\s+bab|setiap\s+bab|semua\s+bab|seluruh\s+bab)\b/i;
+
+export function shouldBypassSocialOrMetaForCorpusQuery(query: string): boolean {
+  const q = (query || '').trim();
+  if (!q || PURE_SOCIAL_REPAIR_RE.test(q)) return false;
+  if (
+    isDocumentReferenceOrConfirmationQuery(q) ||
+    WHOLE_DOC_ANAPHORIC_SUMMARY_RE.test(q) ||
+    CORPUS_SUBSTANTIVE_QUERY_RE.test(q) ||
+    IN_DOCUMENT_COUNT_SUBJECT_RE.test(q)
+  ) {
+    return true;
+  }
+  if (/\b(?:jelas(?:in|kan)|ringkas|rangkum|sebut(?:in|kan)|apa\s+(?:isi|saja))\b/i.test(q) && /\bdokumen\b/i.test(q)) {
+    return true;
+  }
+  return false;
+}
 
 const SPECIFIC_INTERROGATIVE_RE =
   /\b(?:kapan|berapa|siapa|dimana|di\s+mana|bagaimana|gimana|mengapa|kenapa|bolehkah|wajibkah|apakah)\b/i;
@@ -2265,8 +2322,12 @@ export class ChatService implements OnApplicationBootstrap {
 
         if (
           (universalDecision.tool_route === 'social_or_meta' &&
+            universalDecision.discourse_act !== 'repair' &&
             !hasRequestedDocument(query) &&
+            !shouldBypassSocialOrMetaForCorpusQuery(query) &&
             !(isSubstantiveFactCheck && hasSubstantiveDomainSignal)) ||
+          (universalDecision.tool_route === 'social_or_meta' &&
+            universalDecision.discourse_act === 'repair') ||
           isPureNonTaxOffTopic ||
           isPurePermissionToAsk
         ) {
@@ -2352,9 +2413,21 @@ export class ChatService implements OnApplicationBootstrap {
       // 5. Multi-turn room_memories + Evidence Reuse (paritas v1 lines 787-805 & 900-910)
       const roomMemory = await this.loadRoomMemory(req.room_id);
       const priorHits = this.extractPriorEvidenceHits(req.history);
+      const isAnaphoricMoreFromDoc =
+        /\b(?:apa\s+lagi|info(?:rmasi)?\s+apa\s+lagi|hal\s+(?:penting\s+)?apa\s+lagi|poin\s+apa\s+lagi|selain\s+itu)\b/i.test(
+          query,
+        ) && /\b(?:dokumen|aturan|peraturan|regulasi|itu|ini|tersebut|tadi)\b/i.test(query);
+      const isWholeDocAnaphoricSummary =
+        WHOLE_DOC_ANAPHORIC_SUMMARY_RE.test(query) || WHOLE_DOC_MULTI_BAB_RE.test(query);
+      const hasExplicitSingleChapter =
+        !WHOLE_DOC_MULTI_BAB_RE.test(query) && Boolean(normalizeChapterIdentifier(query));
       const isDeepenFollowup =
-        DEEPEN_FOLLOWUP_RE.test(query) &&
+        (DEEPEN_FOLLOWUP_RE.test(query) ||
+          PURE_CONTINUE_FOLLOWUP_RE.test(query) ||
+          isAnaphoricMoreFromDoc) &&
         !hasRequestedDocument(query) &&
+        !isWholeDocAnaphoricSummary &&
+        !hasExplicitSingleChapter &&
         priorHits.length > 0;
       const introducesNewTaxTopic =
         hasRequestedDocument(query) ||
@@ -2362,8 +2435,17 @@ export class ChatService implements OnApplicationBootstrap {
           query,
         ) ||
         (TAX_DOMAIN_SIGNAL_RE.test(query) && query.trim().split(/\s+/).length >= 5);
+      const isPriorSessionDocIdentityQuery =
+        isDocumentReferenceOrConfirmationQuery(query) &&
+        !hasRequestedDocument(query) &&
+        priorHits.length > 0 &&
+        !/\b(?:modul|platform|jst|smarttax|tarif|denda|keberatan|pembebasan|njop)\b/i.test(query);
       const isReuseFollowup =
-        REUSE_FOLLOWUP_RE.test(query) && !introducesNewTaxTopic && !isDeepenFollowup;
+        (REUSE_FOLLOWUP_RE.test(query) &&
+          !introducesNewTaxTopic &&
+          !isDeepenFollowup &&
+          !isWholeDocAnaphoricSummary) ||
+        isPriorSessionDocIdentityQuery;
       const canReuseEvidence = isReuseFollowup && priorHits.length > 0;
       const latestPrevUserText = (Array.isArray(req.history) ? [...req.history].reverse() : []).find(
         (h) => h?.role === 'user' && h.content && String(h.content).trim() !== query,
@@ -2375,6 +2457,7 @@ export class ChatService implements OnApplicationBootstrap {
       let hits: SearchHit[] = [];
       let missingRequestedDoc: string | null = null;
       let documentSummaryMeta: DocumentSummaryMeta | null = null;
+      let focusedDocumentMeta: FocusedDocumentMeta | null = null;
       let deepeningMeta: {
         document_title?: string;
         preserved_prior_count: number;
@@ -2388,7 +2471,7 @@ export class ChatService implements OnApplicationBootstrap {
       if (isOutOfScopeNonTax) {
         hits = [];
       } else if (canReuseEvidence) {
-        hits = priorHits;
+        hits = isPriorSessionDocIdentityQuery ? priorHits.slice(0, 2) : priorHits;
         evidenceReused = true;
       } else {
         this.writeEvent(res, { type: 'status', text: 'Mencari sumber…' });
@@ -2487,9 +2570,21 @@ export class ChatService implements OnApplicationBootstrap {
         );
         const isNormativeCrossDocQuestion =
           /\b(?:kerahasiaan|rahasia|boleh(?:kah)?|dibagikan|disebarkan|dilarang)\b/i.test(query);
+        const isShortEllipticalTurn =
+          query.trim().split(/\s+/).filter(Boolean).length <= 6 &&
+          !hasRequestedDocument(query);
+        const hasAnaphoricDocRef =
+          /\b(?:tersebut|dokumen\s+(?:itu|ini)|aturan\s+(?:itu|ini)|peraturan\s+(?:itu|ini)|regulasi\s+(?:itu|ini)|apa\s+lagi|info(?:rmasi)?\s+apa\s+lagi|selain\s+itu|ke-\d{1,2}|tadi|td\b)\b/i.test(
+            query,
+          );
         const priorSingleDocId =
           !isNormativeCrossDocQuestion &&
-          (isDeepenFollowup || isShortContextual || isReuseFollowup) &&
+          (isDeepenFollowup ||
+            isShortContextual ||
+            isReuseFollowup ||
+            isWholeDocAnaphoricSummary ||
+            isShortEllipticalTurn ||
+            hasAnaphoricDocRef) &&
           priorUniqueDocIds.length === 1
             ? priorUniqueDocIds[0]
             : null;
@@ -2502,6 +2597,7 @@ export class ChatService implements OnApplicationBootstrap {
         hits = searchResult.hits;
         missingRequestedDoc = searchResult.missing_requested_doc;
         documentSummaryMeta = searchResult.document_summary_meta ?? null;
+        focusedDocumentMeta = searchResult.focused_document_meta ?? null;
         retrievalTimings = searchResult.timings_ms;
         // For multi-doc deepening, preserve key prior hits alongside newly retrieved hits
         // so prior substance is never dropped while enriching with new chunks.
@@ -2779,7 +2875,46 @@ export class ChatService implements OnApplicationBootstrap {
           'VERIFIKASI ASUMSI PENGGUNA: Pengguna membawa asumsi atau pertanyaan menggiring. Periksa dulu syarat dan pengecualian di kutipan; jika asumsi pengguna keliru atau tidak mutlak, koreksi secara lugas dan sopan sebelum menjelaskan ketentuannya.',
         );
       }
-      if (documentSummaryMeta) {
+      const isDocRefConfirmTurn = isDocumentReferenceOrConfirmationQuery(query);
+      const activeDocIdForTurn =
+        documentSummaryMeta?.document_id ||
+        focusedDocumentMeta?.document_id ||
+        hits[0]?.document_id ||
+        '';
+      const alreadyIntroducedSameDoc =
+        Boolean(activeDocIdForTurn) &&
+        priorHits.some((h) => h.document_id === activeDocIdForTurn);
+      const wantsDetailedSummary =
+        Boolean(documentSummaryMeta) &&
+        /\b(?:detail|rinci|rincikan|perinci|per\s+bab|tiap[- ]?tiap\s+bab|setiap\s+bab|panjang|lengkap)\b/i.test(
+          query,
+        );
+      if (isDocRefConfirmTurn) {
+        systemPrefixes.push(
+          'MODE VERIFIKASI & IDENTITAS REFERENSI: Pengguna HANYA menanyakan identitas dokumen rujukan atau meminta konfirmasi/validasi apakah dokumen yang dimaksud benar. ' +
+            'ATURAN WAJIB: (1) Jawab singkat, lugas, dan natural dalam 1-2 kalimat — konfirmasi jika benar atau koreksi sopan jika keliru, dengan menyebut nama lengkap resmi dokumen beserta sitasi [1]; ' +
+            '(2) Akhiri dengan 1 kalimat penawaran singkat apakah pengguna ingin dijelaskan ringkasan isinya atau bagian tertentu; ' +
+            '(3) DILARANG memaparkan ringkasan panjang, metodologi BAB I, atau daftar seluruh sub-bab.',
+        );
+      } else if (focusedDocumentMeta) {
+        const readableTitle = this.formatReadableDocTitle(focusedDocumentMeta.document_title);
+        if (focusedDocumentMeta.mode === 'sibling_collection') {
+          const titlesPreview = focusedDocumentMeta.matched_section_titles.join('; ');
+          systemPrefixes.push(
+            `MODE KOLEKSI SUB-BAGIAN DOKUMEN (${readableTitle}): Konteks memuat ${focusedDocumentMeta.matched_section_count} sub-bab berurutan yang relevan (${titlesPreview}). ` +
+              'ATURAN WAJIB: (1) Jawab langsung dan mengalir secara natural sesuai pertanyaan pengguna — DILARANG menulis paragraf pengenalan/ringkasan umum dokumen sumber bila tidak diperlukan, dan DILARANG memakai pembuka kaku/template; ' +
+              '(2) Bedakan dengan tegas antara bagian wadah/induk (mis. sub-bab umum pengembangan platform/program) dengan daftar item/modul anaknya — sajikan bagian wadah sebagai pengantar/konteks utama, dan JANGAN menghitung atau memasukkan wadah induk sebagai salah satu item/modul di dalam daftar anak (serta jangan tertukar dengan angka target tahunan di tabel); ' +
+              '(3) Sajikan SELURUH item/sub-bab yang relevan secara berurutan sesuai nomor sub-bab dengan format terstruktur (poin/daftar dengan kata kunci ditebalkan) dan sitasi [n] masing-masing — DILARANG hanya menjelaskan 1-2 item saja dan DILARANG melebar ke BAB I/metodologi umum; ' +
+              '(4) Jaga akurasi istilah teknis, angka, dan jadwal tanpa mengarang di luar kutipan.',
+          );
+        } else {
+          systemPrefixes.push(
+            `MODE FOKUS SUB-BAB DOKUMEN (${readableTitle} — ${focusedDocumentMeta.focus_label}): ` +
+              `Konteks memuat seluruh isi sub-bab "${focusedDocumentMeta.focus_label}" secara utuh. ` +
+              'ATURAN WAJIB: Jawab secara langsung, mendalam, dan terstruktur 100% berfokus pada substansi sub-bab ini (fungsi, tujuan, fitur/komponen, target, jadwal, penanggung jawab bila ada) beserta sitasi [n] — DILARANG mengawali dengan ringkasan umum BAB I atau metodologi dokumen.',
+          );
+        }
+      } else if (documentSummaryMeta) {
         const readableTitle = this.formatReadableDocTitle(documentSummaryMeta.document_title);
         const pageRange =
           documentSummaryMeta.page_min && documentSummaryMeta.page_max
@@ -2791,17 +2926,27 @@ export class ChatService implements OnApplicationBootstrap {
           documentSummaryMeta.indexed_sections.length > 14
             ? `${documentSummaryMeta.indexed_sections.slice(0, 12).join(', ')}, ..., ${documentSummaryMeta.indexed_sections.slice(-2).join(', ')} (${documentSummaryMeta.indexed_sections.length} bagian)`
             : documentSummaryMeta.indexed_sections.join(', ');
-        const selectedOutline = documentSummaryMeta.selected_sections.join(', ');
         const otherTopics = documentSummaryMeta.other_document_topics || [];
         const chapterOutline = documentSummaryMeta.chapter_outline || [];
         const outlineNote =
           chapterOutline.length > 0
             ? ` STRUKTUR BAB DOKUMEN TERINDEKS: ${chapterOutline.join('; ')}.`
             : '';
+        const asksTaxScopeOrCrossTax =
+          /\b(?:jenis\s+pajak|pajak\s+(?:apa\s+saja|lain|daerah\s+lain)|selain\s+pbb|lintas\s+pajak|cakupan\s+pajak|bphtb|pbjt|reklame|air\s+tanah|\bpat\b)\b/i.test(
+            query,
+          );
         const multiTopicNote =
-          otherTopics.length > 0
-            ? ` CAKUPAN LINTAS TOPIK: Selain ketentuan umum dan topik utama yang sedang Anda buka, peraturan ini secara keseluruhan juga memuat pembahasan tentang ${otherTopics.join(', ')}. Sebutkan hal tersebut secara ringkas dalam 1 kalimat di pembukaan, lalu fokuskan rincian ringkasan pada ketentuan umum dan ketentuan yang relevan dengan kutipan bernomor.`
+          otherTopics.length > 0 && asksTaxScopeOrCrossTax
+            ? ` CAKUPAN LINTAS TOPIK: Peraturan ini secara keseluruhan juga memuat pembahasan tentang ${otherTopics.join(', ')}. Sebutkan hal tersebut secara ringkas karena relevan dengan pertanyaan cakupan pajak pengguna.`
             : '';
+        const noRepeatPreambleNote =
+          alreadyIntroducedSameDoc || wantsDetailedSummary
+            ? ' HEMAT PEMBUKA (WAJIB): LANGSUNG masuk ke inti rincian yang diminta pengguna — DILARANG menulis paragraf perkenalan judul panjang atau ringkasan tujuan umum dokumen ("Secara umum, dokumen ini bertujuan...").'
+            : ' HEMAT PEMBUKA: Berikan pengantar singkat hanya jika memang diperlukan oleh pertanyaan (sebutkan nama dokumen ringkas bila baru pertama kali dirujuk), lalu langsung masuk ke pokok isi secara terstruktur.';
+        const detailedPerBabDirective = wantsDetailedSummary
+          ? ' MODE DETAIL PER BAB (WAJIB TERSTRUKTUR): Pengguna meminta rincian MENDALAM per BAB. WAJIB gunakan heading/judul tebal per BAB (mis. **BAB I — ...**, **BAB II — ...**) dengan bullet poin bernomor dan **kata kunci ditebalkan** (sub-kegiatan, angka target, tahun, mekanisme, syarat, penanggung jawab) + sitasi [n]. DILARANG menulis paragraf polos panjang tanpa poin.'
+          : '';
         const asksClosingOrRepealSummary =
           /\b(?:per\s+bab|semua\s+bab|seluruh\s+bab|penutup|peralihan|pencabutan|dicabut|aturan\s+yang\s+dicabut)\b/i.test(
             query,
@@ -2809,9 +2954,12 @@ export class ChatService implements OnApplicationBootstrap {
         const rule3Summary = asksClosingOrRepealSummary
           ? '(3) DILARANG menyalin daftar definisi Pasal 1 satu per satu, tetapi WAJIB menyertakan ringkasan BAB penutup/peralihan yang diminta: jelaskan tegas ketentuan pencabutan dan bedakan pencabutan langsung vs ketentuan peralihan bersyarat bila ada, atau nyatakan jujur bila pasal penutup hanya mengatur tanggal mulai berlaku tanpa klausul pencabutan; '
           : '(3) DILARANG menghabiskan ruang jawaban dengan menyalin seluruh daftar definisi Pasal 1 satu per satu atau kalimat penutup standar ("mulai berlaku pada tanggal diundangkan") — cukup rangkum istilah kunci jika relevan; ';
+        const openingRule1 = alreadyIntroducedSameDoc
+          ? ' ATURAN WAJIB: (1) Langsung masuk ke struktur/rincian jawaban tanpa mengulang paragraf perkenalan judul panjang dokumen; '
+          : ` ATURAN WAJIB RINGKASAN: (1) WAJIB sebutkan judul lengkap peraturan ("${readableTitle}") secara jelas di pembukaan jawaban; `;
         const commonSummaryRules =
-          ` ATURAN WAJIB RINGKASAN: (1) WAJIB sebutkan judul lengkap peraturan ("${readableTitle}") secara jelas di pembukaan jawaban; ` +
-          '(2) Susun ringkasan secara PROPORSIONAL mengikuti struktur dan pilar/bab substansi utama dari awal hingga akhir (ketentuan diktum/keputusan bila ada termasuk tanggal mulai berlaku & kondisi penyesuaian, tujuan/ruang lingkup, skala/angka inti & seluruh pilar/area fokus yang ada di kutipan, mekanisme monitoring & evaluasi bila tersedia, serta contoh kegiatan beserta target tahunan & penanggung jawab) — prioritaskan substansi keputusan & target inti dibanding metodologi penyusunan, dan bedakan tegas target/rencana dari realisasi; ' +
+          openingRule1 +
+          '(2) Susun secara PROPORSIONAL mengikuti struktur dan pilar/bab substansi utama dari awal hingga akhir (ketentuan diktum/keputusan bila ada termasuk tanggal mulai berlaku & kondisi penyesuaian, tujuan/ruang lingkup, skala/angka inti & seluruh pilar/area fokus yang ada di kutipan, mekanisme monitoring & evaluasi bila tersedia, serta contoh kegiatan beserta target tahunan & penanggung jawab) — prioritaskan substansi keputusan & target inti dibanding metodologi penyusunan, dan bedakan tegas target/rencana dari realisasi; ' +
           rule3Summary +
           '(4) DILARANG mengarang kepanjangan singkatan/akronim (mis. NIR, ZNT, DBKB, NJKP), DILARANG mengubah makna istilah teknis/asing (pertahankan apa adanya, mis. desk analysis bukan analisis deskriptif), dan DILARANG memetakan item spesifik ke tahun/kategori tertentu jika kutipan hanya mencantumkan jumlah agregat tanpa rincian per item (nyatakan jujur bila tidak dirinci); ' +
           '(5) Jika kutipan memuat dua angka atau jadwal berbeda untuk kegiatan/ketentuan yang sama, WAJIB sebutkan keduanya beserta sumber/halamannya secara transparan; pastikan setiap penanda sitasi [n] benar-benar mendukung kalimat tersebut dan tidak mengulang daftar poin yang sama di pembuka dan isi; ' +
@@ -2821,18 +2969,26 @@ export class ChatService implements OnApplicationBootstrap {
             'Awali jawaban dengan 1 kalimat singkat dan transparan bahwa ringkasan berikut merangkum pasal-pasal yang terindeks di sistem (bukan seluruh isi peraturan dari awal hingga akhir), dan JANGAN menyajikan sebagian pasal ini seolah-olah merupakan ringkasan keseluruhan dokumen.' +
             outlineNote +
             multiTopicNote +
+            noRepeatPreambleNote +
+            detailedPerBabDirective +
             commonSummaryRules
           : documentSummaryMeta.is_stratified_subset
             ? `CAKUPAN DOKUMEN BERBASIS HIERARKI & SUBSTANSI: Peraturan ini memiliki ${documentSummaryMeta.indexed_sections.length} bagian terindeks (${pageRange}). ` +
               `Kutipan [1]..[${documentSummaryMeta.selected_chunks}] telah dipilih berdasarkan hierarki BAB dan kepentingan substansi utama. ` +
-              `Awali jawaban secara natural dan mengalir dengan menyebut identitas lengkap dokumen ("${readableTitle}") serta gambaran umum tujuannya (JANGAN mendaftar mentah judul-judul sub-bab atau potongan label di paragraf pembuka), lalu sintesis seluruh kutipan secara komprehensif, proporsional per tema/bab, dan tanpa pengulangan.` +
+              (alreadyIntroducedSameDoc
+                ? 'Langsung sajikan pembahasan terstruktur per BAB/tema dari seluruh kutipan tanpa mengulang pembukaan identitas dokumen.'
+                : `Awali jawaban secara natural dan mengalir dengan menyebut identitas lengkap dokumen ("${readableTitle}") serta gambaran umum tujuannya (JANGAN mendaftar mentah judul-judul sub-bab atau potongan label di paragraf pembuka), lalu sintesis seluruh kutipan secara komprehensif, proporsional per tema/bab, dan tanpa pengulangan.`) +
               outlineNote +
               multiTopicNote +
+              noRepeatPreambleNote +
+              detailedPerBabDirective +
               commonSummaryRules
             : `CAKUPAN DOKUMEN: Seluruh bagian terindeks (${pageRange}; ${indexedOutline}) telah disertakan pada kutipan [1]..[${documentSummaryMeta.selected_chunks}]. ` +
-              'Sintesis seluruh substansi lintas pasal secara terstruktur, proporsional, dan ringkas tanpa pengulangan.' +
+              'Sintesis seluruh substansi lintas pasal secara terstruktur dan proporsional tanpa pengulangan.' +
               outlineNote +
               multiTopicNote +
+              noRepeatPreambleNote +
+              detailedPerBabDirective +
               commonSummaryRules;
         systemPrefixes.push(
           `MODE RINGKASAN REGULASI (${readableTitle}): ${scopeGuidance}`,
@@ -2842,7 +2998,7 @@ export class ChatService implements OnApplicationBootstrap {
         if (dominantTitle) {
           const singleDocTitle = this.formatReadableDocTitle(dominantTitle);
           systemPrefixes.push(
-            `IDENTITAS DOKUMEN DOMINAN: Mayoritas kutipan merujuk pada satu dokumen utama ("${singleDocTitle}"). Sebutkan nama/nomor/tahun resmi dokumen tersebut secara jelas pada kalimat pembuka jawaban agar pengguna langsung mengetahui dokumen utama yang dirujuk.`,
+            `KONTEKS DOKUMEN RUJUKAN: Kutipan merujuk pada "${singleDocTitle}". Langsung jawab inti pertanyaan pengguna tanpa menulis paragraf pengenalan/ringkasan umum dokumen sumber kecuali memang diperlukan oleh pertanyaan (sitasi [n] sudah menautkan sumbernya).`,
           );
         }
       }
@@ -2854,13 +3010,19 @@ export class ChatService implements OnApplicationBootstrap {
           deepeningMeta.chapter_outline && deepeningMeta.chapter_outline.length > 0
             ? ` Struktur BAB dokumen: ${deepeningMeta.chapter_outline.join('; ')}.`
             : '';
+        const asksCrossTaxInDeepen =
+          /\b(?:jenis\s+pajak|pajak\s+(?:apa\s+saja|lain|daerah\s+lain)|selain\s+pbb|lintas\s+pajak|cakupan\s+pajak|bphtb|pbjt|reklame|air\s+tanah|\bpat\b)\b/i.test(
+            query,
+          );
         const otherTopicsStr =
-          deepeningMeta.other_document_topics && deepeningMeta.other_document_topics.length > 0
-            ? ` Peraturan ini juga mencakup ${deepeningMeta.other_document_topics.join(', ')}; fokuskan pendalaman pada ketentuan umum dan topik tab aktif.`
+          asksCrossTaxInDeepen &&
+          deepeningMeta.other_document_topics &&
+          deepeningMeta.other_document_topics.length > 0
+            ? ` Peraturan ini juga mencakup ${deepeningMeta.other_document_topics.join(', ')}.`
             : '';
         systemPrefixes.push(
           `MODE PENDALAMAN MULTI-TURN${docLabel}: Pengguna meminta penjelasan lebih lengkap dan rinci dari jawaban sebelumnya.${outlineStr}${otherTopicsStr} ` +
-            'ATURAN WAJIB: (1) Pertahankan seluruh substansi dan fakta kunci dari jawaban sebelumnya (termasuk ketentuan monitoring/evaluasi, ruang lingkup, atau mekanisme penting yang sudah dibahas) tanpa menghilangkan atau mengontradiksi makna hukum; ' +
+            'ATURAN WAJIB: (1) Langsung masuk ke rincian substantif tanpa mengulang judul panjang dokumen atau pembuka generik ("Secara umum, dokumen ini bertujuan..."); ' +
             '(2) Perkaya secara progresif dengan rincian pasal, ayat, syarat, kegiatan, target tahunan, penanggung jawab, atau mekanisme BARU dari kutipan bernomor [1], [2], dst. yang belum dibahas sebelumnya — bila menemukan dua jadwal berbeda di kutipan, sebutkan keduanya secara transparan; ' +
             '(3) DILARANG memperpanjang jawaban hanya dengan mengulang kalimat atau basa-basi tanpa tambahan informasi substantif; ' +
             '(4) Setiap rincian hukum wajib disertai penanda sitasi [n] yang akurat serta nomor Pasal-nya bila tersedia.',
@@ -2875,7 +3037,12 @@ export class ChatService implements OnApplicationBootstrap {
           'GAYA BAHASA: Jelaskan dengan bahasa sehari-hari yang sederhana dan mudah dipahami orang awam tanpa mengubah akurasi hukum.',
         );
       }
-      const baseRagPrompt = strategy.prompts.ragSystemPrompt;
+      const baseRagPrompt =
+        focusedDocumentMeta || wantsDetailedSummary
+          ? strategy.prompts.deepDiveSystemPrompt
+          : documentSummaryMeta
+            ? strategy.prompts.overviewSystemPrompt
+            : strategy.prompts.ragSystemPrompt;
       const systemPrompt =
         systemPrefixes.length > 0
           ? `${systemPrefixes.join('\n\n')}\n\n${baseRagPrompt}`
@@ -2889,7 +3056,7 @@ export class ChatService implements OnApplicationBootstrap {
       // For contextual follow-ups, pass ONLY the prior user question as a brief 1-line context note
       // (never pass prior role='assistant' text to small 1.7B models, which causes verbatim copying).
       const needsHistoryContext =
-        CONTEXTUAL_TURN_RE.test(query) || isReuseFollowup;
+        !focusedDocumentMeta && (CONTEXTUAL_TURN_RE.test(query) || isReuseFollowup);
       if (needsHistoryContext && Array.isArray(req.history)) {
         const prevUser = [...req.history]
           .reverse()
@@ -2906,6 +3073,15 @@ export class ChatService implements OnApplicationBootstrap {
       }
       messages.push({ role: 'user', content: userBody });
 
+      const effectiveMaxTokens =
+        focusedDocumentMeta || wantsDetailedSummary
+          ? computeDynamicMaxTokens({
+              slotCtxLimit: budget.slotCtxLimit,
+              estimatedInputChars: systemPrompt.length + userBody.length,
+              profileCap: budget.deepDiveMaxTokens,
+            })
+          : budget.ragMaxTokens;
+
       this.writeEvent(res, { type: 'status', text: 'Menyusun jawaban…' });
 
       const release = await this.inferenceQueueService.acquire();
@@ -2920,7 +3096,13 @@ export class ChatService implements OnApplicationBootstrap {
         const stream = this.llmClientService.streamChatCompletion(
           messages,
           abortController.signal,
-          { temperature: strategy.sampling.ragTemperature, maxTokens: budget.ragMaxTokens },
+          {
+            temperature: strategy.sampling.ragTemperature,
+            maxTokens: effectiveMaxTokens,
+            ...(focusedDocumentMeta && cfg.aiProfile === 'lite'
+              ? { disableThinking: true, timeoutMs: cfg.llmDeepDiveTimeoutMs }
+              : {}),
+          },
         );
         const shouldVerifyLegalOpening =
           structuredNotes.verifiedRelations.length > 0 &&

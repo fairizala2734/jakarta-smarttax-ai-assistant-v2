@@ -7,6 +7,18 @@ import { OnnxEmbeddingService } from './onnx-embedding.service';
 import { OnnxRerankerService } from './onnx-reranker.service';
 import { normalizeOcrForDisplay } from './ocr-normalize.util';
 import {
+  DocumentCoverageScope,
+  normalizeChapterIdentifier,
+} from './document-adaptive-plan.util';
+import {
+  detectInDocumentFocusIntent,
+  FocusedDocumentMeta,
+  isDocumentReferenceOrConfirmationQuery,
+  selectFocusedSectionHits,
+  selectSiblingCollectionHits,
+  WHOLE_DOC_MULTI_BAB_RE,
+} from './section-expansion.util';
+import {
   documentMatches,
   expandTaxQuery,
   extractKindAndNumberWithoutYear,
@@ -107,6 +119,7 @@ export interface DocumentSummaryMeta {
   document_id: string;
   document_title: string;
   total_indexed_chunks: number;
+  total_indexed_chars?: number;
   selected_chunks: number;
   page_min: number | null;
   page_max: number | null;
@@ -114,6 +127,7 @@ export interface DocumentSummaryMeta {
   selected_sections: string[];
   is_partial_corpus_extract: boolean;
   is_stratified_subset: boolean;
+  coverage_scope?: DocumentCoverageScope;
   other_document_topics?: string[];
   chapter_outline?: string[];
 }
@@ -169,12 +183,13 @@ export interface SearchResponse {
   hits: SearchHit[];
   missing_requested_doc: string | null;
   document_summary_meta?: DocumentSummaryMeta | null;
+  focused_document_meta?: FocusedDocumentMeta | null;
   timings_ms: { embed: number; sql: number; rerank: number; total: number };
   candidates_considered: number;
 }
 
 const SINGLE_DOC_SUMMARY_RE =
-  /\b(?:ringkas(?:in|an|kan)?|rangkum(?:an|kan)?|ikhtisar|poin[- ]poin|poin\s+(?:utama|inti)|inti\s+(?:dari|isi)|gambaran\s+umum|secara\s+(?:keseluruhan|menyeluruh|rinci|lengkap)|keseluruhan\s+dokumen|seluruh\s+(?:isi|dokumen|aturan|keputusan)|garis\s+besar|isi\s+(?:pokok|utama))\b/i;
+  /\b(?:ringkas(?:in|an|kan)?|rangkum(?:an|kan)?|ikhtisar|poin[- ]poin|poin\s+(?:utama|inti)|inti\s+(?:dari|isi)|gambaran\s+umum|secara\s+(?:keseluruhan|menyeluruh|rinci|lengkap)|keseluruhan\s+dokumen|seluruh\s+(?:isi|dokumen|aturan|keputusan)|garis\s+besar|isi\s+(?:pokok|utama)|(?:apa\s+(?:saja|aja)\s+)?(?:detail(?:nya)?\s+|rincian(?:nya)?\s+)?isi\s+dokumen|per\s+bab|tiap[- ]?tiap\s+bab|setiap\s+bab|semua\s+bab|seluruh\s+bab)\b/i;
 
 const NARROW_LOOKUP_PATTERNS: RegExp[] = [
   /\b(?:pasal\s+\d+|ayat\s*\(?\d+\)?|huruf\s+[a-z]\b|diktum\s+[a-z]+)/i,
@@ -1162,12 +1177,14 @@ export function selectStratifiedSummaryHits(
       .map((idx) => pool[idx]);
   }
 
+  const totalIndexedChars = sorted.reduce((sum, h) => sum + (h.content || '').length, 0);
   return {
     hits: chosen.map((c) => c.hit),
     meta: {
       document_id: first?.document_id ?? '',
       document_title: first?.title ?? '',
       total_indexed_chunks: sorted.length,
+      total_indexed_chars: totalIndexedChars,
       selected_chunks: chosen.length,
       page_min: pageMin,
       page_max: pageMax,
@@ -1179,6 +1196,7 @@ export function selectStratifiedSummaryHits(
       ),
       is_partial_corpus_extract: isPartialCorpusExtract,
       is_stratified_subset: mergedSections.length > chosen.length,
+      coverage_scope: isPartialCorpusExtract ? 'partial_corpus_extract' : 'full_document',
       ...(chapterOutline.length > 0 ? { chapter_outline: chapterOutline } : {}),
     },
   };
@@ -2041,9 +2059,152 @@ export class HybridSearchService implements OnApplicationBootstrap {
     const isComparisonQuery = /\b(?:banding(?:kan|in)?|bedanya|perbedaan|vs\b|dibanding(?:kan)?)\b/i.test(
       normQuery,
     );
-    const isSingleDocSummary =
+    const isDocRefOrConfirm = isDocumentReferenceOrConfirmationQuery(normQuery);
+    // Universal single-chapter retrieval (e.g. "coba detail bab 1 dulu deh", "jelasin BAB III")
+    // Normalizes Arabic/Roman numerals ("bab 1" -> "BAB I") and fetches all non-TOC sub-sections
+    // of that chapter directly from the active/explicit document so reranker never drops it.
+    const requestedSingleChapter =
+      !isDocRefOrConfirm &&
       !missingRequestedDoc &&
-      hasExplicitDoc &&
+      pasals.size === 0 &&
+      !isComparisonQuery &&
+      !WHOLE_DOC_MULTI_BAB_RE.test(normQuery)
+        ? normalizeChapterIdentifier(normQuery)
+        : null;
+    const chapterTargetDocId =
+      requestedSingleChapter
+        ? fuzzyDocId ?? (!docPattern ? options?.priorDocumentId ?? null : null)
+        : null;
+    if (requestedSingleChapter && (chapterTargetDocId || docPattern)) {
+      const tChapSql = Date.now();
+      const chapDocRes = chapterTargetDocId
+        ? { rows: [{ id: chapterTargetDocId }] }
+        : await this.pool.query<{ id: string }>(
+            `SELECT id FROM documents WHERE status = 'active' AND theme_code = $1 AND title ~* $2
+             ORDER BY COALESCE((regexp_match(title, 'Tahun\\s+(\\d{4})', 'i'))[1]::int, 0) DESC
+             LIMIT 1`,
+            [domain, docPattern],
+          );
+      const resolvedChapDocId = chapDocRes.rows[0]?.id;
+      if (resolvedChapDocId) {
+        const docChunksRes = await this.pool.query<
+          RawRow & { metadata_json?: Record<string, unknown> | null }
+        >(
+          `SELECT
+            c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+            c.page_number, c.legal_path, c.content, c.metadata_json,
+            d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+            1.0::float AS score
+           FROM document_chunks c
+           JOIN documents d ON d.id = c.document_id
+           WHERE d.id = $1 AND d.status = 'active'
+           ORDER BY c.chunk_index ASC`,
+          [resolvedChapDocId],
+        );
+        const chapterRows = docChunksRes.rows.filter((r) => {
+          if (/^\s*Daftar\s+(?:Isi|Tabel|Gambar|Lampiran)\b/i.test(r.legal_path || '')) {
+            return false;
+          }
+          const ch = normalizeChapterIdentifier(
+            extractChapterLabel(r.metadata_json?.km_legal_path, r.legal_path) || r.legal_path,
+          );
+          return ch === requestedSingleChapter;
+        });
+        if (chapterRows.length > 0) {
+          // Group by sub-section legal_path in natural reading order with proportional char budget
+          const aiProfile = loadAppConfig().aiProfile;
+          const totalBudget = aiProfile === 'original' ? 13_500 : 5_400;
+          const secOrder: string[] = [];
+          const secMap = new Map<string, typeof chapterRows>();
+          for (const r of chapterRows) {
+            const k = (r.legal_path || requestedSingleChapter)
+              .replace(/\s*\(hlm\.[^)]+\)\s*$/i, '')
+              .trim();
+            if (!secMap.has(k)) {
+              secMap.set(k, []);
+              secOrder.push(k);
+            }
+            secMap.get(k)!.push(r);
+          }
+          const maxSections = aiProfile === 'original' ? 16 : 10;
+          const cappedOrder = secOrder.slice(0, maxSections);
+          const perSecBudget = Math.max(450, Math.floor(totalBudget / cappedOrder.length));
+          const chapHits: SearchHit[] = cappedOrder.map((k) => {
+            const grp = secMap.get(k)!;
+            const base = grp[0];
+            const pages = grp
+              .map((g) => g.page_number)
+              .filter((p): p is number => typeof p === 'number' && p > 0);
+            const pageSuffix =
+              pages.length > 0
+                ? Math.min(...pages) === Math.max(...pages)
+                  ? ` (hlm. ${Math.min(...pages)})`
+                  : ` (hlm. ${Math.min(...pages)}–${Math.max(...pages)})`
+                : '';
+            const joined = grp.map((g) => (g.content || '').trim()).filter(Boolean).join('\n');
+            let content = joined;
+            if (joined.length > perSecBudget) {
+              const slice = joined.slice(0, perSecBudget);
+              const cut = Math.max(slice.lastIndexOf('. '), slice.lastIndexOf('\n'));
+              content = cut >= Math.floor(perSecBudget * 0.5) ? slice.slice(0, cut + 1).trim() : slice.trim();
+            }
+            return {
+              chunk_id: base.chunk_id,
+              document_id: base.document_id,
+              chunk_index: base.chunk_index,
+              title: base.title,
+              theme_code: base.theme_code,
+              page_number: base.page_number,
+              legal_path: `${k}${pageSuffix}`,
+              chapter_label: requestedSingleChapter,
+              content,
+              source_url: base.source_url,
+              pdf_url: base.pdf_url,
+              portal_label: base.portal_label,
+              pdf_mode: base.pdf_mode,
+              legal_status: base.legal_status,
+              context_role: 'primary',
+              scores: {
+                vector: 1,
+                fts: 0,
+                trgm: 0,
+                pasal_boost: 0,
+                passage_boost: 0,
+                rerank_logit: null,
+                final: 1,
+              },
+            };
+          });
+          return {
+            hits: chapHits,
+            missing_requested_doc: null,
+            focused_document_meta: {
+              mode: 'focused_section',
+              document_id: resolvedChapDocId,
+              document_title: chapterRows[0].title,
+              focus_label: requestedSingleChapter,
+              matched_section_count: chapHits.length,
+              matched_section_titles: cappedOrder,
+            },
+            timings_ms: {
+              embed: embedMs,
+              sql: Date.now() - tChapSql,
+              rerank: 0,
+              total: Date.now() - t0,
+            },
+            candidates_considered: chapterRows.length,
+          };
+        }
+      }
+    }
+    const anaphoricPriorSummaryDocId =
+      !hasExplicitDoc && options?.priorDocumentId && SINGLE_DOC_SUMMARY_RE.test(normQuery)
+        ? options.priorDocumentId
+        : null;
+    const isSingleDocSummary =
+      !isDocRefOrConfirm &&
+      !missingRequestedDoc &&
+      (hasExplicitDoc || Boolean(anaphoricPriorSummaryDocId)) &&
       pasals.size === 0 &&
       !isComparisonQuery &&
       SINGLE_DOC_SUMMARY_RE.test(normQuery) &&
@@ -2051,13 +2212,14 @@ export class HybridSearchService implements OnApplicationBootstrap {
 
     if (isSingleDocSummary) {
       const tSummarySql = Date.now();
+      const directSummaryDocId = fuzzyDocId ?? anaphoricPriorSummaryDocId;
       const targetDocRes = await this.pool.query<{ id: string }>(
-        fuzzyDocId
+        directSummaryDocId
           ? `SELECT id FROM documents WHERE status = 'active' AND theme_code = $1 AND id = $2 LIMIT 1`
           : `SELECT id FROM documents WHERE status = 'active' AND theme_code = $1 AND title ~* $2
              ORDER BY COALESCE((regexp_match(title, 'Tahun\\s+(\\d{4})', 'i'))[1]::int, 0) DESC
              LIMIT 1`,
-        [domain, fuzzyDocId ?? docPattern],
+        [domain, directSummaryDocId ?? docPattern],
       );
       const targetDocId = targetDocRes.rows[0]?.id;
       if (targetDocId) {
@@ -2152,6 +2314,9 @@ export class HybridSearchService implements OnApplicationBootstrap {
           );
           if (otherTopics.length > 0) {
             meta.other_document_topics = otherTopics;
+            if (!meta.is_partial_corpus_extract) {
+              meta.coverage_scope = 'theme_filtered';
+            }
           }
           return {
             hits: summaryHits,
@@ -2865,7 +3030,7 @@ export class HybridSearchService implements OnApplicationBootstrap {
     const protectedChunkIds = new Set<string>();
     if (this.rerankerService.isReady() && toRerank.length > 0) {
       const rerankScores = await this.rerankerService.rerank(
-        query,
+        normQuery,
         toRerank.map((h) => ({
           id: h.chunk_id,
           text: `${h.title}${h.legal_path ? ` (${h.legal_path.replace(/\s{2,}/g, ' ')})` : ''}\n${normalizeOcrForDisplay(h.content)}`,
@@ -3035,12 +3200,99 @@ export class HybridSearchService implements OnApplicationBootstrap {
       return true;
     });
 
+    // Whole-Document Section & Sibling-Collection Retrieval (runs BEFORE Overview Promotion):
+    // When reranked content hits converge on 1 document and the query asks about a specific
+    // sub-section (e.g. "jelasin modul smarthr") or a collection of sibling sub-sections
+    // (e.g. "ada berapa modul...", "jelaskan ke-11 modul", "modul jst"), pull the full section
+    // or all sibling sections proportionally instead of hijacking into a generic BAB I overview.
+    if (
+      !isSingleDocSummary &&
+      !missingRequestedDoc &&
+      pasals.size === 0 &&
+      !isComparisonQuery &&
+      filtered.length >= 1
+    ) {
+      const focusIntent = detectInDocumentFocusIntent(normQuery, filtered);
+      if (focusIntent) {
+        const tFocusSql = Date.now();
+        const focusChunksRes = await this.pool.query<
+          RawRow & { metadata_json?: Record<string, unknown> | null }
+        >(
+          `SELECT
+            c.id AS chunk_id, d.id AS document_id, c.chunk_index, d.title, d.theme_code,
+            c.page_number, c.legal_path, c.content, c.metadata_json,
+            d.source_url, d.pdf_url, d.portal_label, d.pdf_mode, d.legal_status,
+            1.0::float AS score
+           FROM document_chunks c
+           JOIN documents d ON d.id = c.document_id
+           WHERE d.id = $1 AND d.status = 'active'
+           ORDER BY c.chunk_index ASC`,
+          [focusIntent.documentId],
+        );
+        if (focusChunksRes.rows.length > 0) {
+          const allDocHits: SearchHit[] = focusChunksRes.rows.map((r) => ({
+            chunk_id: r.chunk_id,
+            document_id: r.document_id,
+            chunk_index: r.chunk_index,
+            title: r.title,
+            theme_code: r.theme_code,
+            page_number: r.page_number,
+            legal_path: r.legal_path,
+            chapter_label: extractChapterLabel(r.metadata_json?.km_legal_path, r.legal_path),
+            content: r.content,
+            source_url: r.source_url,
+            pdf_url: r.pdf_url,
+            portal_label: r.portal_label,
+            pdf_mode: r.pdf_mode,
+            legal_status: r.legal_status,
+            context_role: 'primary',
+            scores: {
+              vector: 1,
+              fts: 0,
+              trgm: 0,
+              pasal_boost: 0,
+              passage_boost: 0,
+              rerank_logit: null,
+              final: 1,
+            },
+          }));
+          const aiProfile = loadAppConfig().aiProfile;
+          const expanded =
+            focusIntent.mode === 'focused_section'
+              ? selectFocusedSectionHits(allDocHits, focusIntent.anchorLegalPath, aiProfile)
+              : selectSiblingCollectionHits(allDocHits, focusIntent, aiProfile);
+          if (expanded.hits.length > 0) {
+            return {
+              hits: expanded.hits,
+              missing_requested_doc: null,
+              focused_document_meta: {
+                mode: focusIntent.mode,
+                document_id: focusIntent.documentId,
+                document_title: focusIntent.title,
+                focus_label: focusIntent.focusLabel,
+                matched_section_count: expanded.matchedSectionTitles.length,
+                matched_section_titles: expanded.matchedSectionTitles,
+              },
+              timings_ms: {
+                embed: embedMs,
+                sql: sqlMs + (Date.now() - tFocusSql),
+                rerank: rerankMs,
+                total: Date.now() - t0,
+              },
+              candidates_considered: poolCandidates.length,
+            };
+          }
+        }
+      }
+    }
+
     // Iterasi 2: Generic Document-Dominant Overview Promotion.
     // When a broad topical/title query (not a narrow lookup, comparison, or Pasal query)
     // strongly converges on 1 multi-section document, promote to coverage-aware overview
     // while retaining top-2/3 reranker anchors inside the unified profile budget.
     if (
       !isSingleDocSummary &&
+      !isDocRefOrConfirm &&
       !missingRequestedDoc &&
       pasals.size === 0 &&
       !isComparisonQuery &&
