@@ -1213,9 +1213,9 @@ export default function TaxAssistantView() {
                           failed: true,
                           isStreaming: false,
                           statusText: undefined,
-                          content:
-                            m.content ||
-                            (err instanceof ApiRequestLimitError ? err.message : err instanceof TypeError ? "Belum dapat terhubung ke server. Periksa koneksi lalu coba lagi." : errMsg || "Jawaban belum dapat diselesaikan. Coba lagi."),
+                          content: m.content.trim()
+                            ? `${m.content.trim()}\n\n*[Respons belum lengkap — koneksi terputus sebelum selesai. Silakan coba lagi.]*`
+                            : (err instanceof ApiRequestLimitError ? err.message : err instanceof TypeError ? "Belum dapat terhubung ke server. Periksa koneksi lalu coba lagi." : errMsg || "Jawaban belum dapat diselesaikan. Coba lagi."),
                         }
                       : m
                   ),
@@ -1228,7 +1228,19 @@ export default function TaxAssistantView() {
       abortControllersRef.current.delete(targetSessionId);
       setSessions(previous => {
         const next = previous.map(room => room.id === targetSessionId
-        ? {...room, messages: room.messages.map(message => message.id === assistantMsgId ? {...message, content: message.content.trim() ? message.content : controller.signal.aborted ? "Respons dihentikan oleh pengguna." : "Jawaban belum tersedia. Silakan coba lagi.", isStreaming: false, statusText: undefined} : message)} : room);
+        ? {...room, messages: room.messages.map(message => message.id === assistantMsgId ? {
+            ...message,
+            failed: !completed ? true : message.failed,
+            content: message.content.trim()
+              ? (!completed && controller.signal.aborted && !message.content.includes("dihentikan sebelum selesai")
+                  ? `${message.content.trim()}\n\n*[Respons dihentikan sebelum selesai.]*`
+                  : message.content)
+              : controller.signal.aborted
+                ? "Respons dihentikan oleh pengguna."
+                : "Jawaban belum tersedia. Silakan coba lagi.",
+            isStreaming: false,
+            statusText: undefined,
+          } : message)} : room);
         sessionsRef.current = next;
         return next;
       });

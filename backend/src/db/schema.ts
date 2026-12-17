@@ -10,9 +10,12 @@ import {
   index,
 } from 'drizzle-orm/pg-core';
 
+import { loadAppConfig } from '../config/env';
+
 const vectorType = customType<{ data: number[] | null; driverData: string | null }>({
   dataType() {
-    return 'vector(384)';
+    const dim = loadAppConfig().embeddingDim;
+    return `vector(${dim})`;
   },
   toDriver(value: number[] | null): string | null {
     if (!value) return null;

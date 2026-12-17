@@ -4,8 +4,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { Pool } from 'pg';
 import { loadAppConfig } from '../config/env';
+import { getProfileStrategy } from '../config/profile-strategy';
 import { BossService } from '../db/boss.service';
 import { PG_POOL } from '../db/database.module';
+import { InferenceQueueService } from '../inference/inference-queue.service';
 import { AuditLogService } from '../security/audit-log.service';
 import { OnnxEmbeddingService } from '../retrieval/onnx-embedding.service';
 import { OnnxRerankerService } from '../retrieval/onnx-reranker.service';
@@ -18,29 +20,41 @@ export class HealthController {
     private readonly auditLogService: AuditLogService,
     private readonly embeddingService: OnnxEmbeddingService,
     private readonly rerankerService: OnnxRerankerService,
+    private readonly inferenceQueueService: InferenceQueueService,
   ) {}
 
   @Get('health')
   getHealth() {
     const cfg = loadAppConfig();
+    const strategy = getProfileStrategy(cfg.aiProfile);
+    const contextLimit = cfg.aiProfile === 'original' ? 12288 : 8192;
+    const roomBudget = cfg.aiProfile === 'original' ? 8800 : 5600;
+    const sourceReserve = cfg.aiProfile === 'original' ? 4000 : 2400;
     return {
       status: 'ok',
       service: 'jst-v2-backend',
       profile: cfg.aiProfile,
+      embedding_dim: cfg.embeddingDim,
       auth_enabled: cfg.authEnabled,
       share_feature_enabled: cfg.shareFeatureEnabled,
       context_policy: {
-        limit: 8192,
-        roomBudget: 5600,
-        replyReserve: 1024,
-        sourceReserve: 2400,
+        limit: contextLimit,
+        roomBudget,
+        replyReserve: strategy.budget.ragMaxTokens,
+        sourceReserve,
         systemReserve: 1200,
+      },
+      llm_runtime: {
+        engine: 'llama.cpp',
+        default_model: cfg.llmModel,
+        installed_local_models: [cfg.llmModel],
       },
       ollama: {
         engine: 'llama.cpp',
         default_model: cfg.llmModel,
         installed_local_models: [cfg.llmModel],
       },
+      queue: this.inferenceQueueService.getStats(),
       timestamp: new Date().toISOString(),
     };
   }
@@ -75,22 +89,46 @@ export class HealthController {
           (SELECT COUNT(*)::text FROM document_chunks c JOIN documents d ON d.id = c.document_id WHERE d.status = 'active' AND c.embedding IS NOT NULL) AS embedded_chunks
       `);
 
-      checks.onnx_embedding = this.embeddingService.getTelemetry();
-      checks.onnx_reranker = this.rerankerService.getTelemetry();
+      const embTelemetry = this.embeddingService.getTelemetry();
+      const rerankTelemetry = this.rerankerService.getTelemetry();
+      checks.onnx_embedding = embTelemetry;
+      checks.onnx_reranker = rerankTelemetry;
+
+      let llmOnline = false;
+      try {
+        const ac = new AbortController();
+        const t = setTimeout(() => ac.abort(), 1200);
+        const r = await fetch(`${cfg.llmBaseUrl.replace(/\/$/, '')}/models`, { signal: ac.signal });
+        clearTimeout(t);
+        llmOnline = r.ok;
+      } catch {
+        llmOnline = false;
+      }
+      checks.llm = { reachable: llmOnline, engine: 'llama.cpp', model: cfg.llmModel };
+      checks.queue = this.inferenceQueueService.getStats();
 
       const allExtensionsReady =
         extensions.includes('vector') &&
         extensions.includes('pg_trgm') &&
         extensions.includes('pgcrypto');
 
-      const ready = Boolean(
+      const storageReady = Boolean(
         checks.database && allExtensionsReady && checks.pg_boss,
       );
+      const chatReady = Boolean(
+        storageReady &&
+          llmOnline &&
+          Boolean((embTelemetry as { ready?: boolean }).ready ?? true) &&
+          Boolean((rerankTelemetry as { ready?: boolean }).ready ?? true),
+      );
 
-      return res.status(ready ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE).json({
-        status: ready ? 'ready' : 'not_ready',
+      return res.status(storageReady ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE).json({
+        status: storageReady ? 'ready' : 'not_ready',
+        storage_ready: storageReady,
+        chat_ready: chatReady,
         profile: cfg.aiProfile,
         embedding_dim: cfg.embeddingDim,
+        context_limit: cfg.aiProfile === 'original' ? 12288 : 8192,
         checks,
         corpus: {
           active_documents: Number(statsRes.rows[0]?.active_documents || 0),
@@ -160,14 +198,21 @@ export class HealthController {
       chunks,
       services: {
         app: true,
+        postgres: dbOnline,
         qdrant: dbOnline,
+        llama_server: llmOnline,
         ollama: llmOnline,
       },
-      queue: {
-        pending: 0,
-        capacity: 16,
-        active: 0,
-      },
+      queue: (() => {
+        const q = this.inferenceQueueService.getStats();
+        return {
+          active: q.active,
+          queued: q.queued,
+          max_concurrent: q.max_concurrent,
+          pending: q.queued,
+          capacity: q.max_concurrent,
+        };
+      })(),
       traffic: {
         requests: traffic24.requests,
         errors: traffic24.errors,

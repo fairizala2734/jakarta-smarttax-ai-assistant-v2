@@ -14,6 +14,7 @@ export interface AppConfig {
   llmModel: string;
   llmThinking: boolean;
   llmTimeoutMs: number;
+  llmDeepDiveTimeoutMs: number;
   embeddingDim: number;
   embeddingModelDir: string;
   rerankerModelDir: string;
@@ -45,6 +46,9 @@ export function loadAppConfig(): AppConfig {
         ? process.env.LLM_THINKING === 'true'
         : aiProfile === 'original',
     llmTimeoutMs: Number(process.env.LLM_TIMEOUT_MS || 180000),
+    llmDeepDiveTimeoutMs: Number(
+      process.env.LLM_DEEP_DIVE_TIMEOUT_MS || (aiProfile === 'lite' ? 360000 : 240000),
+    ),
     embeddingDim: Number(process.env.EMBEDDING_DIM || defaultDim),
     embeddingModelDir: path.resolve(
       projectRoot,

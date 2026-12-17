@@ -96,7 +96,7 @@ export class DatabaseModule implements OnModuleInit, OnModuleDestroy {
       CREATE INDEX IF NOT EXISTS idx_chunks_content_trgm ON document_chunks USING GIN (content gin_trgm_ops);
       CREATE INDEX IF NOT EXISTS idx_chunks_embedding_hnsw ON document_chunks USING hnsw (embedding vector_cosine_ops);`);
 
-    // Auto-sync pgvector column dimension when switching between Lite (384) and Original (1024)
+    // Guard pgvector column dimension against accidental data loss when switching profiles
     const colTypeRes = await this.pool.query<{ col_type: string }>(
       `SELECT format_type(a.atttypid, a.atttypmod) AS col_type
        FROM pg_attribute a
@@ -106,12 +106,23 @@ export class DatabaseModule implements OnModuleInit, OnModuleDestroy {
     const currentType = (colTypeRes.rows[0]?.col_type || '').toLowerCase();
     const expectedType = `vector(${dim})`;
     if (currentType && currentType !== expectedType) {
+      const embCountRes = await this.pool.query<{ embedded_count: string }>(
+        `SELECT COUNT(*)::text AS embedded_count FROM document_chunks WHERE embedding IS NOT NULL`,
+      );
+      const embeddedCount = Number(embCountRes.rows[0]?.embedded_count || 0);
+      if (embeddedCount > 0) {
+        const msg =
+          `Refusing automatic embedding dimension change (${currentType} -> ${expectedType}) ` +
+          `because ${embeddedCount} active embeddings exist. Align AI_PROFILE/EMBEDDING_DIM ` +
+          `with the database or run a verified migration on a backed-up copy.`;
+        this.logger.error(msg);
+        throw new Error(msg);
+      }
       this.logger.warn(
-        `Embedding column dimension changed (${currentType} -> ${expectedType}); resetting vectors and recreating HNSW index (backfill required).`,
+        `Embedding column dimension changed on empty vector column (${currentType} -> ${expectedType}); updating column type and HNSW index.`,
       );
       await this.pool.query(`
         DROP INDEX IF EXISTS idx_chunks_embedding_hnsw;
-        UPDATE document_chunks SET embedding = NULL;
         ALTER TABLE document_chunks ALTER COLUMN embedding TYPE VECTOR(${dim});
         CREATE INDEX IF NOT EXISTS idx_chunks_embedding_hnsw ON document_chunks USING hnsw (embedding vector_cosine_ops);
       `);

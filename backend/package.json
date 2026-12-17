@@ -23,6 +23,7 @@
     "dotenv": "^16.4.7",
     "drizzle-orm": "^0.41.0",
     "onnxruntime-node": "^1.31.1",
+    "pdf-parse": "^1.1.1",
     "pg": "^8.14.1",
     "pg-boss": "^10.1.5",
     "reflect-metadata": "^0.2.2",

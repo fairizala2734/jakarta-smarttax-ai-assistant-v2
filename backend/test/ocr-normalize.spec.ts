@@ -30,6 +30,20 @@ describe('normalizeOcrForDisplay (safe corpus OCR cleanup)', () => {
     );
   });
 
+  it('fixes Wave 1A PP 35/2023 OCR artifacts (SPPI, ayat (l), (41, double-space Pasal) without touching valid terms', () => {
+    expect(
+      normalizeOcrForDisplay(
+        'Pasal  89 ayat (l) Keberatan atas SPPI dikirim dalam 3 bulan sejak tanggal pengiriman SPPI.\n(41 Wajib Pajak dapat mengajukan keberatan atas SPPI.',
+      ),
+    ).toBe(
+      'Pasal 89 ayat (1) Keberatan atas SPPT dikirim dalam 3 bulan sejak tanggal pengiriman SPPT.\n(4) Wajib Pajak dapat mengajukan keberatan atas SPPT.',
+    );
+    // Negative guard: unrelated non-tax text with SPPI is not blindly altered
+    expect(normalizeOcrForDisplay('SPPI adalah singkatan organisasi non-perpajakan.')).toBe(
+      'SPPI adalah singkatan organisasi non-perpajakan.',
+    );
+  });
+
   it('never alters valid numbers, legal citations, or clean Indonesian text', () => {
     const clean =
       'Pasal 34 ayat (1) Peraturan Daerah Nomor 1 Tahun 2024: Tarif PBB-P2 ditetapkan sebesar 0,5% (nol koma lima persen) dari NJOPKP Rp 1.740.000.000 dengan NJOPTKP Rp 60.000.000, NJKP 40% hunian / 60% selain hunian, dan denda maksimal 24 bulan (Nomor 207 Tahun 2020).';

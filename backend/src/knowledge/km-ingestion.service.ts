@@ -29,6 +29,8 @@ interface KmRecordJson {
   legal_path?: unknown;
   scope_context?: string;
   legal_status?: string;
+  topic_tags?: string[];
+  is_primary_domain?: boolean;
 }
 
 interface CandidateRecord {
@@ -45,6 +47,8 @@ interface CandidateRecord {
   kmLegalPath: unknown;
   scopeContext: string | null;
   legalStatus: string | null;
+  topicTags: string[];
+  isPrimaryDomain: boolean;
 }
 
 export interface IngestionResult {
@@ -277,6 +281,13 @@ export class KmIngestionService {
           kmLegalPath: record.legal_path ?? null,
           scopeContext: record.scope_context ?? null,
           legalStatus: record.legal_status ?? null,
+          topicTags: Array.isArray(record.topic_tags)
+            ? record.topic_tags.filter((t): t is string => typeof t === 'string' && t.length > 0)
+            : [],
+          isPrimaryDomain:
+            typeof record.is_primary_domain === 'boolean'
+              ? record.is_primary_domain
+              : true,
         };
 
         if (!groups.has(documentId)) {
@@ -337,6 +348,13 @@ export class KmIngestionService {
                 kmLegalPath: meta.km_legal_path ?? null,
                 scopeContext: row.scope_context,
                 legalStatus: (meta.legal_status as string) || null,
+                topicTags: Array.isArray(meta.topic_tags)
+                  ? (meta.topic_tags as string[])
+                  : [],
+                isPrimaryDomain:
+                  typeof meta.is_primary_domain === 'boolean'
+                    ? meta.is_primary_domain
+                    : true,
               });
             }
           }
@@ -359,7 +377,10 @@ export class KmIngestionService {
                 nextRecords.push(previous);
                 continue;
               }
-              if (exactSameText && !isNewer) {
+              const sameTopicTags =
+                candidate.topicTags.length === previous.topicTags.length &&
+                candidate.topicTags.every((t, i) => t === previous.topicTags[i]);
+              if (exactSameText && !isNewer && sameTopicTags && candidate.isPrimaryDomain === previous.isPrimaryDomain) {
                 existingRecords++;
                 nextRecords.push(previous);
                 continue;
@@ -445,7 +466,7 @@ export class KmIngestionService {
                 rec.recordId,
                 idx,
                 rec.pageNumber,
-                refMeta.legalPath,
+                refMeta.legalPath ? refMeta.legalPath.replace(/\s{2,}/g, ' ').trim() : null,
                 rec.scopeContext,
                 rec.text,
                 JSON.stringify(rec.evidenceRefs),
@@ -465,6 +486,8 @@ export class KmIngestionService {
                   pdf_mode: refMeta.pdfMode,
                   km_legal_path: rec.kmLegalPath,
                   legal_status: rec.legalStatus,
+                  ...(rec.topicTags.length > 0 ? { topic_tags: rec.topicTags } : {}),
+                  is_primary_domain: rec.isPrimaryDomain,
                 }),
               ],
             );

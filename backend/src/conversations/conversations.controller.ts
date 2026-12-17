@@ -6,6 +6,7 @@ import {
   Headers,
   Param,
   Patch,
+  Post,
 } from '@nestjs/common';
 import {
   ConversationsService,
@@ -52,5 +53,18 @@ export class ConversationsController {
     @Param('id') id: string,
   ) {
     return this.conversationsService.deleteRoom(this.accountId(accountHeader), id);
+  }
+
+  @Post('rooms/:id/continuation')
+  continueRoom(
+    @Headers('x-jst-account-id') accountHeader: string | undefined,
+    @Param('id') id: string,
+    @Body() body: { continue_room?: boolean },
+  ) {
+    return this.conversationsService.continueRoom(
+      this.accountId(accountHeader),
+      id,
+      Boolean(body?.continue_room),
+    );
   }
 }

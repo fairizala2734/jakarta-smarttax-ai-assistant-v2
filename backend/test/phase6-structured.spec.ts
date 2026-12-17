@@ -1,9 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import {
+  buildVerifiedLegalOpening,
+  detectLegalConclusionContradiction,
   extractRegulationKeys,
+  extractVerifiedRelationsFromHits,
   matchLegalRelations,
   matchServicesAndForms,
 } from '../src/retrieval/structured-context.service';
+import { scoreProceduralDeadlineAlignment, SearchHit } from '../src/retrieval/hybrid-search.service';
 
 describe('Fase 6 Structured-Aware RAG (StructuredContextService)', () => {
   it('extracts normalized regulation keys from Indonesian legal citations', () => {
@@ -118,5 +122,87 @@ describe('Fase 6 Structured-Aware RAG (StructuredContextService)', () => {
     const nonProcedural = matchServicesAndForms('Berapa tarif PBB-P2?', services, forms);
     expect(nonProcedural.serviceNotes).toHaveLength(0);
     expect(nonProcedural.formNotes).toHaveLength(0);
+  });
+
+  it('extracts exact lettered repeal relations (huruf k vs l), conditional transitional clauses, and catches contradictions', () => {
+    const repealHit: SearchHit = {
+      chunk_id: 'c-116',
+      document_id: 'd-1',
+      title: 'PERATURAN DAERAH Nomor 1 Tahun 2024 - PAJAK DAERAH DAN RETRIBUSI DAERAH',
+      theme_code: 'PBB-P2',
+      page_number: 51,
+      legal_path: 'Pasal  116',
+      content:
+        'Pada saat Peraturan Daerah ini mulai berlaku:\n' +
+        'k. Peraturan Daerah Nomor 16 Tahun 2011 tentang Pajak Bumi dan Bangunan Perdesaan dan Perkotaan;\n' +
+        'l. Peraturan Daerah Nomor 3 Tahun 2012 tentang Retribusi Daerah;\n' +
+        'dicabut dan dinyatakan tidak berlaku.',
+      source_url: null,
+      pdf_url: null,
+      portal_label: null,
+      pdf_mode: null,
+      legal_status: null,
+      scores: { final: 1, vector: 1, fts: 1, trgm: 0, pasal_boost: 0, passage_boost: 0, rerank_logit: null },
+    };
+
+    const relB1 = extractVerifiedRelationsFromHits(
+      'Apakah Perda DKI Jakarta Nomor 16 Tahun 2011 tentang PBB-P2 masih berlaku?',
+      [repealHit],
+    );
+    expect(relB1).toHaveLength(1);
+    expect(relB1[0].item_letter).toBe('k');
+    expect(relB1[0].source_pasal).toBe('Pasal 116');
+    expect(relB1[0].action).toBe('repealed_full');
+    expect(buildVerifiedLegalOpening(relB1)).toContain('huruf k [1]');
+    expect(
+      detectLegalConclusionContradiction(
+        'Perda DKI Jakarta Nomor 16 Tahun 2011 tidak dicabut dan masih berlaku.',
+        relB1,
+      ),
+    ).toBe(true);
+    expect(
+      detectLegalConclusionContradiction(
+        'Perda DKI Jakarta Nomor 16 Tahun 2011 telah dicabut oleh Pasal 116 huruf k Perda 1/2024.',
+        relB1,
+      ),
+    ).toBe(false);
+
+    // V5: letter-to-regulation misattribution (attributing Perda 3/2012 to huruf k)
+    expect(
+      detectLegalConclusionContradiction(
+        'Dalam Pasal 116 huruf k, Perda 16 Tahun 2011 dan Perda 3 Tahun 2012 dicabut.',
+        relB1,
+      ),
+    ).toBe(true);
+
+    // Conditional transitional clause must NOT be marked repealed_full
+    const transHit: SearchHit = {
+      ...repealHit,
+      chunk_id: 'c-117',
+      legal_path: 'Pasal 117',
+      content:
+        'Peraturan pelaksanaan dari Peraturan Daerah Nomor 16 Tahun 2011 masih tetap berlaku sepanjang tidak bertentangan dengan Peraturan Daerah ini.',
+    };
+    const relTrans = extractVerifiedRelationsFromHits(
+      'Apakah peraturan pelaksanaan Perda 16 Tahun 2011 masih berlaku?',
+      [transHit],
+    );
+    expect(relTrans).toHaveLength(1);
+    expect(relTrans[0].action).toBe('transitional_conditional');
+  });
+
+  it('disambiguates procedural objection filing deadline (3 months) from post-decision payment (1 month)', () => {
+    const filingChunk =
+      'Pasal 89 ayat (3) Keberatan harus diajukan dalam jangka waktu 3 (tiga) bulan sejak tanggal pengiriman SPPI, kecuali apabila Wajib Pajak dapat menunjukkan bahwa jangka waktu tersebut tidak dapat dipenuhi karena keadaan kahar.';
+    const paymentChunk =
+      'Pasal 5 ayat (7) Jumlah pajak yang masih harus dibayar berdasarkan Keputusan Keberatan harus dilunasi paling lama 1 (satu) bulan sejak tanggal penerbitan Keputusan Keberatan.';
+
+    const qFiling = 'Bagaimana cara mengajukan keberatan kalau nilai SPPT PBB-P2 saya keliru? Jelaskan batas waktu dan syaratnya.';
+    expect(scoreProceduralDeadlineAlignment(qFiling, filingChunk, 'PERATURAN PEMERINTAH Nomor 35 Tahun 2023')).toBeGreaterThan(3);
+    expect(scoreProceduralDeadlineAlignment(qFiling, paymentChunk, 'PERATURAN GUBERNUR Nomor 115 Tahun 2017')).toBeLessThan(0);
+
+    const qPayment = 'Berapa lama batas waktu pelunasan pajak setelah terbit keputusan keberatan?';
+    expect(scoreProceduralDeadlineAlignment(qPayment, paymentChunk, 'PERATURAN GUBERNUR Nomor 115 Tahun 2017')).toBeGreaterThan(3);
+    expect(scoreProceduralDeadlineAlignment(qPayment, filingChunk, 'PERATURAN PEMERINTAH Nomor 35 Tahun 2023')).toBeLessThan(0);
   });
 });

@@ -40,20 +40,18 @@ import KnowledgeNeuralMap from "@/components/KnowledgeNeuralMap";
 import type {
   DashboardTelemetryState,
   GoldenAuditItem,
-  LearnReasoningInput,
   RagSourceType,
   TaxDomainCode,
 } from "@/types/audit";
 
 
 
-type StudioSource = RagSourceType | "markdown" | "km_zip";
+type StudioSource = "pdf_regulasi" | "markdown" | "excel_data" | "km_zip";
 
 const STUDIO_TABS: { key: StudioSource; label: string }[] = [
   { key: "pdf_regulasi", label: "PDF" },
   { key: "markdown", label: "Markdown" },
   { key: "excel_data", label: "Excel / CSV" },
-  { key: "user_reasoning", label: "Contoh kasus" },
   { key: "km_zip", label: "Paket KM (ZIP)" },
 ];
 
@@ -70,7 +68,7 @@ function SourceIcon({
   sourceType,
   size = 14,
 }: {
-  sourceType: StudioSource;
+  sourceType: StudioSource | RagSourceType;
   size?: number;
 }) {
   if (sourceType === "km_zip") return <FoldersIcon size={size} weight="bold" />;
@@ -127,10 +125,8 @@ export default function IntelligenceAuditDashboard({
   const [pdfContributor, setPdfContributor] = useState<string>("");
 
   const [excelFile, setExcelFile] = useState<File | null>(null);
-  const [excelDomain, setExcelDomain] = useState<TaxDomainCode>("REKLAME");
+  const [excelDomain, setExcelDomain] = useState<TaxDomainCode>("PBB-P2");
   const [excelContributor, setExcelContributor] = useState<string>("");
-
-  const [reasoningForm, setReasoningForm] = useState<LearnReasoningInput>({ topik_pajak: "JPB", kontributor: "", pertanyaan_kasus: "", alur_penalaran: "", jawaban_final: "" });
 
   const [domainFilter, setDomainFilter] = useState<string>("ALL");
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
@@ -159,7 +155,7 @@ export default function IntelligenceAuditDashboard({
     void fetchTelemetry();
   }, [fetchTelemetry]);
 
-  async function handleRunBenchmark() {
+  async function handleRunBenchmark(mode: "retrieval_only" | "live_llm" = "retrieval_only") {
     if (isEvaluating) return;
     setIsEvaluating(true);
     setStatusBanner(null);
@@ -168,13 +164,13 @@ export default function IntelligenceAuditDashboard({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          trigger_event: "Manual Benchmark Audit Execution",
-          use_live_llm: false,
+          trigger_event: mode === "live_llm" ? "Manual Live LLM Audit Execution" : "Manual Retrieval Audit Execution", mode,
+          use_live_llm: mode === "live_llm",
         }),
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.detail || `HTTP ${resp.status}`);
+        throw new Error(errData.message || errData.detail || `HTTP ${resp.status}`);
       }
       const res = await resp.json();
       setData(res.dashboard);
@@ -217,7 +213,7 @@ export default function IntelligenceAuditDashboard({
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.detail || `HTTP ${resp.status}`);
+        throw new Error(errData.message || errData.detail || `HTTP ${resp.status}`);
       }
       const res = await resp.json();
       setData(res.dashboard);
@@ -257,7 +253,7 @@ export default function IntelligenceAuditDashboard({
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.detail || `HTTP ${resp.status}`);
+        throw new Error(errData.message || errData.detail || `HTTP ${resp.status}`);
       }
       const res = await resp.json();
       setData(res.dashboard);
@@ -273,42 +269,6 @@ export default function IntelligenceAuditDashboard({
       setStatusBanner({
         type: "error",
         text: `Ingesti Excel/CSV gagal: ${msg}`,
-      });
-    } finally {
-      window.dispatchEvent(new Event("jst-source-uploaded"));
-      setIsIngesting(false);
-      window.dispatchEvent(new Event("jst-ingestion-end"));
-    }
-  }
-
-  async function handleReasoningSubmit(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (isIngesting || sourceProcessing) return;
-    window.dispatchEvent(new CustomEvent("jst-ingestion-start"));
-    setIsIngesting(true);
-    setStatusBanner(null);
-    try {
-      const resp = await apiFetch(`/api/rag/learn-reasoning`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(reasoningForm),
-      });
-      if (!resp.ok) {
-        const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.detail || `HTTP ${resp.status}`);
-      }
-      const res = await resp.json();
-      setData(res.dashboard);
-      window.dispatchEvent(new Event("jst-source-uploaded"));
-      setStatusBanner({
-        type: "success",
-        text: `Kasus rujukan ${res.ingestion.domain} aktif dan siap menjadi rujukan chatbot.`,
-      });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setStatusBanner({
-        type: "error",
-        text: `Injeksi penalaran gagal: ${msg}`,
       });
     } finally {
       window.dispatchEvent(new Event("jst-source-uploaded"));
@@ -401,12 +361,12 @@ export default function IntelligenceAuditDashboard({
       <nav id="jst-dashboard-nav" aria-label="Navigasi dashboard">{([
         ["overview", "Ringkasan", SquaresFourIcon], ["sources", "Dokumen", FoldersIcon], ["evaluation", "Data & evaluasi", ShieldCheckIcon], ["health", "Kesehatan sistem", DatabaseIcon], ["logs", "Log sistem", ClockCounterClockwiseIcon], ["system", "Pengaturan", SlidersHorizontalIcon],
       ] as const).map(([key, label, Icon]) => <button key={key} onClick={() => {setPage(key);setNavOpen(false);}} aria-current={page === key ? "page" : undefined}><Icon size={19} weight={page === key ? "fill" : "regular"} /><span>{label}</span>{key === "sources" && <small>{vs?.total_documents ?? "—"}</small>}</button>)}</nav>
-      <div className="jst-sidebar-bottom"><div className="jst-model-status"><i className={hw?.ollama_online ? "is-online" : ""} /><div>{hw?.primary_llm || "Model lokal"}<small>{!data ? "Status belum tersedia" : hw?.ollama_online ? "Ollama terhubung" : "Ollama tidak terhubung"}</small></div></div>{onBackToChat && <button className="jst-chat-link" onClick={onBackToChat}><ArrowLeftIcon size={16} /> Buka ruang chat <ArrowUpRightIcon size={16} /></button>}</div>
+      <div className="jst-sidebar-bottom"><div className="jst-model-status"><i className={hw?.ollama_online ? "is-online" : ""} /><div>{hw?.primary_llm || "Model lokal"}<small>{!data ? "Status belum tersedia" : hw?.ollama_online ? "llama.cpp terhubung" : "llama.cpp tidak terhubung"}</small></div></div>{onBackToChat && <button className="jst-chat-link" onClick={onBackToChat}><ArrowLeftIcon size={16} /> Buka ruang chat <ArrowUpRightIcon size={16} /></button>}</div>
     </aside>
     <div className="jst-content-scroll" key={page}>
       <div className="jst-topbar"><span>Jakarta SmartTax <span className="jst-breadcrumb-separator">/</span> <strong>{titles[page]}</strong></span><div className="jst-topbar-actions">{onBackToChat && <button className="jst-mobile-chat" onClick={onBackToChat} aria-label="Buka ruang chat"><ArrowUpRightIcon size={16} /><span>Chat</span></button>}<button className="jst-theme-button" onClick={() => setSurfaceTheme(theme => theme === "light" ? "dark" : "light")} aria-label={surfaceTheme === "light" ? "Aktifkan mode gelap" : "Aktifkan mode terang"}>{surfaceTheme === "light" ? <MoonIcon size={17} /> : <SunIcon size={17} />}</button></div></div>
       <main id="jst-main" className="jst-main" tabIndex={-1}>
-        <header className="jst-page-header"><div><h1 tabIndex={-1}>{titles[page]}</h1><p>{descriptions[page]}</p></div>{(page === "evaluation" || page === "history") && <button className="jst-button jst-button-primary" disabled={busy} title={data?.evaluation_readiness?.reason} onClick={handleRunBenchmark}>{isEvaluating ? <ArrowsClockwiseIcon size={17} className="jst-spin" /> : <PlayIcon size={17} weight="fill" />}{isEvaluating ? "Mengevaluasi…" : "Jalankan evaluasi"}</button>}</header>
+        <header className="jst-page-header"><div><h1 tabIndex={-1}>{titles[page]}</h1><p>{descriptions[page]}</p></div>{(page === "evaluation" || page === "history") && <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><button className="jst-button" disabled={busy || !data?.evaluation_readiness?.ready} title="Uji pencarian sumber saja (non-LLM)" onClick={() => handleRunBenchmark("retrieval_only")}>{isEvaluating ? <ArrowsClockwiseIcon size={17} className="jst-spin" /> : <PlayIcon size={17} weight="fill" />}Uji Retrieval</button><button className="jst-button jst-button-primary" disabled={busy || !hw?.ollama_online} title={hw?.ollama_online ? "Uji jawaban langsung dengan model aktif" : "llama-server belum terhubung"} onClick={() => handleRunBenchmark("live_llm")}>{isEvaluating ? <ArrowsClockwiseIcon size={17} className="jst-spin" /> : <PlayIcon size={17} weight="fill" />}{isEvaluating ? "Mengevaluasi…" : "Uji Live LLM"}</button></div>}</header>
         <SourceProcessingNotice active={isIngesting} onBusyChange={setSourceProcessing} />
         {statusBanner && <div className={`jst-notice ${statusBanner.type === "error" ? "is-error" : ""}`} role={statusBanner.type === "error" ? "alert" : "status"}><span>{statusBanner.type === "error" ? <WarningIcon size={18} /> : <CheckCircleIcon size={18} />}{statusBanner.text}</span><button onClick={() => setStatusBanner(null)} aria-label="Tutup pemberitahuan"><XCircleIcon size={19} /></button></div>}
         {loading && !data && <div className="jst-loading" role="status">Memuat sumber dan hasil evaluasi…</div>}
@@ -422,11 +382,11 @@ export default function IntelligenceAuditDashboard({
           <SourceReviewPanel onReviewed={() => { void fetchTelemetry(); }} />
           <details className="jst-section jst-add-source"><summary>Tambah sumber data</summary><div className="jst-source-single"><section className="jst-section jst-source-editor"><div className="jst-source-tabs" role="tablist" aria-label="Jenis sumber">{STUDIO_TABS.map(({ key, label }) => <button key={key} role="tab" aria-selected={activeStudioTab === key} aria-controls="jst-source-panel" id={`jst-tab-${key}`} tabIndex={activeStudioTab === key ? 0 : -1} onKeyDown={e => { if (["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) { e.preventDefault(); const keys = STUDIO_TABS.map(tab => tab.key); const next = e.key === "Home" ? 0 : e.key === "End" ? keys.length-1 : (keys.indexOf(key) + (e.key === "ArrowRight" ? 1 : keys.length-1)) % keys.length; chooseSourceTab(keys[next]); document.getElementById(`jst-tab-${keys[next]}`)?.focus(); } }} onClick={() => chooseSourceTab(key)}><SourceIcon sourceType={key} size={17} />{label}</button>)}</div>
             <div id="jst-source-panel" role="tabpanel" aria-labelledby={`jst-tab-${activeStudioTab}`}>
-            {activeStudioTab === "km_zip" ? <KmUploadPanel onIndexed={() => { void fetchTelemetry(); }} /> : activeStudioTab === "markdown" ? <MarkdownImport blocked={sourceProcessing} onImported={() => { void fetchTelemetry(); }} /> : activeStudioTab !== "user_reasoning" ? <form onSubmit={activeStudioTab === "pdf_regulasi" ? handlePdfSubmit : handleExcelSubmit} className="jst-form" key={activeStudioTab}>
+            {activeStudioTab === "km_zip" ? <KmUploadPanel onIndexed={() => { void fetchTelemetry(); }} /> : activeStudioTab === "markdown" ? <MarkdownImport blocked={sourceProcessing} onImported={() => { void fetchTelemetry(); }} /> : <form onSubmit={activeStudioTab === "pdf_regulasi" ? handlePdfSubmit : handleExcelSubmit} className="jst-form" key={activeStudioTab}>
               <div className="jst-form-row"><label htmlFor="source-domain">Kategori pajak<select id="source-domain" value={activeStudioTab === "pdf_regulasi" ? pdfDomain : excelDomain} onChange={e => activeStudioTab === "pdf_regulasi" ? setPdfDomain(e.target.value as TaxDomainCode) : setExcelDomain(e.target.value as TaxDomainCode)}>{TAX_DOMAINS.map(domain => <option key={domain}>{domain}</option>)}</select></label><label htmlFor="source-contributor">Kontributor / unit kerja<input required id="source-contributor" value={activeStudioTab === "pdf_regulasi" ? pdfContributor : excelContributor} onChange={e => activeStudioTab === "pdf_regulasi" ? setPdfContributor(e.target.value) : setExcelContributor(e.target.value)} /></label></div>
-              <label className="jst-upload-field" htmlFor="source-file"><strong>{activeStudioTab === "pdf_regulasi" ? "Pilih dokumen PDF" : "Pilih tabel data pajak"}</strong><span>{activeStudioTab === "pdf_regulasi" ? "PDF · Maksimal 20 MB" : "XLSX / XLS / CSV · Maksimal 20 MB"}</span><input required id="source-file" type="file" accept={activeStudioTab === "pdf_regulasi" ? ".pdf" : ".xlsx,.xls,.csv"} onChange={e => activeStudioTab === "pdf_regulasi" ? setPdfFile(e.target.files?.[0] ?? null) : setExcelFile(e.target.files?.[0] ?? null)} /></label>
-              <p className="jst-note">File asli disimpan. Sumber langsung aktif setelah lolos pemeriksaan teknis dan berhasil diindeks.</p><div className="jst-form-actions"><button className="jst-button jst-button-primary" disabled={busy || !(activeStudioTab === "pdf_regulasi" ? pdfFile : excelFile)} type="submit"><PlusIcon size={17} />{isIngesting ? "Memproses sumber…" : "Unggah dan proses"}</button></div>
-            </form> : <form className="jst-form jst-case-form" onSubmit={handleReasoningSubmit}><div className="jst-form-row"><label htmlFor="case-domain">Kategori pajak<select id="case-domain" value={reasoningForm.topik_pajak} onChange={e => setReasoningForm(form => ({...form,topik_pajak:e.target.value as TaxDomainCode}))}>{TAX_DOMAINS.map(domain => <option key={domain}>{domain}</option>)}</select></label><label htmlFor="case-contributor">Kontributor / unit kerja<input required id="case-contributor" value={reasoningForm.kontributor} onChange={e => setReasoningForm(form => ({...form,kontributor:e.target.value}))} /></label></div>{([ ["pertanyaan_kasus", "Pertanyaan kasus"], ["alur_penalaran", "Penjelasan & dasar rujukan"], ["jawaban_final", "Jawaban yang diharapkan"] ] as const).map(([key,label]) => <label key={key} htmlFor={`case-${key}`}>{label}<textarea id={`case-${key}`} required rows={key === "alur_penalaran" ? 5 : 3} value={reasoningForm[key]} onChange={e => setReasoningForm(form => ({...form,[key]:e.target.value}))} /></label>)}<p className="jst-note">Contoh kasus langsung diindeks sebagai rujukan chatbot. Proses ini belum mengubah bobot model.</p><button className="jst-button jst-button-primary" disabled={busy} type="submit"><PlusIcon size={17} />{isIngesting ? "Menyimpan…" : "Unggah dan proses"}</button></form>}
+              <label className="jst-upload-field" htmlFor="source-file"><strong>{activeStudioTab === "pdf_regulasi" ? "Pilih dokumen PDF" : "Pilih tabel data pajak"}</strong><span>{activeStudioTab === "pdf_regulasi" ? "PDF · Maksimal 25 MB" : "XLSX / CSV · Maksimal 25 MB"}</span><input required id="source-file" type="file" accept={activeStudioTab === "pdf_regulasi" ? ".pdf" : ".xlsx,.csv"} onChange={e => activeStudioTab === "pdf_regulasi" ? setPdfFile(e.target.files?.[0] ?? null) : setExcelFile(e.target.files?.[0] ?? null)} /></label>
+              <p className="jst-note">File asli disimpan. Sumber dipecah per struktur bab/pasal/sheet dengan metadata hierarki setara paket KM dan langsung aktif setelah diindeks.</p><div className="jst-form-actions"><button className="jst-button jst-button-primary" disabled={busy || !(activeStudioTab === "pdf_regulasi" ? pdfFile : excelFile)} type="submit"><PlusIcon size={17} />{isIngesting ? "Memproses sumber…" : "Unggah dan proses"}</button></div>
+            </form>}
             </div>
           </section></div>
           </details>

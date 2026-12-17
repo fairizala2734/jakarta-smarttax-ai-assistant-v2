@@ -12,6 +12,13 @@ export interface StreamChunk {
   content: string;
 }
 
+export interface StreamCompletionResult {
+  model: string;
+  totalMs: number;
+  finishReason: string | null;
+  completionTokens: number | null;
+}
+
 @Injectable()
 export class LlmClientService {
   private readonly logger = new Logger(LlmClientService.name);
@@ -61,14 +68,23 @@ export class LlmClientService {
   async *streamChatCompletion(
     messages: ChatMessage[],
     signal?: AbortSignal,
-    options?: { temperature?: number; maxTokens?: number; disableThinking?: boolean },
-  ): AsyncGenerator<StreamChunk, { model: string; totalMs: number }, void> {
+    options?: {
+      temperature?: number;
+      maxTokens?: number;
+      disableThinking?: boolean;
+      timeoutMs?: number;
+    },
+  ): AsyncGenerator<StreamChunk, StreamCompletionResult, void> {
     const cfg = loadAppConfig();
     const start = Date.now();
     const url = `${cfg.llmBaseUrl.replace(/\/+$/, '')}/chat/completions`;
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), cfg.llmTimeoutMs);
+    const effectiveTimeoutMs =
+      typeof options?.timeoutMs === 'number' && options.timeoutMs > 0
+        ? options.timeoutMs
+        : cfg.llmTimeoutMs;
+    const timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs);
     if (signal) {
       signal.addEventListener('abort', () => controller.abort(), { once: true });
     }
@@ -109,6 +125,8 @@ export class LlmClientService {
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let insideThink = false;
+      let finishReason: string | null = null;
+      let completionTokens: number | null = null;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -127,14 +145,25 @@ export class LlmClientService {
           try {
             const parsed = JSON.parse(payload) as {
               choices?: Array<{
+                finish_reason?: string | null;
                 delta?: {
                   content?: string;
                   reasoning_content?: string;
                   reasoning?: string;
                 };
               }>;
+              usage?: {
+                completion_tokens?: number;
+              };
             };
-            const delta = parsed.choices?.[0]?.delta;
+            if (typeof parsed.usage?.completion_tokens === 'number') {
+              completionTokens = parsed.usage.completion_tokens;
+            }
+            const choice = parsed.choices?.[0];
+            if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+              finishReason = choice.finish_reason;
+            }
+            const delta = choice?.delta;
             if (!delta) continue;
 
             const reasoning = delta.reasoning_content || delta.reasoning;
@@ -165,7 +194,12 @@ export class LlmClientService {
         }
       }
 
-      return { model: cfg.llmModel, totalMs: Date.now() - start };
+      return {
+        model: cfg.llmModel,
+        totalMs: Date.now() - start,
+        finishReason,
+        completionTokens,
+      };
     } catch (err) {
       this.logger.error(
         `LLM stream failed (${url}): ${err instanceof Error ? err.message : String(err)}`,

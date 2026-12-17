@@ -48,6 +48,7 @@ const TAX_QUERY_ALIASES: Array<[RegExp, string]> = [
     /\b(?:keberatan(?:\s+(?:sppt|pbb|pajak))?|ngajuin\s+keberatan|ajukan\s+keberatan)\b/i,
     'tata cara pengajuan dan penyelesaian keberatan pajak daerah DKI Jakarta Pergub 115 tahun 2017',
   ],
+  [/\bjst\b/i, 'Jakarta SmartTax'],
 ];
 
 export function taxQueryExpansions(query: string): string[] {
@@ -83,6 +84,7 @@ export function normalizeLegalQuery(input: string): string {
   let text = input
     .replace(/\btarip\b/gi, 'tarif')
     .replace(/\bjkt\b/gi, 'jakarta')
+    .replace(/\bjst\b/gi, 'Jakarta SmartTax')
     .replace(/\bbrp\b/gi, 'berapa')
     .replace(/\bitungin\b/gi, 'hitung')
     .replace(/\b(?:dapet|dpt)\b/gi, 'dapat')

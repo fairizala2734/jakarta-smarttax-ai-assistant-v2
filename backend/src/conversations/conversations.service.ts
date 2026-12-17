@@ -221,15 +221,69 @@ export class ConversationsService implements OnModuleInit {
     });
   }
 
+  private isValidUuid(id: string): boolean {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+  }
+
+  /**
+   * Implements `POST /api/history/rooms/:id/continuation`:
+   * - `continue_room: false`: lightweight checkpoint without switching rooms.
+   * - `continue_room: true`: creates a new room with a concise handoff message when context is full.
+   */
+  async continueRoom(accountId: string, parentRoomId: string, continueRoomFlag: boolean) {
+    await this.ensureAccount(accountId);
+    const full = await this.getHistory(accountId, true);
+    const parent = full.sessions.find((s) => s.id === parentRoomId);
+    if (!parent || !continueRoomFlag) {
+      return { ok: true, room_id: parentRoomId };
+    }
+
+    const newRoomId = `session-${Date.now()}`;
+    const content = `Melanjutkan percakapan dari **"${parent.title || 'Percakapan Sebelumnya'}"**. Silakan tuliskan pertanyaan lanjutan Anda.`;
+    const handoffMessage = {
+      id: `handoff-${Date.now()}`,
+      role: 'assistant',
+      content,
+      followUps: [],
+      timestamp: Date.now(),
+    };
+    const newSession: HistorySessionDto = {
+      id: newRoomId,
+      title: parent.title || 'Lanjutan Percakapan',
+      theme: parent.theme || 'PBB-P2',
+      pinned: false,
+      saved: false,
+      updatedAt: Date.now(),
+      messageCount: 1,
+      preview: content.slice(0, 120),
+      messagesLoaded: true,
+      messages: [handoffMessage],
+    };
+
+    const nextSessions = [newSession, ...full.sessions];
+    const patched = await this.patchHistory(accountId, {
+      revision: full.revision,
+      activeSessionId: newRoomId,
+      sessions: nextSessions,
+    });
+
+    return {
+      room_id: newRoomId,
+      history: {
+        revision: patched.revision,
+        activeSessionId: newRoomId,
+        sessions: nextSessions,
+      },
+    };
+  }
+
   private async updateRoomMemory(
     roomId: string,
     userMessage: string,
     assistantMessage: string,
   ): Promise<void> {
     // Only persist to room_memories if roomId is a valid UUID
-    const isUuid =
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(roomId);
-    if (!isUuid) return;
+    if (!this.isValidUuid(roomId)) return;
 
     const summary = `Tanya: ${userMessage.slice(0, 180)} | Jawab: ${assistantMessage.slice(0, 260)}`;
     await this.pool.query(
@@ -240,7 +294,10 @@ export class ConversationsService implements OnModuleInit {
       `INSERT INTO room_memories (conversation_id, summary_text, facts_json, updated_at)
        VALUES ($1, $2, $3::jsonb, NOW())
        ON CONFLICT (conversation_id)
-       DO UPDATE SET summary_text = EXCLUDED.summary_text, facts_json = EXCLUDED.facts_json, updated_at = NOW()`,
+       DO UPDATE SET
+         summary_text = EXCLUDED.summary_text,
+         facts_json = COALESCE(room_memories.facts_json, '{}'::jsonb) || EXCLUDED.facts_json,
+         updated_at = NOW()`,
       [roomId, summary, JSON.stringify({ updated_at: new Date().toISOString() })],
     );
   }
