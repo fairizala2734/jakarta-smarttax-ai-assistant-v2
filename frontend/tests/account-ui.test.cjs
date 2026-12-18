@@ -983,3 +983,183 @@ test('Cleanup AC2 / AC3: pruned CSS selectors have zero literal or dynamic refer
     assert.ok(dashboardCss.includes(cls), `Dynamic dashboard.css selector "${cls}" must be preserved`);
   }
 });
+
+test('Activation input → terms → retry → login, reset uses separate endpoint and one submission', async () => {
+  let draft = null;
+  let ok = false;
+  const requests = [], routes = [];
+  const shell = { useAuthShell: () => ({
+    registrationDraft: draft, setRegistrationDraft: d => { draft = d; },
+    clearRegistrationDraft: () => { draft = null; }, setAuthNotice() {}, effectiveTheme: 'light',
+  }) };
+  const mount = path => {
+    const h = createComponentHarness();
+    const component = loadFrontendModule(path, {
+      react: h.reactMock, '@/components/AuthProvider': shell, './AuthProvider': shell,
+      'next/navigation': { useRouter: () => ({ push: url => routes.push(url) }) },
+      '@/lib/api': { apiFetch: async (url, init) => {
+        requests.push([url, JSON.parse(init.body)]);
+        return { ok, json: async () => ({ message: 'response' }) };
+      } },
+    }).default;
+    return () => h.render(component, { pageMode: 'login' });
+  };
+  const form = () => mount('components/LocalAuthForm.tsx');
+  const byId = (tree, id) => findElements(tree, e => e.props?.id === id)[0];
+  const fill = (render, prefix) => {
+    for (const field of ['token', 'pw', 'pw2']) {
+      byId(render(), 'jst-' + prefix + '-' + field).props.onChange({
+        target: { value: field === 'token' ? '  fixture  ' : 'example-password' },
+      });
+    }
+    return findElements(render(), e => e.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+  };
+  const open = (render, text) => findElements(render(), e => e.type === 'button' && e.props.children === text)[0].props.onClick();
+  const first = form();
+  open(first, 'Aktivasi akun buatan Admin');
+  await fill(first, 'act');
+  assert.equal(routes.at(-1), '/ketentuan-privasi');
+  assert.equal(draft.actionToken, 'fixture');
+  const terms = mount('app/ketentuan-privasi/page.tsx');
+  const accept = terms().props.onConfirmAccept;
+  await Promise.all([accept(), accept()]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][0], '/api/auth/activate');
+  assert.equal(requests[0][1].terms_accepted, true);
+  assert.equal(requests[0][1].token, 'fixture');
+  terms().props.onBack();
+  assert.equal(byId(form()(), 'jst-act-token').props.value, 'fixture');
+  ok = true;
+  await terms().props.onConfirmAccept();
+  assert.equal(draft, null);
+  const reset = form();
+  open(reset, 'Lupa kata sandi?');
+  await Promise.all([fill(reset, 'rst'), fill(reset, 'rst')]);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2][0], '/api/auth/reset-password');
+  assert.equal(requests[2][1].token, 'fixture');
+  assert.ok(routes.every(url => !url.includes('fixture')));
+});
+
+test('Admin actions match effective state, including legacy active without password', async () => {
+  const h = createComponentHarness();
+  const states = ['awaiting_activation', 'awaiting_approval', 'active', 'disabled', 'rejected', 'ambiguous'];
+  const users = states.map((account_state, i) => ({ id: String(i), account_state, status: 'active', role: 'user' }));
+  const posts = [];
+  const panel = loadFrontendModule('components/UserManagement.tsx', {
+    react: h.reactMock,
+    '@/lib/api': { apiFetch: async (url, init) => {
+      if (init?.method === 'POST') posts.push(url);
+      return { ok: true, json: async () => ({ users, invitations: [], items: [] }) };
+    } },
+  }).default;
+  h.render(panel);
+  h.flushEffects();
+  await new Promise(resolve => setImmediate(resolve));
+  const rows = findElements(h.render(panel), e => e.type === 'tr').slice(1);
+  assert.equal(rows.length, states.length);
+  const actions = rows.map(row => findElements(row, e => e.type === 'button').map(b => b.props.children).flat().join(''));
+  assert.equal(actions[0], 'Terbitkan Ulang Token AktivasiHapus');
+  assert.equal(actions[1], 'SetujuiTolakHapus');
+  assert.equal(actions[2], 'Ubah ke AdminReset PasswordCabut SesiNonaktifkan');
+  const revoke = findElements(rows[2], e => e.type === 'button' && e.props.children === 'Cabut Sesi')[0];
+  revoke.props.onClick();
+  revoke.props.onClick();
+  assert.deepEqual(posts, ['/api/admin/users/2/revoke-sessions']);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(renderToStaticMarkup(h.render(panel)), /Semua sesi pengguna dicabut/);
+  assert.equal(actions[3], 'Aktifkan KembaliHapus');
+  assert.equal(actions[4], 'Hapus');
+  assert.equal(actions[5], '');
+});
+
+async function mountAdminTrash(failure) {
+  const panel = createComponentHarness();
+  const child = createComponentHarness();
+  const trashModule = loadFrontendModule('components/AccountTrash.tsx', { react: child.reactMock });
+  const user = { id: 'target', username: 'demo', account_state: 'awaiting_activation', role: 'user' };
+  const row = { ...user, previous_account_state: user.account_state, trash_cycle_id: 'cycle',
+    trashed_at: '2026-01-01T00:00:00Z', trash_purge_after: '2026-01-31T00:00:00Z',
+    remaining_ms: 2000, conversation_count: 4 };
+  const posts = [];
+  const loads = [];
+  let removed = false;
+  const apiFetch = async (path, init) => {
+    if (init?.method === 'POST') {
+      posts.push([path, init.body && JSON.parse(init.body)]);
+      removed = path === '/api/admin/users/target/trash';
+      return { ok: true, json: async () => ({ requires_new_activation_token: !removed }) };
+    }
+    loads.push(path);
+    if (path === '/api/admin/trash') {
+      if (failure === 'offline') throw Error('offline');
+      if (failure === 503) return { ok: false, status: 503 };
+      return { ok: true, json: async () => ({ items: removed ? [row] : [] }) };
+    }
+    return { ok: true, json: async () => ({ users: removed ? [] : [user], invitations: [] }) };
+  };
+  const component = loadFrontendModule('components/UserManagement.tsx', {
+    react: panel.reactMock, './AccountTrash': trashModule, '@/lib/api': { apiFetch },
+  }).default;
+  const render = () => panel.render(component);
+  const renderTrash = () => {
+    const [element] = findElements(render(), e => e.type === trashModule.default);
+    return child.render(element.type, element.props);
+  };
+  const button = (label, tree = render()) => findElements(tree, e =>
+    e.type === 'button' && React.Children.toArray(e.props.children).join('') === label)[0].props;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  render();
+  panel.flushEffects();
+  await settle();
+  return { render, renderTrash, posts, loads, button, settle, child };
+}
+
+for (const failure of [503, 'offline']) {
+  test('UserManagement keeps user list and disables Trash when unavailable: ' + failure, async () => {
+    const { button, render, posts } = await mountAdminTrash(failure);
+    assert.equal(button('Hapus').disabled, true);
+    button('Trash (–)').onClick();
+    assert.match(renderToStaticMarkup(render()), /Trash belum tersedia.*0014/);
+    button('Pengguna').onClick();
+    assert.equal(button('Hapus').disabled, true);
+    assert.deepEqual(posts, []);
+  });
+}
+
+test('UserManagement confirms one move, reloads Trash, restores with cycle and explains reactivation', async t => {
+  const original = globalThis.window;
+  t.after(() => {
+    if (original === undefined) delete globalThis.window;
+    else globalThis.window = original;
+  });
+  const prompts = [];
+  let allow = false;
+  globalThis.window = { confirm(message) { prompts.push(message); return allow; } };
+  const { render, renderTrash, button, settle, posts, loads } = await mountAdminTrash();
+  assert.equal(button('Hapus').disabled, false);
+  button('Hapus').onClick();
+  assert.match(prompts[0], /@demo.*Sesi dan token dicabut.*30 hari/);
+  assert.deepEqual(posts, []);
+  allow = true;
+  button('Hapus').onClick();
+  assert.equal(button('Hapus').disabled, true);
+  await settle();
+  assert.deepEqual(posts, [['/api/admin/users/target/trash', undefined]]);
+  assert.match(renderToStaticMarkup(render()), /Akun dipindahkan ke Trash/);
+  button('Trash (1)').onClick();
+  assert.equal(button('Trash (1)')['aria-pressed'], true);
+  const trash = renderTrash();
+  const html = renderToStaticMarkup(trash);
+  for (const label of ['Menunggu Aktivasi', '30 × 24 jam', 'Batas pemulihan', 'WIB', '4 percakapan'])
+    assert.ok(html.includes(label));
+  assert.equal(button('Pulihkan', trash).disabled, false);
+  button('Pulihkan', trash).onClick();
+  await settle();
+  assert.deepEqual(posts[1], ['/api/admin/trash/target/restore', { cycle: 'cycle' }]);
+  assert.equal(loads.filter(url => url === '/api/admin/trash').length, 3);
+  assert.match(renderToStaticMarkup(render()), /Akun dipulihkan.*menunggu aktivasi.*terbitkan token baru/);
+  assert.match(renderToStaticMarkup(renderTrash()), /Trash kosong/);
+  button('Pengguna').onClick();
+  assert.equal(button('Terbitkan Ulang Token Aktivasi').disabled, false);
+});

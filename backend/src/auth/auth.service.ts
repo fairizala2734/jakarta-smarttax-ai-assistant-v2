@@ -44,6 +44,14 @@ import {
 
 export const PRIVACY_POLICY_VERSION = '1.1';
 
+export type AdminAccountState =
+  | 'awaiting_activation'
+  | 'awaiting_approval'
+  | 'active'
+  | 'disabled'
+  | 'rejected'
+  | 'ambiguous';
+
 export interface PublicUserDto {
   id: string;
   username: string;
@@ -55,6 +63,11 @@ export interface PublicUserDto {
   status: UserRecord['status'];
   local?: boolean;
   created_at?: string;
+}
+
+export interface AdminUserListItemDto extends PublicUserDto {
+  account_state: AdminAccountState;
+  has_password: boolean;
 }
 
 export interface SessionInfoDto {
@@ -164,12 +177,42 @@ function toPublicUserDto(user: UserRecord): PublicUserDto {
   };
 }
 
+export function classifyAdminAccountState(
+  user: UserRecord,
+  hasActivationEvidence: boolean,
+): AdminAccountState {
+  if (user.trashed_at) return 'ambiguous';
+  const hasPassword = Boolean(user.password_hash);
+  if ((user.status === 'pending' || user.status === 'active') && !hasPassword) {
+    return hasActivationEvidence ? 'awaiting_activation' : 'ambiguous';
+  }
+  if (user.status === 'pending' && hasPassword) return hasActivationEvidence ? 'ambiguous' : 'awaiting_approval';
+  if (user.status === 'active' && hasPassword) return 'active';
+  if (user.status === 'disabled') return 'disabled';
+  if (user.status === 'rejected') return 'rejected';
+  return 'ambiguous';
+}
+
+function toAdminUserListItemDto(
+  user: UserRecord,
+  hasActivationEvidence: boolean,
+): AdminUserListItemDto {
+  return {
+    ...toPublicUserDto(user),
+    account_state: classifyAdminAccountState(user, hasActivationEvidence),
+    has_password: Boolean(user.password_hash),
+  };
+}
+
 @Injectable()
 export class AuthService {
   private readonly loginAttempts = new Map<string, LoginAttemptBucket>();
   private readonly registrationSuccessByIp = new Map<string, number[]>();
+  private readonly reissueAttemptsByKey = new Map<string, number[]>();
   private static readonly MAX_REGISTRATIONS_PER_IP_WINDOW = 30;
   private static readonly REGISTRATION_WINDOW_MS = 15 * 60_000;
+  private static readonly MAX_REISSUE_PER_WINDOW = 10;
+  private static readonly REISSUE_WINDOW_MS = 15 * 60_000;
 
   constructor(
     @Inject(AUTH_REPOSITORY) private readonly repo: AuthRepositoryPort,
@@ -261,6 +304,31 @@ export class AuthService {
     }
   }
 
+  private checkReissueRateLimit(key: string): void {
+    const now = Date.now();
+    const cutoff = now - AuthService.REISSUE_WINDOW_MS;
+    const recent = (this.reissueAttemptsByKey.get(key) || []).filter((ts) => ts > cutoff);
+    if (recent.length >= AuthService.MAX_REISSUE_PER_WINDOW) {
+      const oldestTs = recent[0] ?? now;
+      const retrySec = Math.max(1, Math.ceil((oldestTs + AuthService.REISSUE_WINDOW_MS - now) / 1000));
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          code: 'reissue_rate_limited',
+          message: `Batas penerbitan ulang token aktivasi tercapai sementara. Coba lagi dalam ${retrySec} detik.`,
+          retry_after_seconds: retrySec,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    recent.push(now);
+    this.reissueAttemptsByKey.set(key, recent);
+    if (this.reissueAttemptsByKey.size > 4000) {
+      const oldest = this.reissueAttemptsByKey.keys().next().value;
+      if (oldest) this.reissueAttemptsByKey.delete(oldest);
+    }
+  }
+
   /**
    * Resolves the authenticated principal for a request.
    * Local authentication is mandatory: strictly verifies session token hash against DB,
@@ -286,7 +354,7 @@ export class AuthService {
     }
 
     const user = await this.repo.findUserById(session.user_id);
-    if (!user || user.status !== 'active') {
+    if (!user || user.status !== 'active' || !user.password_hash || Boolean(user.trashed_at)) {
       return null;
     }
 
@@ -521,7 +589,7 @@ export class AuthService {
       ? await this.repo.findUserByEmailNormalized(normId)
       : await this.repo.findUserByUsernameNormalized(normId);
 
-    if (!user || !user.password_hash || user.status !== 'active') {
+    if (!user || !user.password_hash || user.status !== 'active' || Boolean(user.trashed_at)) {
       this.recordLoginFailure([ipKey, acctKey]);
       throw new UnauthorizedException(GENERIC_LOGIN_ERROR);
     }
@@ -595,49 +663,36 @@ export class AuthService {
       throw new BadRequestException('Konfirmasi kata sandi tidak cocok.');
     }
 
-    const legacyContributionChoice: PrivacyContributionChoice = 'none';
     const nowIso = new Date().toISOString();
-    const consumed = await this.repo.consumeActionTokenAtomically(
-      hashOpaqueToken(rawToken),
-      'admin_created_activation',
+    const passwordHash = await hashPassword(dto.password);
+    const result = await this.repo.completeActivationAtomically({
+      tokenHash: hashOpaqueToken(rawToken),
       nowIso,
-    );
-    if (!consumed) {
+      passwordHash,
+      policyVersion: PRIVACY_POLICY_VERSION,
+    });
+    if (!result.ok) {
       this.recordLoginFailure([ipKey]);
+      if (result.reason === 'account_not_eligible') {
+        throw new BadRequestException(
+          'Akun tidak memenuhi syarat untuk aktivasi dengan token ini.',
+        );
+      }
       throw new BadRequestException('Token aktivasi tidak valid, sudah digunakan, atau kedaluwarsa.');
     }
     this.clearLoginFailures([ipKey]);
 
-    const passwordHash = await hashPassword(dto.password);
-    await this.repo.updateUserPassword(consumed.user_id, passwordHash);
-    const activeUser = await this.repo.updateUserStatus(consumed.user_id, 'active', {
-      approved_by: consumed.created_by,
-      approved_at: nowIso,
-    });
-    await this.repo.upsertPreferences(activeUser.id, {
-      theme: 'system',
-      font_size: 'normal',
-      privacy_contribution: legacyContributionChoice,
-      privacy_version: PRIVACY_POLICY_VERSION,
-      terms_accepted_at: nowIso,
-    });
-    await this.repo.recordConsent({
-      user_id: activeUser.id,
-      consent_type: 'terms',
-      choice: 'accepted',
-      policy_version: PRIVACY_POLICY_VERSION,
-      actor_user_id: activeUser.id,
-    });
-    await this.repo.recordConsent({
-      user_id: activeUser.id,
-      consent_type: 'development_program',
-      choice: 'acknowledged_pilot_local',
-      policy_version: PRIVACY_POLICY_VERSION,
-      actor_user_id: activeUser.id,
+    this.auditLog.record({
+      category: 'auth',
+      action: 'activate_account',
+      method: 'POST',
+      status: 200,
+      duration_ms: 0,
+      component: 'auth',
     });
 
     return {
-      user: toPublicUserDto(activeUser),
+      user: toPublicUserDto(result.user),
       message: 'Akun berhasil diaktifkan dengan kata sandi pilihan Anda. Silakan masuk.',
     };
   }
@@ -659,20 +714,32 @@ export class AuthService {
       throw new BadRequestException('Konfirmasi kata sandi baru tidak cocok.');
     }
 
-    const consumed = await this.repo.consumeActionTokenAtomically(
-      hashOpaqueToken(rawToken),
-      'password_reset',
-      new Date().toISOString(),
-    );
-    if (!consumed) {
+    const nowIso = new Date().toISOString();
+    const passwordHash = await hashPassword(dto.new_password);
+    const result = await this.repo.completePasswordResetAtomically({
+      tokenHash: hashOpaqueToken(rawToken),
+      nowIso,
+      passwordHash,
+    });
+    if (!result.ok) {
       this.recordLoginFailure([ipKey]);
+      if (result.reason === 'account_not_eligible') {
+        throw new BadRequestException(
+          'Pemulihan kata sandi hanya tersedia untuk akun aktif yang sudah menyelesaikan aktivasi.',
+        );
+      }
       throw new BadRequestException('Token pemulihan tidak valid, sudah digunakan, atau kedaluwarsa.');
     }
     this.clearLoginFailures([ipKey]);
 
-    const passwordHash = await hashPassword(dto.new_password);
-    await this.repo.updateUserPassword(consumed.user_id, passwordHash);
-    await this.repo.revokeAllUserSessions(consumed.user_id);
+    this.auditLog.record({
+      category: 'auth',
+      action: 'reset_password',
+      method: 'POST',
+      status: 200,
+      duration_ms: 0,
+      component: 'auth',
+    });
 
     return {
       ok: true,
@@ -683,6 +750,10 @@ export class AuthService {
   async updateProfile(ctx: AuthenticatedContext, dto: UpdateProfileDto): Promise<PublicUserDto> {
     if (ctx.local) {
       throw new BadRequestException('Profil lokal pengembangan tidak disimpan di basis data akun.');
+    }
+    const current = await this.repo.findUserById(ctx.user.id);
+    if (!current || current.status !== 'active' || Boolean(current.trashed_at)) {
+      throw new UnauthorizedException('Akun tidak aktif.');
     }
     const nameRes = validateDisplayName(dto.name);
     if (!nameRes.ok) throw new BadRequestException(nameRes.message);
@@ -765,7 +836,7 @@ export class AuthService {
     this.checkProgressiveLockout([acctKey, ipKey]);
 
     const user = await this.repo.findUserById(ctx.user.id);
-    if (!user || !user.password_hash) {
+    if (!user || !user.password_hash || user.status !== 'active' || Boolean(user.trashed_at)) {
       throw new UnauthorizedException('Akun tidak memiliki kredensial lokal aktif.');
     }
     const validCurrent = await verifyPassword(dto.current_password, user.password_hash);
@@ -824,9 +895,14 @@ export class AuthService {
 
   // ===================== ADMIN USER MANAGEMENT (13B) =====================
 
-  async adminListUsers(): Promise<PublicUserDto[]> {
-    const users = await this.repo.listUsers();
-    return users.map(toPublicUserDto);
+  async adminListUsers(): Promise<AdminUserListItemDto[]> {
+    const [users, activationEvidenceIds] = await Promise.all([
+      this.repo.listUsers(),
+      this.repo.listUserIdsWithActivationEvidence(),
+    ]);
+    return users
+      .filter((u) => !u.trashed_at)
+      .map((u) => toAdminUserListItemDto(u, activationEvidenceIds.has(u.id)));
   }
 
   async adminListInvitations() {
@@ -842,36 +918,70 @@ export class AuthService {
     }));
   }
 
-  async adminApproveUser(adminId: string, targetUserId: string): Promise<PublicUserDto> {
+  async adminApproveUser(adminId: string, targetUserId: string): Promise<AdminUserListItemDto> {
     const user = await this.repo.findUserById(targetUserId);
     if (!user) throw new NotFoundException('Pengguna tidak ditemukan.');
-    if (user.status !== 'pending') {
-      throw new BadRequestException(`Hanya akun berstatus pending yang dapat disetujui (status saat ini: ${user.status}).`);
+    if (user.trashed_at) {
+      throw new BadRequestException('Akun berada di Trash. Pulihkan terlebih dahulu sebelum menyetujui.');
+    }
+    if (!user.password_hash) {
+      throw new BadRequestException(
+        'Akun belum menyelesaikan aktivasi dan belum memiliki kata sandi. Gunakan penerbitan ulang token aktivasi.',
+      );
+    }
+    if (user.status !== 'pending' || await this.repo.hasActivationTokenEvidence(targetUserId)) {
+      throw new BadRequestException(
+        `Hanya akun pendaftaran mandiri yang menunggu persetujuan yang dapat disetujui (status saat ini: ${user.status}).`,
+      );
     }
     const updated = await this.repo.updateUserStatus(targetUserId, 'active', {
       approved_by: adminId,
       approved_at: new Date().toISOString(),
     });
-    return toPublicUserDto(updated);
+    return toAdminUserListItemDto(updated, false);
   }
 
-  async adminRejectUser(adminId: string, targetUserId: string): Promise<PublicUserDto> {
+  async adminRejectUser(adminId: string, targetUserId: string): Promise<AdminUserListItemDto> {
     const user = await this.repo.findUserById(targetUserId);
     if (!user) throw new NotFoundException('Pengguna tidak ditemukan.');
-    if (user.status !== 'pending') {
-      throw new BadRequestException('Hanya akun berstatus pending yang dapat ditolak.');
+    if (user.trashed_at) {
+      throw new BadRequestException('Akun berada di Trash dan tidak dapat ditolak.');
+    }
+    if (user.status !== 'pending' || !user.password_hash || await this.repo.hasActivationTokenEvidence(targetUserId)) {
+      throw new BadRequestException(
+        'Hanya akun pendaftaran mandiri yang menunggu persetujuan yang dapat ditolak.',
+      );
     }
     const updated = await this.repo.updateUserStatus(targetUserId, 'rejected', {
       approved_by: adminId,
     });
-    return toPublicUserDto(updated);
+    return toAdminUserListItemDto(updated, false);
   }
 
   async adminSetUserDisabled(
     adminId: string,
     targetUserId: string,
     disabled: boolean,
-  ): Promise<PublicUserDto> {
+  ): Promise<AdminUserListItemDto> {
+    const existing = await this.repo.findUserById(targetUserId);
+    if (!existing) throw new NotFoundException('Pengguna tidak ditemukan.');
+    if (existing.trashed_at) {
+      throw new BadRequestException('Akun berada di Trash. Pulihkan terlebih dahulu sebelum mengubah status.');
+    }
+    if (disabled) {
+      if (existing.status !== 'active' || !existing.password_hash) {
+        throw new BadRequestException('Hanya akun aktif yang dapat dinonaktifkan.');
+      }
+    } else {
+      if (existing.status !== 'disabled') {
+        throw new BadRequestException('Hanya akun nonaktif yang dapat diaktifkan kembali.');
+      }
+      if (!existing.password_hash) {
+        throw new BadRequestException(
+          'Akun tanpa kata sandi tidak dapat diaktifkan langsung melalui tombol Aktifkan Kembali.',
+        );
+      }
+    }
     const nextStatus = disabled ? 'disabled' : 'active';
     const result = await this.repo.updateUserStatusGuardingLastAdmin(targetUserId, nextStatus, {
       approved_by: !disabled ? adminId : undefined,
@@ -885,16 +995,25 @@ export class AuthService {
     if (disabled) {
       await this.repo.revokeAllUserSessions(targetUserId);
     }
-    return toPublicUserDto(result.user);
+    const hasEvidence = await this.repo.hasActivationTokenEvidence(targetUserId);
+    return toAdminUserListItemDto(result.user, hasEvidence);
   }
 
   async adminSetUserRole(
     _adminId: string,
     targetUserId: string,
     nextRole: AppRole,
-  ): Promise<PublicUserDto> {
+  ): Promise<AdminUserListItemDto> {
     if (nextRole !== 'admin' && nextRole !== 'user') {
       throw new BadRequestException('Peran hanya boleh admin atau user.');
+    }
+    const existing = await this.repo.findUserById(targetUserId);
+    if (!existing) throw new NotFoundException('Pengguna tidak ditemukan.');
+    if (existing.trashed_at) {
+      throw new BadRequestException('Akun berada di Trash dan perannya tidak dapat diubah.');
+    }
+    if (existing.status !== 'active' || !existing.password_hash) {
+      throw new BadRequestException('Ubah peran hanya tersedia untuk akun aktif yang sudah teraktivasi.');
     }
     const result = await this.repo.updateUserRoleGuardingLastAdmin(targetUserId, nextRole);
     if (!result.ok) {
@@ -903,7 +1022,7 @@ export class AuthService {
     }
     // Privilege change revokes active sessions so new permissions take effect cleanly
     await this.repo.revokeAllUserSessions(targetUserId);
-    return toPublicUserDto(result.user);
+    return toAdminUserListItemDto(result.user, false);
   }
 
   async adminCreateInvitation(
@@ -913,6 +1032,9 @@ export class AuthService {
     const emailRes = validateEmail(input.email);
     if (!emailRes.ok) throw new BadRequestException(emailRes.message);
     const role: AppRole = input.role === 'admin' ? 'admin' : 'user';
+    if (await this.repo.findUserByEmailNormalized(emailRes.normalized)) {
+      throw new BadRequestException('Email sudah dicadangkan untuk akun lain.');
+    }
     const hours = Math.min(168, Math.max(1, Number(input.expires_hours || 48)));
     const expiresAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
     const rawToken = generateOpaqueToken(24);
@@ -938,7 +1060,7 @@ export class AuthService {
   async adminCreateUserAccount(
     adminId: string,
     input: { name: string; username: string; email: string; unit_kerja?: string | null; role?: AppRole },
-  ): Promise<{ user: PublicUserDto; activation_token: string; expires_at: string }> {
+  ): Promise<{ user: AdminUserListItemDto; activation_token: string; expires_at: string }> {
     const nameRes = validateDisplayName(input.name);
     if (!nameRes.ok) throw new BadRequestException(nameRes.message);
     const userRes = validateUsername(input.username);
@@ -955,32 +1077,84 @@ export class AuthService {
     if (dupEmail) throw new ConflictException('Email sudah terdaftar.');
     if (dupUser) throw new ConflictException('Username sudah digunakan.');
 
-    // Admin NEVER sets or knows the user's password; user sets own password via one-time activation token
-    const created = await this.repo.createUser({
-      email: emailRes.value,
-      email_normalized: emailRes.normalized,
-      username: userRes.value,
-      username_normalized: userRes.normalized,
-      name: nameRes.value,
-      unit_kerja: unitKerja,
-      password_hash: null,
-      role,
-      status: 'pending',
-      approved_by: adminId,
-    });
-
     const rawToken = generateOpaqueToken(24);
     const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-    await this.repo.createActionToken({
-      user_id: created.id,
-      purpose: 'admin_created_activation',
-      token_hash: hashOpaqueToken(rawToken),
-      created_by: adminId,
-      expires_at: expiresAt,
+
+    // Atomic single transaction: user + 24h activation token created together
+    const { user: created } = await this.repo.createUserWithActivationTokenAtomically({
+      user: {
+        email: emailRes.value,
+        email_normalized: emailRes.normalized,
+        username: userRes.value,
+        username_normalized: userRes.normalized,
+        name: nameRes.value,
+        unit_kerja: unitKerja,
+        password_hash: null,
+        role,
+        status: 'pending',
+        approved_by: adminId,
+      },
+      tokenHash: hashOpaqueToken(rawToken),
+      createdBy: adminId,
+      expiresAt,
+    });
+
+    this.auditLog.record({
+      category: 'auth',
+      action: 'admin_create_user',
+      method: 'POST',
+      status: 201,
+      duration_ms: 0,
+      component: 'auth',
     });
 
     return {
-      user: toPublicUserDto(created),
+      user: toAdminUserListItemDto(created, true),
+      activation_token: rawToken,
+      expires_at: expiresAt,
+    };
+  }
+
+  async adminReissueActivationToken(
+    adminId: string,
+    targetUserId: string,
+  ): Promise<{ activation_token: string; expires_at: string }> {
+    this.checkReissueRateLimit(`reissue:${adminId}:${targetUserId}`);
+    const rawToken = generateOpaqueToken(24);
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+
+    const result = await this.repo.reissueActivationTokenAtomically({
+      userId: targetUserId,
+      adminId,
+      tokenHash: hashOpaqueToken(rawToken),
+      expiresAt,
+      nowIso,
+    });
+    if (!result.ok) {
+      if (result.reason === 'not_found') {
+        throw new NotFoundException('Pengguna tidak ditemukan.');
+      }
+      if (result.reason === 'trashed') {
+        throw new BadRequestException(
+          'Akun berada di Trash. Pulihkan terlebih dahulu sebelum menerbitkan ulang token aktivasi.',
+        );
+      }
+      throw new BadRequestException(
+        'Penerbitan ulang token aktivasi hanya tersedia untuk akun buatan Admin yang belum menyelesaikan aktivasi.',
+      );
+    }
+
+    this.auditLog.record({
+      category: 'auth',
+      action: 'admin_reissue_activation_token',
+      method: 'POST',
+      status: 200,
+      duration_ms: 0,
+      component: 'auth',
+    });
+
+    return {
       activation_token: rawToken,
       expires_at: expiresAt,
     };
@@ -992,6 +1166,14 @@ export class AuthService {
   ): Promise<{ reset_token: string; expires_at: string; revoked_sessions: number }> {
     const user = await this.repo.findUserById(targetUserId);
     if (!user) throw new NotFoundException('Pengguna tidak ditemukan.');
+    if (user.trashed_at) {
+      throw new BadRequestException('Akun berada di Trash dan tidak dapat direset kata sandinya.');
+    }
+    if (!user.password_hash) {
+      throw new BadRequestException(
+        'Akun belum menyelesaikan aktivasi dan belum memiliki kata sandi. Gunakan Terbitkan Ulang Token Aktivasi.',
+      );
+    }
     if (user.status !== 'active') {
       throw new BadRequestException('Reset kata sandi hanya tersedia untuk akun aktif.');
     }
@@ -1020,6 +1202,9 @@ export class AuthService {
   async adminRevokeUserSessions(targetUserId: string): Promise<{ ok: true; revoked_count: number }> {
     const user = await this.repo.findUserById(targetUserId);
     if (!user) throw new NotFoundException('Pengguna tidak ditemukan.');
+    if (user.trashed_at || !user.password_hash || user.status !== 'active') {
+      throw new BadRequestException('Pencabutan sesi hanya untuk akun aktif.');
+    }
     const count = await this.repo.revokeAllUserSessions(targetUserId);
     return { ok: true, revoked_count: count };
   }

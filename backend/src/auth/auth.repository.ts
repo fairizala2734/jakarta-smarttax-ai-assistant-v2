@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { ConflictException, Inject, Injectable } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import { Pool } from 'pg';
 import { PG_POOL } from '../db/database.module';
@@ -25,6 +25,11 @@ export interface UserRecord {
   approved_by: string | null;
   approved_at: string | null;
   disabled_at: string | null;
+  trashed_at?: string | null;
+  trash_purge_after?: string | null;
+  trash_previous_status?: AccountStatus | null;
+  trashed_by?: string | null;
+  trash_cycle_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -215,6 +220,41 @@ export interface AuthRepositoryPort {
     nowIso: string,
   ): Promise<ActionTokenRecord | null>;
   revokeUserActionTokens(userId: string, purpose: ActionTokenPurpose): Promise<void>;
+  hasActivationTokenEvidence(userId: string): Promise<boolean>;
+  listUserIdsWithActivationEvidence(): Promise<Set<string>>;
+  createUserWithActivationTokenAtomically(params: {
+    user: CreateUserInput;
+    tokenHash: string;
+    createdBy: string | null;
+    expiresAt: string;
+  }): Promise<{ user: UserRecord; token: ActionTokenRecord }>;
+  reissueActivationTokenAtomically(params: {
+    userId: string;
+    adminId: string | null;
+    tokenHash: string;
+    expiresAt: string;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; user: UserRecord; token: ActionTokenRecord }
+    | { ok: false; reason: 'not_found' | 'trashed' | 'not_eligible' }
+  >;
+  completeActivationAtomically(params: {
+    tokenHash: string;
+    nowIso: string;
+    passwordHash: string;
+    policyVersion: string;
+  }): Promise<
+    | { ok: true; user: UserRecord }
+    | { ok: false; reason: 'invalid_token' | 'account_not_eligible' }
+  >;
+  completePasswordResetAtomically(params: {
+    tokenHash: string;
+    nowIso: string;
+    passwordHash: string;
+  }): Promise<
+    | { ok: true; user: UserRecord }
+    | { ok: false; reason: 'invalid_token' | 'account_not_eligible' }
+  >;
 }
 
 export const AUTH_REPOSITORY = Symbol('AUTH_REPOSITORY');
@@ -251,6 +291,12 @@ function mapUserRow(row: Record<string, unknown>): UserRecord {
     approved_by: row.approved_by != null ? String(row.approved_by) : null,
     approved_at: toIsoOrNull(row.approved_at),
     disabled_at: toIsoOrNull(row.disabled_at),
+    trashed_at: toIsoOrNull(row.trashed_at),
+    trash_purge_after: toIsoOrNull(row.trash_purge_after),
+    trash_previous_status:
+      row.trash_previous_status != null ? (String(row.trash_previous_status) as AccountStatus) : null,
+    trashed_by: row.trashed_by != null ? String(row.trashed_by) : null,
+    trash_cycle_id: row.trash_cycle_id != null ? String(row.trash_cycle_id) : null,
     created_at: toIso(row.created_at),
     updated_at: toIso(row.updated_at || row.created_at),
   };
@@ -330,6 +376,7 @@ export class PgAuthRepository implements AuthRepositoryPort {
         input.approved_at ?? null,
       ],
     );
+    if (!res.rows.length) throw new ConflictException('Akun telah berubah. Muat ulang daftar.');
     return mapUserRow(res.rows[0]);
   }
 
@@ -418,16 +465,18 @@ export class PgAuthRepository implements AuthRepositoryPort {
     const res = await this.pool.query(
       `UPDATE users
        SET name = $2, username = $3, username_normalized = $4, unit_kerja = $5, updated_at = NOW()
-       WHERE id = $1
+       WHERE id = $1 AND status = 'active' AND to_jsonb(users)->>'trashed_at' IS NULL
        RETURNING *`,
       [userId, patch.name, patch.username, patch.username_normalized, patch.unit_kerja],
     );
+    if (!res.rows.length) throw new ConflictException('Akun telah berubah. Muat ulang daftar.');
     return mapUserRow(res.rows[0]);
   }
 
   async updateUserPassword(userId: string, passwordHash: string): Promise<void> {
     await this.pool.query(
-      `UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1`,
+      `UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1
+       AND status = 'active' AND to_jsonb(users)->>'trashed_at' IS NULL`,
       [userId, passwordHash],
     );
   }
@@ -444,7 +493,8 @@ export class PgAuthRepository implements AuthRepositoryPort {
            approved_at = COALESCE($4, approved_at),
            disabled_at = $5,
            updated_at = NOW()
-       WHERE id = $1
+       WHERE id = $1 AND status = 'pending' AND password_hash IS NOT NULL
+         AND to_jsonb(users)->>'trashed_at' IS NULL
        RETURNING *`,
       [
         userId,
@@ -454,6 +504,7 @@ export class PgAuthRepository implements AuthRepositoryPort {
         status === 'disabled' ? (meta?.disabled_at ?? new Date().toISOString()) : null,
       ],
     );
+    if (!res.rows.length) throw new ConflictException('Akun telah berubah. Muat ulang daftar.');
     return mapUserRow(res.rows[0]);
   }
 
@@ -467,7 +518,7 @@ export class PgAuthRepository implements AuthRepositoryPort {
       await client.query('BEGIN');
       // Lock all active admin rows to serialize concurrent disable/demote requests
       const activeAdminsRes = await client.query<{ id: string }>(
-        `SELECT id FROM users WHERE role = 'admin' AND status = 'active' FOR UPDATE`,
+        `SELECT id FROM users WHERE role = 'admin' AND status = 'active' AND password_hash IS NOT NULL AND to_jsonb(users)->>'trashed_at' IS NULL ORDER BY id FOR UPDATE`,
       );
       const targetRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [userId]);
       if (!targetRes.rows[0]) {
@@ -475,6 +526,10 @@ export class PgAuthRepository implements AuthRepositoryPort {
         return { ok: false, reason: 'not_found' };
       }
       const target = mapUserRow(targetRes.rows[0]);
+      if (target.trashed_at || !target.password_hash || target.status !== (status === 'active' ? 'disabled' : 'active')) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'not_found' };
+      }
       if (
         status !== 'active' &&
         target.role === 'admin' &&
@@ -516,6 +571,7 @@ export class PgAuthRepository implements AuthRepositoryPort {
       `UPDATE users SET role = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
       [userId, role],
     );
+    if (!res.rows.length) throw new ConflictException('Akun telah berubah. Muat ulang daftar.');
     return mapUserRow(res.rows[0]);
   }
 
@@ -527,7 +583,7 @@ export class PgAuthRepository implements AuthRepositoryPort {
     try {
       await client.query('BEGIN');
       const activeAdminsRes = await client.query<{ id: string }>(
-        `SELECT id FROM users WHERE role = 'admin' AND status = 'active' FOR UPDATE`,
+        `SELECT id FROM users WHERE role = 'admin' AND status = 'active' AND password_hash IS NOT NULL AND to_jsonb(users)->>'trashed_at' IS NULL ORDER BY id FOR UPDATE`,
       );
       const targetRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [userId]);
       if (!targetRes.rows[0]) {
@@ -535,6 +591,10 @@ export class PgAuthRepository implements AuthRepositoryPort {
         return { ok: false, reason: 'not_found' };
       }
       const target = mapUserRow(targetRes.rows[0]);
+      if (target.trashed_at || !target.password_hash || target.status !== 'active') {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'not_found' };
+      }
       if (
         target.role === 'admin' &&
         role === 'user' &&
@@ -569,7 +629,9 @@ export class PgAuthRepository implements AuthRepositoryPort {
   }): Promise<SessionRecord> {
     const res = await this.pool.query(
       `INSERT INTO sessions (user_id, token_hash, csrf_token_hash, expires_at, idle_expires_at, user_agent, ip_hint, last_seen_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+       SELECT id, $2, $3, $4, $5, $6, $7, NOW() FROM users
+       WHERE id = $1 AND status = 'active' AND password_hash IS NOT NULL
+         AND to_jsonb(users)->>'trashed_at' IS NULL FOR SHARE
        RETURNING *`,
       [
         input.user_id,
@@ -581,6 +643,7 @@ export class PgAuthRepository implements AuthRepositoryPort {
         input.ip_hint,
       ],
     );
+    if (!res.rows.length) throw new ConflictException('Akun tidak aktif.');
     return mapSessionRow(res.rows[0]);
   }
 
@@ -698,7 +761,8 @@ export class PgAuthRepository implements AuthRepositoryPort {
     };
     const res = await this.pool.query(
       `INSERT INTO user_preferences (user_id, theme, font_size, privacy_contribution, privacy_version, terms_accepted_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW())
+       SELECT id, $2, $3, $4, $5, $6, NOW() FROM users WHERE id = $1
+         AND to_jsonb(users)->>'trashed_at' IS NULL FOR SHARE
        ON CONFLICT (user_id) DO UPDATE SET
          theme = EXCLUDED.theme,
          font_size = EXCLUDED.font_size,
@@ -716,6 +780,7 @@ export class PgAuthRepository implements AuthRepositoryPort {
         next.terms_accepted_at,
       ],
     );
+    if (!res.rows.length) throw new ConflictException('Akun tidak tersedia.');
     const r = res.rows[0];
     return {
       user_id: String(r.user_id),
@@ -737,7 +802,8 @@ export class PgAuthRepository implements AuthRepositoryPort {
   }): Promise<ConsentHistoryRecord> {
     const res = await this.pool.query(
       `INSERT INTO user_consent_history (user_id, consent_type, choice, policy_version, actor_user_id, changed_at)
-       VALUES ($1, $2, $3, $4, $5, NOW())
+       SELECT id, $2, $3, $4, $5, NOW() FROM users WHERE id = $1
+         AND to_jsonb(users)->>'trashed_at' IS NULL FOR SHARE
        RETURNING *`,
       [input.user_id, input.consent_type, input.choice, input.policy_version, input.actor_user_id],
     );
@@ -861,11 +927,13 @@ export class PgAuthRepository implements AuthRepositoryPort {
   }): Promise<ActionTokenRecord> {
     const res = await this.pool.query(
       `INSERT INTO account_action_tokens (user_id, purpose, token_hash, created_by, expires_at)
-       VALUES ($1, $2, $3, $4, $5)
+       SELECT id, $2, $3, $4, $5 FROM users WHERE id = $1 AND status = 'active'
+         AND password_hash IS NOT NULL AND to_jsonb(users)->>'trashed_at' IS NULL FOR SHARE
        RETURNING *`,
       [input.user_id, input.purpose, input.token_hash, input.created_by, input.expires_at],
     );
     const r = res.rows[0];
+    if (!r) throw new ConflictException('Status akun telah berubah.');
     return {
       id: String(r.id),
       user_id: String(r.user_id),
@@ -897,6 +965,7 @@ export class PgAuthRepository implements AuthRepositoryPort {
     );
     if (!res.rows[0]) return null;
     const r = res.rows[0];
+    if (!r) throw new ConflictException('Status akun telah berubah.');
     return {
       id: String(r.id),
       user_id: String(r.user_id),
@@ -916,6 +985,330 @@ export class PgAuthRepository implements AuthRepositoryPort {
       [userId, purpose],
     );
   }
+
+  async hasActivationTokenEvidence(userId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      `SELECT 1 FROM account_action_tokens WHERE user_id = $1 AND purpose = 'admin_created_activation' LIMIT 1`,
+      [userId],
+    );
+    return (res.rows.length ?? 0) > 0;
+  }
+
+  async listUserIdsWithActivationEvidence(): Promise<Set<string>> {
+    const res = await this.pool.query<{ user_id: string }>(
+      `SELECT DISTINCT user_id FROM account_action_tokens WHERE purpose = 'admin_created_activation'`,
+    );
+    return new Set(res.rows.map((r) => String(r.user_id)));
+  }
+
+  async createUserWithActivationTokenAtomically(params: {
+    user: CreateUserInput;
+    tokenHash: string;
+    createdBy: string | null;
+    expiresAt: string;
+  }): Promise<{ user: UserRecord; token: ActionTokenRecord }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const userRes = await client.query(
+        `INSERT INTO users (
+           email, email_normalized, username, username_normalized, name, unit_kerja,
+           password_hash, role, status, email_verified, approved_by, approved_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, FALSE, $10, $11, NOW())
+         RETURNING *`,
+        [
+          params.user.email,
+          params.user.email_normalized,
+          params.user.username,
+          params.user.username_normalized,
+          params.user.name,
+          params.user.unit_kerja ?? null,
+          params.user.password_hash,
+          params.user.role,
+          params.user.status,
+          params.user.approved_by ?? null,
+          params.user.approved_at ?? null,
+        ],
+      );
+      const createdUser = mapUserRow(userRes.rows[0]);
+      const tokRes = await client.query(
+        `INSERT INTO account_action_tokens (user_id, purpose, token_hash, created_by, expires_at)
+         VALUES ($1, 'admin_created_activation', $2, $3, $4)
+         RETURNING *`,
+        [createdUser.id, params.tokenHash, params.createdBy, params.expiresAt],
+      );
+      await client.query('COMMIT');
+      const r = tokRes.rows[0];
+      return {
+        user: createdUser,
+        token: {
+          id: String(r.id),
+          user_id: String(r.user_id),
+          purpose: r.purpose as ActionTokenPurpose,
+          token_hash: String(r.token_hash),
+          created_by: r.created_by ? String(r.created_by) : null,
+          expires_at: toIso(r.expires_at),
+          used_at: toIsoOrNull(r.used_at),
+          revoked_at: toIsoOrNull(r.revoked_at),
+          created_at: toIso(r.created_at),
+        },
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async reissueActivationTokenAtomically(params: {
+    userId: string;
+    adminId: string | null;
+    tokenHash: string;
+    expiresAt: string;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; user: UserRecord; token: ActionTokenRecord }
+    | { ok: false; reason: 'not_found' | 'trashed' | 'not_eligible' }
+  > {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const actor = await client.query(
+        `SELECT id FROM users WHERE id = $1 AND role = 'admin' AND status = 'active'
+          AND password_hash IS NOT NULL AND to_jsonb(users)->>'trashed_at' IS NULL FOR SHARE`, [params.adminId]);
+      if (!actor.rows.length) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'not_eligible' };
+      }
+      const userRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [params.userId]);
+      if (!userRes.rows[0]) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'not_found' };
+      }
+      const user = mapUserRow(userRes.rows[0]);
+      if (user.trashed_at) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'trashed' };
+      }
+      if (user.password_hash || (user.status !== 'pending' && user.status !== 'active')) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'not_eligible' };
+      }
+      const evRes = await client.query(
+        `SELECT 1 FROM account_action_tokens WHERE user_id = $1 AND purpose = 'admin_created_activation' LIMIT 1`,
+        [params.userId],
+      );
+      if (evRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'not_eligible' };
+      }
+      await client.query(
+        `UPDATE account_action_tokens
+         SET revoked_at = $2
+         WHERE user_id = $1
+           AND purpose IN ('admin_created_activation', 'password_reset')
+           AND used_at IS NULL
+           AND revoked_at IS NULL`,
+        [params.userId, params.nowIso],
+      );
+      const tokRes = await client.query(
+        `INSERT INTO account_action_tokens (user_id, purpose, token_hash, created_by, expires_at)
+         VALUES ($1, 'admin_created_activation', $2, $3, $4)
+         RETURNING *`,
+        [params.userId, params.tokenHash, params.adminId, params.expiresAt],
+      );
+      await client.query('COMMIT');
+      const r = tokRes.rows[0];
+      return {
+        ok: true,
+        user,
+        token: {
+          id: String(r.id),
+          user_id: String(r.user_id),
+          purpose: r.purpose as ActionTokenPurpose,
+          token_hash: String(r.token_hash),
+          created_by: r.created_by ? String(r.created_by) : null,
+          expires_at: toIso(r.expires_at),
+          used_at: toIsoOrNull(r.used_at),
+          revoked_at: toIsoOrNull(r.revoked_at),
+          created_at: toIso(r.created_at),
+        },
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async completeActivationAtomically(params: {
+    tokenHash: string;
+    nowIso: string;
+    passwordHash: string;
+    policyVersion: string;
+  }): Promise<
+    | { ok: true; user: UserRecord }
+    | { ok: false; reason: 'invalid_token' | 'account_not_eligible' }
+  > {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const tokRes = await client.query(
+        `SELECT * FROM account_action_tokens
+         WHERE token_hash = $1 AND purpose = 'admin_created_activation'
+         LIMIT 1`,
+        [params.tokenHash],
+      );
+      const tok = tokRes.rows[0];
+      if (!tok || tok.used_at || tok.revoked_at || Date.parse(toIso(tok.expires_at)) <= Date.parse(params.nowIso)) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'invalid_token' };
+      }
+
+      const userId = String(tok.user_id);
+      const userRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+      if (!userRes.rows[0]) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'account_not_eligible' };
+      }
+      const user = mapUserRow(userRes.rows[0]);
+      if (user.trashed_at || user.password_hash || (user.status !== 'pending' && user.status !== 'active')) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'account_not_eligible' };
+      }
+
+      const consumeRes = await client.query(
+        `UPDATE account_action_tokens
+         SET used_at = $2
+         WHERE id = $1 AND used_at IS NULL AND revoked_at IS NULL
+           AND token_hash = $3 AND user_id = $4 AND purpose = 'admin_created_activation'
+           AND expires_at > clock_timestamp()`,
+        [tok.id, params.nowIso, params.tokenHash, userId],
+      );
+      if ((consumeRes.rowCount ?? 0) !== 1) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'invalid_token' };
+      }
+
+      await client.query(
+        `UPDATE account_action_tokens
+         SET revoked_at = $2
+         WHERE user_id = $1 AND id <> $3 AND used_at IS NULL AND revoked_at IS NULL`,
+        [userId, params.nowIso, tok.id],
+      );
+
+      const updUserRes = await client.query(
+        `UPDATE users
+         SET password_hash = $2, status = 'active', disabled_at = NULL, updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [userId, params.passwordHash],
+      );
+
+      await client.query(
+        `INSERT INTO user_preferences (user_id, theme, font_size, privacy_contribution, privacy_version, terms_accepted_at, updated_at)
+         VALUES ($1, 'system', 'normal', 'none', $2, $3, NOW())
+         ON CONFLICT (user_id) DO UPDATE SET
+           privacy_contribution = 'none',
+           privacy_version = EXCLUDED.privacy_version,
+           terms_accepted_at = COALESCE(EXCLUDED.terms_accepted_at, user_preferences.terms_accepted_at),
+           updated_at = NOW()`,
+        [userId, params.policyVersion, params.nowIso],
+      );
+
+      await client.query(
+        `INSERT INTO user_consent_history (user_id, consent_type, choice, policy_version, actor_user_id, changed_at)
+         VALUES ($1, 'terms', 'accepted', $2, $1, NOW()),
+                ($1, 'development_program', 'acknowledged_pilot_local', $2, $1, NOW())`,
+        [userId, params.policyVersion],
+      );
+
+      await client.query('COMMIT');
+      return { ok: true, user: mapUserRow(updUserRes.rows[0]) };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async completePasswordResetAtomically(params: {
+    tokenHash: string;
+    nowIso: string;
+    passwordHash: string;
+  }): Promise<
+    | { ok: true; user: UserRecord }
+    | { ok: false; reason: 'invalid_token' | 'account_not_eligible' }
+  > {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const tokRes = await client.query(
+        `SELECT * FROM account_action_tokens
+         WHERE token_hash = $1 AND purpose = 'password_reset'
+         LIMIT 1`,
+        [params.tokenHash],
+      );
+      const tok = tokRes.rows[0];
+      if (!tok || tok.used_at || tok.revoked_at || Date.parse(toIso(tok.expires_at)) <= Date.parse(params.nowIso)) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'invalid_token' };
+      }
+
+      const userId = String(tok.user_id);
+      const userRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+      if (!userRes.rows[0]) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'account_not_eligible' };
+      }
+      const user = mapUserRow(userRes.rows[0]);
+      if (user.trashed_at || user.status !== 'active' || !user.password_hash) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'account_not_eligible' };
+      }
+
+      const consumeRes = await client.query(
+        `UPDATE account_action_tokens
+         SET used_at = $2
+         WHERE id = $1 AND used_at IS NULL AND revoked_at IS NULL
+           AND token_hash = $3 AND user_id = $4 AND purpose = 'password_reset'
+           AND expires_at > clock_timestamp()`,
+        [tok.id, params.nowIso, params.tokenHash, userId],
+      );
+      if ((consumeRes.rowCount ?? 0) !== 1) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'invalid_token' };
+      }
+
+      await client.query(
+        `UPDATE account_action_tokens
+         SET revoked_at = $2
+         WHERE user_id = $1 AND purpose = 'password_reset' AND id <> $3 AND used_at IS NULL AND revoked_at IS NULL`,
+        [userId, params.nowIso, tok.id],
+      );
+
+      const updUserRes = await client.query(
+        `UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
+        [userId, params.passwordHash],
+      );
+
+      await client.query(
+        `UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
+        [userId],
+      );
+
+      await client.query('COMMIT');
+      return { ok: true, user: mapUserRow(updUserRes.rows[0]) };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
 }
 
 /**
@@ -928,6 +1321,8 @@ export class InMemoryAuthRepository implements AuthRepositoryPort {
   readonly consents: ConsentHistoryRecord[] = [];
   readonly invitations = new Map<string, InvitationRecord>();
   readonly actionTokens = new Map<string, ActionTokenRecord>();
+  /** Optional fault-injection hook for offline rollback verification tests. */
+  faultInjector?: (stage: string) => void;
 
   async findUserById(id: string): Promise<UserRecord | null> {
     const u = this.users.get(id);
@@ -955,7 +1350,7 @@ export class InMemoryAuthRepository implements AuthRepositoryPort {
   async countActiveAdmins(): Promise<number> {
     let count = 0;
     for (const u of this.users.values()) {
-      if (u.role === 'admin' && u.status === 'active') count += 1;
+      if (u.role === 'admin' && u.status === 'active' && !u.trashed_at) count += 1;
     }
     return count;
   }
@@ -1082,10 +1477,11 @@ export class InMemoryAuthRepository implements AuthRepositoryPort {
     // Synchronous check-and-update in JS event loop ensures atomicity across concurrent promises
     const u = this.users.get(userId);
     if (!u) return { ok: false, reason: 'not_found' };
-    if (status !== 'active' && u.role === 'admin' && u.status === 'active') {
+    if (u.trashed_at || !u.password_hash || u.status !== (status === 'active' ? 'disabled' : 'active')) return { ok: false, reason: 'not_found' };
+    if (status !== 'active' && u.role === 'admin' && u.status === 'active' && !u.trashed_at) {
       let activeAdmins = 0;
       for (const candidate of this.users.values()) {
-        if (candidate.role === 'admin' && candidate.status === 'active') activeAdmins += 1;
+        if (candidate.role === 'admin' && candidate.status === 'active' && candidate.password_hash && !candidate.trashed_at) activeAdmins += 1;
       }
       if (activeAdmins <= 1) return { ok: false, reason: 'last_admin' };
     }
@@ -1115,10 +1511,10 @@ export class InMemoryAuthRepository implements AuthRepositoryPort {
   ): Promise<{ ok: true; user: UserRecord } | { ok: false; reason: 'not_found' | 'last_admin' }> {
     const u = this.users.get(userId);
     if (!u) return { ok: false, reason: 'not_found' };
-    if (u.role === 'admin' && role === 'user' && u.status === 'active') {
+    if (u.role === 'admin' && role === 'user' && u.status === 'active' && !u.trashed_at) {
       let activeAdmins = 0;
       for (const candidate of this.users.values()) {
-        if (candidate.role === 'admin' && candidate.status === 'active') activeAdmins += 1;
+        if (candidate.role === 'admin' && candidate.status === 'active' && candidate.password_hash && !candidate.trashed_at) activeAdmins += 1;
       }
       if (activeAdmins <= 1) return { ok: false, reason: 'last_admin' };
     }
@@ -1378,5 +1774,291 @@ export class InMemoryAuthRepository implements AuthRepositoryPort {
         tok.revoked_at = now;
       }
     }
+  }
+
+  async hasActivationTokenEvidence(userId: string): Promise<boolean> {
+    for (const tok of this.actionTokens.values()) {
+      if (tok.user_id === userId && tok.purpose === 'admin_created_activation') return true;
+    }
+    return false;
+  }
+
+  async listUserIdsWithActivationEvidence(): Promise<Set<string>> {
+    const ids = new Set<string>();
+    for (const tok of this.actionTokens.values()) {
+      if (tok.purpose === 'admin_created_activation') ids.add(tok.user_id);
+    }
+    return ids;
+  }
+
+  // Memory adapter mutations are synchronous. Restore only the affected
+  // account and its rows if a simulated statement fails.
+  private withAccountRollback<T>(userId: string, mutate: () => T): T {
+    const before = this.users.get(userId);
+    const savedUser = before && { ...before };
+    const snapshot = <R extends { user_id: string }>(table: Map<string, R>) => {
+      const saved = new Map<string, R>();
+      for (const [id, row] of table) if (row.user_id === userId) saved.set(id, { ...row });
+      return () => {
+        for (const [id, row] of table) if (row.user_id === userId) table.delete(id);
+        for (const [id, row] of saved) table.set(id, row);
+      };
+    };
+    const restoreTokens = snapshot(this.actionTokens);
+    const restoreSessions = snapshot(this.sessions);
+    try {
+      return mutate();
+    } catch (error) {
+      if (savedUser) this.users.set(userId, savedUser);
+      else this.users.delete(userId);
+      restoreTokens();
+      restoreSessions();
+      throw error;
+    }
+  }
+
+  async createUserWithActivationTokenAtomically(params: {
+    user: CreateUserInput;
+    tokenHash: string;
+    createdBy: string | null;
+    expiresAt: string;
+  }): Promise<{ user: UserRecord; token: ActionTokenRecord }> {
+    const now = new Date().toISOString();
+    const user: UserRecord = {
+      id: crypto.randomUUID(),
+      email: params.user.email,
+      email_normalized: params.user.email_normalized,
+      username: params.user.username,
+      username_normalized: params.user.username_normalized,
+      name: params.user.name,
+      unit_kerja: params.user.unit_kerja ?? null,
+      password_hash: params.user.password_hash,
+      role: params.user.role,
+      status: params.user.status,
+      email_verified: false,
+      approved_by: params.user.approved_by ?? null,
+      approved_at: params.user.approved_at ?? null,
+      disabled_at: null,
+      trashed_at: null,
+      trash_purge_after: null,
+      trash_previous_status: null,
+      trashed_by: null,
+      trash_cycle_id: null,
+      created_at: now,
+      updated_at: now,
+    };
+    const token: ActionTokenRecord = {
+      id: crypto.randomUUID(),
+      user_id: user.id,
+      purpose: 'admin_created_activation',
+      token_hash: params.tokenHash,
+      created_by: params.createdBy,
+      expires_at: params.expiresAt,
+      used_at: null,
+      revoked_at: null,
+      created_at: now,
+    };
+    return this.withAccountRollback(user.id, () => {
+      this.users.set(user.id, user);
+      this.faultInjector?.('create_after_user');
+      this.actionTokens.set(token.id, token);
+      this.faultInjector?.('create_after_token');
+      return { user: { ...user }, token: { ...token } };
+    });
+  }
+
+  async reissueActivationTokenAtomically(params: {
+    userId: string;
+    adminId: string | null;
+    tokenHash: string;
+    expiresAt: string;
+    nowIso: string;
+  }): Promise<
+    | { ok: true; user: UserRecord; token: ActionTokenRecord }
+    | { ok: false; reason: 'not_found' | 'trashed' | 'not_eligible' }
+  > {
+    const user = this.users.get(params.userId);
+    if (!user) return { ok: false, reason: 'not_found' };
+    if (user.trashed_at) return { ok: false, reason: 'trashed' };
+    if (user.password_hash || (user.status !== 'pending' && user.status !== 'active')) {
+      return { ok: false, reason: 'not_eligible' };
+    }
+    const actor = params.adminId && this.users.get(params.adminId);
+    if (!actor || actor.role !== 'admin' || actor.status !== 'active' || actor.trashed_at || !actor.password_hash) {
+      return { ok: false, reason: 'not_eligible' };
+    }
+    const hasEvidence = [...this.actionTokens.values()].some(t =>
+      t.user_id === user.id && t.purpose === 'admin_created_activation');
+    if (!hasEvidence) return { ok: false, reason: 'not_eligible' };
+
+    const token: ActionTokenRecord = {
+      id: crypto.randomUUID(),
+      user_id: user.id,
+      purpose: 'admin_created_activation',
+      token_hash: params.tokenHash,
+      created_by: params.adminId,
+      expires_at: params.expiresAt,
+      used_at: null,
+      revoked_at: null,
+      created_at: params.nowIso,
+    };
+    return this.withAccountRollback(user.id, () => {
+      for (const tok of this.actionTokens.values()) {
+        if (tok.user_id === user.id && !tok.used_at && !tok.revoked_at &&
+            (tok.purpose === 'admin_created_activation' || tok.purpose === 'password_reset')) {
+          tok.revoked_at = params.nowIso;
+        }
+      }
+      this.faultInjector?.('reissue_after_revoke');
+      this.actionTokens.set(token.id, token);
+      this.faultInjector?.('reissue_after_insert');
+      return { ok: true as const, user: { ...user }, token: { ...token } };
+    });
+  }
+
+  async completeActivationAtomically(params: {
+    tokenHash: string;
+    nowIso: string;
+    passwordHash: string;
+    policyVersion: string;
+  }): Promise<
+    | { ok: true; user: UserRecord }
+    | { ok: false; reason: 'invalid_token' | 'account_not_eligible' }
+  > {
+    const nowTs = Date.parse(params.nowIso);
+    let matchedTok: ActionTokenRecord | null = null;
+    for (const tok of this.actionTokens.values()) {
+      if (tok.token_hash === params.tokenHash && tok.purpose === 'admin_created_activation') {
+        matchedTok = tok;
+        break;
+      }
+    }
+    if (!matchedTok || matchedTok.used_at || matchedTok.revoked_at || Date.parse(matchedTok.expires_at) <= nowTs) {
+      return { ok: false, reason: 'invalid_token' };
+    }
+    const user = this.users.get(matchedTok.user_id);
+    if (!user || user.trashed_at || user.password_hash || (user.status !== 'pending' && user.status !== 'active')) {
+      return { ok: false, reason: 'account_not_eligible' };
+    }
+
+    const prevUser = { ...user };
+    const prevPref = this.preferences.get(user.id) ? { ...this.preferences.get(user.id)! } : null;
+    const prevTokSnapshot = new Map<string, { used_at: string | null; revoked_at: string | null }>();
+    for (const [id, t] of this.actionTokens.entries()) {
+      prevTokSnapshot.set(id, { used_at: t.used_at, revoked_at: t.revoked_at });
+    }
+    const prevConsentLen = this.consents.length;
+
+    try {
+      matchedTok.used_at = params.nowIso;
+      this.faultInjector?.('activation_after_consume');
+      for (const tok of this.actionTokens.values()) {
+        if (tok.user_id === user.id && tok.id !== matchedTok.id && !tok.used_at && !tok.revoked_at) {
+          tok.revoked_at = params.nowIso;
+        }
+      }
+      this.faultInjector?.('activation_after_revoke');
+
+      user.password_hash = params.passwordHash;
+      user.status = 'active';
+      user.disabled_at = null;
+      user.updated_at = params.nowIso;
+
+      this.faultInjector?.('activation_after_password');
+      const curPref = this.preferences.get(user.id);
+      this.preferences.set(user.id, {
+        user_id: user.id,
+        theme: curPref?.theme ?? 'system',
+        font_size: curPref?.font_size ?? 'normal',
+        privacy_contribution: 'none',
+        privacy_version: params.policyVersion,
+        terms_accepted_at: curPref?.terms_accepted_at ?? params.nowIso,
+        updated_at: params.nowIso,
+      });
+
+      this.faultInjector?.('activation_after_preferences');
+
+      this.consents.push(
+        {
+          id: crypto.randomUUID(),
+          user_id: user.id,
+          consent_type: 'terms',
+          choice: 'accepted',
+          policy_version: params.policyVersion,
+          actor_user_id: user.id,
+          changed_at: params.nowIso,
+        },
+        {
+          id: crypto.randomUUID(),
+          user_id: user.id,
+          consent_type: 'development_program',
+          choice: 'acknowledged_pilot_local',
+          policy_version: params.policyVersion,
+          actor_user_id: user.id,
+          changed_at: params.nowIso,
+        },
+      );
+      this.faultInjector?.('activation_after_consent');
+      return { ok: true, user: { ...user } };
+    } catch (err) {
+      this.users.set(user.id, prevUser);
+      if (prevPref) this.preferences.set(user.id, prevPref);
+      else this.preferences.delete(user.id);
+      for (const [id, snap] of prevTokSnapshot.entries()) {
+        const t = this.actionTokens.get(id);
+        if (t) {
+          t.used_at = snap.used_at;
+          t.revoked_at = snap.revoked_at;
+        }
+      }
+      this.consents.length = prevConsentLen;
+      throw err;
+    }
+  }
+
+  async completePasswordResetAtomically(params: {
+    tokenHash: string;
+    nowIso: string;
+    passwordHash: string;
+  }): Promise<
+    | { ok: true; user: UserRecord }
+    | { ok: false; reason: 'invalid_token' | 'account_not_eligible' }
+  > {
+    const nowTs = Date.parse(params.nowIso);
+    let matchedTok: ActionTokenRecord | null = null;
+    for (const tok of this.actionTokens.values()) {
+      if (tok.token_hash === params.tokenHash && tok.purpose === 'password_reset') {
+        matchedTok = tok;
+        break;
+      }
+    }
+    if (!matchedTok || matchedTok.used_at || matchedTok.revoked_at || Date.parse(matchedTok.expires_at) <= nowTs) {
+      return { ok: false, reason: 'invalid_token' };
+    }
+    const user = this.users.get(matchedTok.user_id);
+    if (!user || user.trashed_at || user.status !== 'active' || !user.password_hash) {
+      return { ok: false, reason: 'account_not_eligible' };
+    }
+
+    const token = matchedTok;
+    return this.withAccountRollback(user.id, () => {
+      token.used_at = params.nowIso;
+      this.faultInjector?.('reset_after_consume');
+      for (const tok of this.actionTokens.values()) {
+        if (tok.user_id === user.id && tok.purpose === 'password_reset' &&
+            tok.id !== token.id && !tok.used_at && !tok.revoked_at) {
+          tok.revoked_at = params.nowIso;
+        }
+      }
+      this.faultInjector?.('reset_after_revoke');
+      user.password_hash = params.passwordHash;
+      user.updated_at = params.nowIso;
+      this.faultInjector?.('reset_after_password');
+      for (const session of this.sessions.values()) {
+        if (session.user_id === user.id && !session.revoked_at) session.revoked_at = params.nowIso;
+      }
+      this.faultInjector?.('reset_after_sessions');
+      return { ok: true as const, user: { ...user } };
+    });
   }
 }

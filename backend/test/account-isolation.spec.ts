@@ -103,7 +103,8 @@ describe('13B — Account Isolation, RBAC & Deny-by-Default (AC03–AC04)', () =
     expect(continueRoom).toHaveBeenCalledWith('user-b-uuid', 'room-shared-1', true);
   });
 
-  it('AC03: same room_id across two accounts isolates room_memories SQL query and calculator state', async () => {
+  it.each(['lite', 'original'] as const)('AC03: same room_id across two accounts isolates room_memories SQL query and calculator state (%s)', async profile => {
+    mockEnv.aiProfile = profile;
     const sharedRoomUuid = '11111111-1111-4111-8111-111111111111';
     const pool = {
       query: vi.fn().mockImplementation(async (sql: string, params: unknown[]) => {
@@ -172,7 +173,7 @@ describe('13B — Account Isolation, RBAC & Deny-by-Default (AC03–AC04)', () =
     );
 
     // User B calls streamChat with the EXACT same sharedRoomUuid
-    const { res } = createMockRes();
+    const { res, parseEvents } = createMockRes();
     await chat.streamChat(
       {
         message: 'Bagaimana jika telat 2 bulan?',
@@ -184,12 +185,17 @@ describe('13B — Account Isolation, RBAC & Deny-by-Default (AC03–AC04)', () =
       { user: { id: 'user-b', role: 'user' } },
     );
 
+    expect(parseEvents().at(-1).type).toBe('done');
+    expect(parseEvents().some(event => event.type === 'error')).toBe(false);
     // room_memories query MUST include account_id='user-b'
     const memQueryCall = pool.query.mock.calls.find(([sql]) => String(sql).includes('room_memories'));
     expect(memQueryCall).toBeTruthy();
     expect(memQueryCall?.[1]).toEqual([sharedRoomUuid, 'user-b']);
 
-    // pg-boss job MUST include accountId='user-b'
+    // The purge filter reads data->>'accountId' from this actual producer call.
+    const memoryJobs = bossSend.mock.calls.filter(([name]) => name === 'room-memory-summarize');
+    expect(memoryJobs).toHaveLength(1);
+    expect(JSON.parse(JSON.stringify(memoryJobs[0][1])).accountId).toBe('user-b');
     expect(bossSend).toHaveBeenCalledWith(
       'room-memory-summarize',
       expect.objectContaining({ accountId: 'user-b', roomId: sharedRoomUuid }),
@@ -287,6 +293,9 @@ describe('13B — Account Isolation, RBAC & Deny-by-Default (AC03–AC04)', () =
     expect(resolveRoutePolicy('POST', '/api/chat/stream')).toBe('authenticated');
     expect(resolveRoutePolicy('GET', '/api/history/index')).toBe('authenticated');
     expect(resolveRoutePolicy('GET', '/api/admin/users')).toBe('admin');
+    expect(resolveRoutePolicy('GET', '/api/admin/trash')).toBe('admin');
+    for (const path of ['users/id/trash', 'users/id/activation-token', 'trash/id/restore', 'trash/id/purge'])
+      expect(resolveRoutePolicy('POST', '/api/admin/' + path)).toBe('admin');
     expect(resolveRoutePolicy('POST', '/api/rag/search')).toBe('admin');
     expect(resolveRoutePolicy('GET', '/api/unknown/internal')).toBe('admin');
 
@@ -339,6 +348,7 @@ describe('13B — Account Isolation, RBAC & Deny-by-Default (AC03–AC04)', () =
         return {
           input: { njopTotal: 5_000_000_000, jenisObjek: 'hunian' },
           result: { pokok: '1000000', denda: '0', total: '1000000' },
+          scenarios: [{ label: 'Hunian', object_category: 'hunian', result: { pokok: '1000000', denda: '0', total: '1000000' } }],
           summaryBlock: 'Simulasi User A: NJOP 5 miliar.',
         };
       }
@@ -377,6 +387,7 @@ describe('13B — Account Isolation, RBAC & Deny-by-Default (AC03–AC04)', () =
       { user: { id: 'user-a', role: 'user' } },
     );
 
+    expect(resA.parseEvents().at(-1).type).toBe('done');
     const calcMap = (chat as unknown as { calcSessionState: Map<string, { input: { njopTotal: number } }> })
       .calcSessionState;
     expect(calcMap.has(`user-a:${sharedRoom}`)).toBe(true);
@@ -417,6 +428,7 @@ describe('13B — Account Isolation, RBAC & Deny-by-Default (AC03–AC04)', () =
     const accounts = new Map<string, { revision: number; active_session_id: string | null; sessions_json: unknown[] }>();
     const makeClient = () => ({
       query: vi.fn().mockImplementation(async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('SELECT id FROM users')) return { rows: [{ id: params[0] }] };
         if (sql.includes('SELECT revision, sessions_json FROM account_history_state')) {
           const row = accounts.get(String(params[0])) ?? { revision: 0, active_session_id: null, sessions_json: [] };
           return { rows: [row] };

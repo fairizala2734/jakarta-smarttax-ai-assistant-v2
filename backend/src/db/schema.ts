@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   pgTable,
   uuid,
@@ -188,6 +189,11 @@ export const users = pgTable(
     approvedBy: uuid('approved_by'),
     approvedAt: timestamp('approved_at', { withTimezone: true }),
     disabledAt: timestamp('disabled_at', { withTimezone: true }),
+    trashedAt: timestamp('trashed_at', { withTimezone: true }),
+    trashPurgeAfter: timestamp('trash_purge_after', { withTimezone: true }),
+    trashPreviousStatus: text('trash_previous_status'),
+    trashedBy: uuid('trashed_by'),
+    trashCycleId: uuid('trash_cycle_id'),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -195,7 +201,11 @@ export const users = pgTable(
       .notNull()
       .defaultNow(),
   },
-  (table) => [index('idx_users_role_status').on(table.role, table.status)],
+  (table) => [
+    index('idx_users_role_status').on(table.role, table.status),
+    index('idx_users_trash_purge_after').on(table.trashPurgeAfter).where(sql`${table.trashedAt} IS NOT NULL`),
+    index('idx_users_trash_cycle_id').on(table.trashCycleId).where(sql`${table.trashCycleId} IS NOT NULL`),
+  ],
 );
 
 export const sessions = pgTable('sessions', {

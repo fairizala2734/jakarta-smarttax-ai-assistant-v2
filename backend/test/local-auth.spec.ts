@@ -41,7 +41,7 @@ vi.mock('../src/config/env', () => ({
   }),
 }));
 
-import { InMemoryAuthRepository } from '../src/auth/auth.repository';
+import { InMemoryAuthRepository, PgAuthRepository } from '../src/auth/auth.repository';
 import { AuthService, PRIVACY_POLICY_VERSION } from '../src/auth/auth.service';
 import { bootstrapInitialAdmin } from '../src/auth/bootstrap-admin';
 import { countUnicodeChars, hashOpaqueToken, hashPassword, isArgon2Available, validatePasswordPolicy, verifyPassword } from '../src/auth/password';
@@ -127,6 +127,113 @@ describe('13A â€” Local Auth, Argon2id, Activation Paths, Sessions & CSRF (AC01â
     await expect(auth.adminSetUserRole(first.admin.id, first.admin.id, 'user')).rejects.toThrow(
       /Admin aktif terakhir/,
     );
+  });
+
+  it('AC1â€“3: legacy activation, wrong purpose, reissue, rollback and concurrent submit', async () => {
+    const { admin } = await bootstrapInitialAdmin(repo, {
+      name: 'Admin Test', username: 'admin.test', email: 'admin@test.local', password: VALID_PASS_1,
+    });
+    const input = { name: 'Demo User', username: 'demo.user', email: 'demo@test.local', role: 'user' as const };
+    const snapshot = () => structuredClone([repo.users, repo.actionTokens, repo.preferences, repo.consents, repo.sessions]);
+    const rollback = async (stage: string, run: () => Promise<unknown>) => {
+      const before = snapshot();
+      repo.faultInjector = point => {
+        if (point !== stage) return;
+        expect(snapshot()).not.toEqual(before);
+        throw Error(stage);
+      };
+      try {
+        await expect(run()).rejects.toThrow(stage);
+        expect(snapshot()).toEqual(before);
+      } finally { repo.faultInjector = undefined; }
+    };
+    for (const stage of ['create_after_user', 'create_after_token'])
+      await rollback(stage, () => auth.adminCreateUserAccount(admin.id, input));
+    const created = await auth.adminCreateUserAccount(admin.id, input);
+    const id = created.user.id;
+    await expect(auth.adminApproveUser(admin.id, id)).rejects.toThrow();
+    await repo.updateUserStatus(id, 'active');
+    expect((await auth.adminListUsers()).find(u => u.id === id)?.account_state).toBe('awaiting_activation');
+    await expect(auth.adminIssuePasswordResetToken(admin.id, id)).rejects.toThrow();
+    const credentials = { password: VALID_PASS_1, password_confirm: VALID_PASS_1 };
+    const activate = (token: string) => auth.activateAccountWithToken({
+      ...credentials, token, terms_accepted: true, policy_version: PRIVACY_POLICY_VERSION,
+    });
+    await repo.createActionToken({ user_id: id, created_by: admin.id, token_hash: hashOpaqueToken('wrong'),
+      purpose: 'password_reset', expires_at: new Date(Date.now() + 60000).toISOString() });
+    await expect(auth.resetPasswordWithToken({ new_password: VALID_PASS_1, new_password_confirm: VALID_PASS_1, token: 'wrong' })).rejects.toThrow();
+    await expect(activate('wrong')).rejects.toThrow();
+    await expect(auth.resetPasswordWithToken({ new_password: VALID_PASS_1, new_password_confirm: VALID_PASS_1, token: created.activation_token })).rejects.toThrow();
+    for (const stage of ['reissue_after_revoke', 'reissue_after_insert'])
+      await rollback(stage, () => auth.adminReissueActivationToken(admin.id, id));
+    const next = await auth.adminReissueActivationToken(admin.id, id);
+    await expect(activate(created.activation_token)).rejects.toThrow();
+    expect((await repo.completeActivationAtomically({ tokenHash: hashOpaqueToken(next.activation_token),
+      passwordHash: 'fixture', nowIso: next.expires_at, policyVersion: PRIVACY_POLICY_VERSION })).ok).toBe(false);
+    for (const stage of ['activation_after_consume', 'activation_after_revoke', 'activation_after_password',
+      'activation_after_preferences', 'activation_after_consent'])
+      await rollback(stage, () => activate(next.activation_token));
+    const outcomes = await Promise.allSettled([activate(' ' + next.activation_token + ' '), activate(next.activation_token)]);
+    expect(outcomes.filter(x => x.status === 'fulfilled')).toHaveLength(1);
+    expect(await repo.listConsentHistory(id)).toHaveLength(2);
+    expect((await auth.login({ identifier: input.username, password: VALID_PASS_1 }, {})).user.id).toBe(id);
+    for (const key of ['first', 'second']) {
+      await repo.createActionToken({ user_id: id, created_by: admin.id, token_hash: key,
+        purpose: 'password_reset', expires_at: new Date(Date.now() + 60000).toISOString() });
+    }
+    const reset = () => repo.completePasswordResetAtomically({
+      tokenHash: 'first', passwordHash: 'replacement', nowIso: new Date().toISOString(),
+    });
+    expect(await repo.listActiveSessions(id)).toHaveLength(1);
+    for (const stage of ['reset_after_consume', 'reset_after_revoke', 'reset_after_password', 'reset_after_sessions'])
+      await rollback(stage, reset);
+    expect((await reset()).ok).toBe(true);
+    expect((await repo.findUserById(id))?.password_hash).toBe('replacement');
+    expect(await repo.listActiveSessions(id)).toHaveLength(0);
+    expect((await reset()).ok).toBe(false);
+    expect([...repo.actionTokens.values()].find(t => t.token_hash === 'second')?.revoked_at).toBeTruthy();
+  });
+
+  it('AC5: trash hides and reserves identity, rejects old credentials and reuse gets a fresh UUID', async () => {
+    const { admin } = await bootstrapInitialAdmin(repo, {
+      name: 'Admin Test', username: 'admin.test', email: 'admin@test.local', password: VALID_PASS_1,
+    });
+    const data = { name: 'Demo User', username: 'demo.user', email: 'demo@test.local' };
+    const created = await auth.adminCreateUserAccount(admin.id, data);
+    const id = created.user.id;
+    const user = repo.users.get(id)!;
+    user.trashed_at = new Date().toISOString();
+    expect((await auth.adminListUsers()).some(u => u.id === id)).toBe(false);
+    await expect(auth.adminCreateUserAccount(admin.id, data)).rejects.toThrow();
+    await expect(auth.adminCreateUserAccount(admin.id, { ...data, email: 'second@test.local' })).rejects.toThrow();
+    await expect(auth.adminReissueActivationToken(admin.id, id)).rejects.toThrow();
+    await expect(auth.activateAccountWithToken({ token: created.activation_token, password: VALID_PASS_1,
+      password_confirm: VALID_PASS_1, terms_accepted: true, policy_version: PRIVACY_POLICY_VERSION })).rejects.toThrow();
+    await expect(auth.adminApproveUser(admin.id, id)).rejects.toThrow();
+    await expect(auth.adminSetUserDisabled(admin.id, id, false)).rejects.toThrow();
+    await expect(auth.adminSetUserRole(admin.id, id, 'admin')).rejects.toThrow();
+    repo.users.delete(id); // simulate committed PostgreSQL purge
+    const replacement = await auth.adminCreateUserAccount(admin.id, data);
+    expect(replacement.user.id).not.toBe(id);
+    expect(await repo.listConsentHistory(replacement.user.id)).toEqual([]);
+  });
+
+  it('AC3: PostgreSQL adapter locks owner before conditional consume and rolls back consent failure', async () => {
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes('INSERT INTO user_consent_history')) throw Error('inject');
+      if (sql.includes('SELECT * FROM account_action_tokens')) return { rows: [{ id: 'token', user_id: 'id', expires_at: new Date(Date.now() + 60000) }] };
+      return { rowCount: 1, rows: [{ id: 'id', status: 'pending' }] };
+    });
+    const client = { query, release: vi.fn() };
+    const adapter = new PgAuthRepository({ connect: async () => client } as never);
+    await expect(adapter.completeActivationAtomically({ tokenHash: 'fixture', passwordHash: 'fixture',
+      nowIso: new Date().toISOString(), policyVersion: PRIVACY_POLICY_VERSION })).rejects.toThrow(/inject/);
+    const statements = query.mock.calls.map(([sql]) => sql);
+    expect(statements[2]).toContain('FOR UPDATE');
+    expect(statements[3]).toContain('expires_at > clock_timestamp()');
+    expect(statements.at(-1)).toBe('ROLLBACK');
+    expect(statements).not.toContain('COMMIT');
+    expect(client.release).toHaveBeenCalledOnce();
   });
 
   it('AC01: all 3 activation paths work and reject pending, duplicate identity, wrong recipient, and reused tokens', async () => {
@@ -835,5 +942,105 @@ describe('13A â€” Local Auth, Argon2id, Activation Paths, Sessions & CSRF (AC01â
       const stillRevokedRow = await repo.findSessionByTokenHash(hashOpaqueToken(loginLogout.rawSessionToken));
       expect(stillRevokedRow?.idle_expires_at).toBe(revokedRow?.idle_expires_at);
     }
+  });
+});
+
+describe('AC3 PostgreSQL adapter transaction boundaries', () => {
+  const nowIso = '2026-01-01T00:00:00Z';
+  const expiresAt = '2026-01-02T00:00:00Z';
+  const params = { tokenHash: 'fixture', passwordHash: 'replacement', userId: 'account', adminId: 'actor', nowIso, expiresAt };
+  const ownerLock = 'SELECT * FROM users WHERE id = $1 FOR UPDATE';
+
+  it.each(['create', 'reissue', 'reset'])('%s commits in order or rolls back its final write', async action => {
+    const order = action === 'create' ? ['INSERT INTO users', 'INSERT INTO account_action_tokens'] :
+      action === 'reissue' ? ['SELECT id FROM users', ownerLock, 'SELECT 1 FROM account_action_tokens',
+        'UPDATE account_action_tokens SET revoked_at', 'INSERT INTO account_action_tokens'] :
+      ['SELECT * FROM account_action_tokens', ownerLock, 'UPDATE account_action_tokens SET used_at',
+        'UPDATE account_action_tokens SET revoked_at', 'UPDATE users SET password_hash', 'UPDATE sessions SET revoked_at'];
+    for (const fail of [true, false]) {
+      const statements: string[] = [];
+      const query = vi.fn(async (text: string, args?: unknown[]) => {
+        const sql = text.replace(/\s+/g, ' ').trim();
+        statements.push(sql);
+        if (sql.startsWith('SELECT id FROM users')) {
+          expect(sql).toMatch(/role = 'admin'.*status = 'active'.*trashed_at.*FOR SHARE$/);
+          expect(args).toEqual(['actor']);
+        }
+        if (sql.startsWith('SELECT * FROM users')) expect(args).toEqual(['account']);
+        if (sql.startsWith('INSERT INTO account_action_tokens')) {
+          expect(sql).toContain("'admin_created_activation'");
+          expect(args).toEqual(['account', 'fixture', 'actor', expiresAt]);
+        }
+        if (sql.includes('SET used_at')) {
+          expect(sql).toContain("purpose = 'password_reset'");
+          expect(sql).toContain('used_at IS NULL AND revoked_at IS NULL');
+          expect(sql).toContain('expires_at > clock_timestamp()');
+          expect(args).toEqual(['token', nowIso, 'fixture', 'account']);
+        }
+        if (action === 'reissue' && sql.startsWith('UPDATE account_action_tokens')) {
+          expect(sql).toContain("purpose IN ('admin_created_activation', 'password_reset')");
+          expect(args).toEqual(['account', nowIso]);
+        }
+        if (sql.startsWith('UPDATE sessions')) expect(args).toEqual(['account']);
+        if (fail && sql.startsWith(order.at(-1)!)) throw Error('statement failed');
+        const token = { id: 'token', user_id: 'account', expires_at: expiresAt, created_at: nowIso };
+        const account = { id: 'account', status: action === 'reset' ? 'active' : 'pending',
+          password_hash: action === 'reset' ? 'original' : null };
+        return { rowCount: 1, rows: [sql.includes('account_action_tokens') ? token : account] };
+      });
+      const release = vi.fn();
+      const connect = vi.fn(async () => ({ query, release }));
+      const adapter = new PgAuthRepository({ connect } as never);
+      const result = action === 'create' ? adapter.createUserWithActivationTokenAtomically({
+        ...params, createdBy: 'actor', user: { email: 'a@example.invalid', email_normalized: 'a@example.invalid',
+          name: 'Example', username: 'demo', username_normalized: 'demo', role: 'user', status: 'pending', password_hash: null },
+      }) : action === 'reissue' ? adapter.reissueActivationTokenAtomically(params) : adapter.completePasswordResetAtomically(params);
+      if (fail) await expect(result).rejects.toThrow('statement failed');
+      else await expect(result).resolves.toMatchObject({ user: { id: 'account' } });
+      expect(statements).toHaveLength(order.length + 2);
+      expect(statements[0]).toBe('BEGIN');
+      order.forEach((prefix, i) => expect(statements[i + 1].startsWith(prefix)).toBe(true));
+      expect(statements.at(-1)).toBe(fail ? 'ROLLBACK' : 'COMMIT');
+      expect(connect).toHaveBeenCalledOnce();
+      expect(release).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('two activation clients read the same unused token but only one commits after the row lock', async () => {
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    let unlock!: () => void;
+    const committed = new Promise<void>(resolve => { unlock = resolve; });
+    let waiting = false;
+    let active = false;
+    let consumes = 0;
+    const traces: string[][] = [];
+    const connect = async () => {
+      const trace: string[] = [];
+      const first = traces.length === 0;
+      traces.push(trace);
+      return { release: vi.fn(), query: async (sql: string) => {
+        trace.push(sql);
+        if (sql.startsWith('SELECT * FROM account_action_tokens')) {
+          expect(active).toBe(false);
+          return { rows: [{ id: 'token', user_id: 'account', expires_at: expiresAt }] };
+        }
+        if (sql === ownerLock) {
+          if (first) await gate;
+          else { waiting = true; await committed; }
+        }
+        if (sql.includes('SET used_at')) consumes++;
+        if (sql === 'COMMIT') { active = true; unlock(); }
+        return { rowCount: 1, rows: [{ id: 'account', status: active ? 'active' : 'pending',
+          password_hash: active ? 'replacement' : null }] };
+      } };
+    };
+    const adapter = new PgAuthRepository({ connect } as never);
+    const submit = () => adapter.completeActivationAtomically({ ...params, policyVersion: PRIVACY_POLICY_VERSION });
+    const both = Promise.all([submit(), submit()]);
+    try { await vi.waitFor(() => expect(waiting).toBe(true)); } finally { resume(); }
+    expect((await both).map(r => r.ok)).toEqual([true, false]);
+    expect(consumes).toBe(1);
+    expect(traces.map(t => t.at(-1))).toEqual(['COMMIT', 'ROLLBACK']);
   });
 });

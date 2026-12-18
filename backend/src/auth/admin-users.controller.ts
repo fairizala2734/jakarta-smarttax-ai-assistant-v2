@@ -1,3 +1,4 @@
+import { AccountTrashService } from './account-trash.service';
 import {
   Body,
   Controller,
@@ -15,11 +16,44 @@ import type { AuthenticatedRequest } from './session.guard';
 
 @Controller('api/admin')
 export class AdminUsersController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(private readonly authService: AuthService, private readonly trash: AccountTrashService) {}
 
   private actorId(req: AuthenticatedRequest): string {
     if (!req.authContext) throw new UnauthorizedException();
     return req.authContext.user.id;
+  }
+
+  @Get('trash')
+  listTrash() {
+    return this.trash.listTrashedUsers();
+  }
+
+  @Post('users/:id/activation-token')
+  @HttpCode(200)
+  reissue(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.authService.adminReissueActivationToken(this.actorId(req), id);
+  }
+
+  @Post('users/:id/trash')
+  @HttpCode(200)
+  move(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.trash.moveToTrash(this.actorId(req), id);
+  }
+
+  @Post('trash/:id/restore')
+  @HttpCode(200)
+  restore(@Req() req: AuthenticatedRequest, @Param('id') id: string, @Body('cycle') cycle: string) {
+    return this.trash.restoreFromTrash(this.actorId(req), id, cycle);
+  }
+
+  @Post('trash/:id/purge')
+  @HttpCode(200)
+  purge(@Req() req: AuthenticatedRequest, @Param('id') id: string,
+    @Body() body: { cycle: string; username: string; count: number }) {
+    return this.trash.purgeAccountPermanently({
+      mode: 'manual', actorAdminId: this.actorId(req), targetUserId: id,
+      expectedCycleId: body?.cycle, confirmUsername: body?.username, expectedConversationCount: body?.count,
+    });
   }
 
   @Get('users')

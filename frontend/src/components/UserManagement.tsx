@@ -1,5 +1,6 @@
 "use client";
 
+import AccountTrash, { labels, type TrashRow } from "./AccountTrash";
 import React, { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import type { AppRole, LocalUser } from "@/lib/account";
@@ -23,7 +24,11 @@ interface InvitationRow {
  * - Create accounts by Admin with one-time self-service activation token (Admin never sees password)
  */
 export default function UserManagement() {
-  const [users, setUsers] = useState<LocalUser[]>([]);
+  const [users, setUsers] = useState<(LocalUser & { account_state: keyof typeof labels })[]>([]);
+  const [trash, setTrash] = useState<TrashRow[] | null>(null);
+  const [loadedAt, setLoadedAt] = useState(0);
+  const [showTrash, switchTab] = useState(false);
+  const submitting = React.useRef(false);
   const [invitations, setInvitations] = useState<InvitationRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -44,10 +49,15 @@ export default function UserManagement() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [uRes, iRes] = await Promise.all([
+      const [uRes, iRes, items] = await Promise.all([
         apiFetch("/api/admin/users"),
         apiFetch("/api/admin/invitations"),
+        apiFetch("/api/admin/trash")
+          .then(async res => res.ok ? (await res.json()).items : null)
+          .catch(() => null),
       ]);
+      setTrash(Array.isArray(items) ? items : null);
+      setLoadedAt(Date.now());
       if (uRes.ok) {
         const uData = await uRes.json();
         setUsers(Array.isArray(uData.users) ? uData.users : []);
@@ -57,6 +67,7 @@ export default function UserManagement() {
         setInvitations(Array.isArray(iData.invitations) ? iData.invitations : []);
       }
     } catch {
+      setTrash(null);
       setStatusMsg({ kind: "err", text: "Gagal memuat daftar pengguna." });
     } finally {
       setLoading(false);
@@ -68,7 +79,10 @@ export default function UserManagement() {
   }, [loadData]);
 
   const runAction = async (path: string, body?: Record<string, unknown>, successText?: string) => {
+    if (submitting.current) return null;
+    submitting.current = true;
     setBusy(true);
+    setIssuedTokenBanner(null);
     setStatusMsg(null);
     try {
       const res = await apiFetch(path, {
@@ -88,6 +102,7 @@ export default function UserManagement() {
       setStatusMsg({ kind: "err", text: "Gagal terhubung ke server." });
       return null;
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
@@ -126,7 +141,7 @@ export default function UserManagement() {
     );
     if (data?.activation_token) {
       setIssuedTokenBanner({
-        label: `Token Aktivasi untuk @${data.user?.username}`,
+        label: `Token Aktivasi (Masuk → Aktivasi Akun, 24 jam) untuk @${data.user?.username}`,
         token: data.activation_token,
         expiresAt: data.expires_at,
       });
@@ -145,7 +160,7 @@ export default function UserManagement() {
     );
     if (data?.reset_token) {
       setIssuedTokenBanner({
-        label: `Token Pemulihan Kata Sandi (30 menit) untuk @${u.username}`,
+        label: `Token Pemulihan Kata Sandi (Masuk → Lupa Kata Sandi, 30 menit) untuk @${u.username}`,
         token: data.reset_token,
         expiresAt: data.expires_at,
       });
@@ -170,9 +185,16 @@ export default function UserManagement() {
             Berlaku hingga {new Date(issuedTokenBanner.expiresAt).toLocaleString("id-ID")} ·
             Salin sekarang; token tidak ditampilkan ulang.
           </small>
+          <button className="q-btn" onClick={() => setIssuedTokenBanner(null)}>Tutup</button>
         </div>
       )}
 
+      <div className="q-toolbar-row" role="group" aria-label="Manajemen pengguna">
+        <button className="q-btn" aria-pressed={!showTrash} onClick={() => switchTab(false)}>Pengguna</button>
+        <button className="q-btn" aria-pressed={showTrash} onClick={() => switchTab(true)}>Trash ({trash?.length ?? "–"})</button>
+      </div>
+      {showTrash ? (trash ? <AccountTrash items={trash} loadedAt={loadedAt} busy={busy} run={runAction} />
+        : <p role="status">{loading ? "Memuat…" : "Trash belum tersedia. Periksa migrasi 0014 dan koneksi."}</p>) : <>
       <section className="q-section-card">
         <h3>Daftar Pengguna ({users.length})</h3>
         {loading ? (
@@ -203,10 +225,20 @@ export default function UserManagement() {
                       {u.unit_kerja && <div className="q-muted">{u.unit_kerja}</div>}
                     </td>
                     <td>{u.role === "admin" ? "Admin" : "User"}</td>
-                    <td>{u.status || "active"}</td>
+                    <td>{labels[u.account_state] ?? labels.ambiguous}</td>
                     <td>
                       <div className="q-toolbar-row">
-                        {u.status === "pending" && (
+                        {u.account_state === "awaiting_activation" && (
+                          <button className="q-btn" disabled={busy} onClick={async () => {
+                            if (!window.confirm("Batalkan token lama dan terbitkan token aktivasi baru?")) return;
+                            const data = await runAction(`/api/admin/users/${u.id}/activation-token`);
+                            if (data?.activation_token) setIssuedTokenBanner({
+                              label: `Token Aktivasi (Masuk → Aktivasi Akun, 24 jam) untuk @${u.username}`,
+                              token: data.activation_token, expiresAt: data.expires_at,
+                            });
+                          }}>Terbitkan Ulang Token Aktivasi</button>
+                        )}
+                        {u.account_state === "awaiting_approval" && (
                           <>
                             <button
                               type="button"
@@ -223,14 +255,14 @@ export default function UserManagement() {
                               className="q-btn danger"
                               disabled={busy}
                               onClick={() =>
-                                void runAction(`/api/admin/users/${u.id}/reject`, undefined, "Pendaftaran ditolak.")
+                                window.confirm("Tolak pendaftaran ini?") && void runAction(`/api/admin/users/${u.id}/reject`, undefined, "Pendaftaran ditolak.")
                               }
                             >
                               Tolak
                             </button>
                           </>
                         )}
-                        {u.status === "active" && (
+                        {u.account_state === "active" && (
                           <>
                             <button
                               type="button"
@@ -252,7 +284,7 @@ export default function UserManagement() {
                               disabled={busy}
                               onClick={() => void handleIssueReset(u)}
                             >
-                              Token Reset
+                              Reset Password
                             </button>
                             <button
                               type="button"
@@ -273,14 +305,14 @@ export default function UserManagement() {
                               className="q-btn danger"
                               disabled={busy}
                               onClick={() =>
-                                void runAction(`/api/admin/users/${u.id}/disable`, undefined, "Akun dinonaktifkan.")
+                                window.confirm("Nonaktifkan akun dan cabut semua sesi?") && void runAction(`/api/admin/users/${u.id}/disable`, undefined, "Akun dinonaktifkan.")
                               }
                             >
                               Nonaktifkan
                             </button>
                           </>
                         )}
-                        {u.status === "disabled" && (
+                        {u.account_state === "disabled" && (
                           <button
                             type="button"
                             className="q-btn primary"
@@ -289,9 +321,14 @@ export default function UserManagement() {
                               void runAction(`/api/admin/users/${u.id}/enable`, undefined, "Akun diaktifkan kembali.")
                             }
                           >
-                            Aktifkan
+                            Aktifkan Kembali
                           </button>
                         )}
+                        {["awaiting_activation", "awaiting_approval", "disabled", "rejected"].includes(u.account_state) &&
+                          <button className="q-btn danger" disabled={busy || !trash} onClick={() => {
+                            if (window.confirm(`Pindahkan @${u.username} ke Trash? Sesi dan token dicabut. Akun dihapus permanen setelah 30 hari.`))
+                              void runAction(`/api/admin/users/${u.id}/trash`, undefined, "Akun dipindahkan ke Trash.");
+                          }}>Hapus</button>}
                       </div>
                     </td>
                   </tr>
@@ -376,6 +413,7 @@ export default function UserManagement() {
           </form>
         </section>
       </div>
+    </>}
     </div>
   );
 }

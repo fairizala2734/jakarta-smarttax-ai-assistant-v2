@@ -18,13 +18,15 @@ export default function TermsPrivacyPage() {
     setAuthNotice,
   } = useAuthShell();
 
+  const sending = React.useRef(false);
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
   const isAcceptanceMode = Boolean(!user && registrationDraft);
 
   const handleConfirmAccept = async () => {
-    if (!registrationDraft || busy) return;
+    if (!registrationDraft || busy || sending.current) return;
+    sending.current = true;
     setBusy(true);
     setErrorMessage("");
     try {
@@ -75,6 +77,7 @@ export default function TermsPrivacyPage() {
     } catch {
       setErrorMessage("Belum dapat terhubung ke server. Coba lagi sebentar.");
     } finally {
+      sending.current = false;
       setBusy(false);
     }
   };

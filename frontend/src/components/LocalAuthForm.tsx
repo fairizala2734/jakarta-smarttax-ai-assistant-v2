@@ -23,12 +23,13 @@ export default function LocalAuthForm({ pageMode }: LocalAuthFormProps) {
     toggleTheme,
     registrationDraft,
     setRegistrationDraft,
+    clearRegistrationDraft,
     authNotice,
     setAuthNotice,
     completeAuthentication,
   } = useAuthShell();
 
-  const [subMode, setSubMode] = useState<"default" | "activate" | "reset">("default");
+  const [subMode, setSubMode] = useState<"default" | "activate" | "reset">(registrationDraft?.flow === "activate" ? "activate" : "default");
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState("");
   const [infoNotice, setInfoNotice] = useState(authNotice || "");
@@ -49,10 +50,10 @@ export default function LocalAuthForm({ pageMode }: LocalAuthFormProps) {
     registrationDraft?.flow === "register" ? registrationDraft.unitKerja : "",
   );
   const [password, setPassword] = useState(
-    registrationDraft?.flow === "register" ? registrationDraft.password : "",
+    registrationDraft ? registrationDraft.password : "",
   );
   const [passwordConfirm, setPasswordConfirm] = useState(
-    registrationDraft?.flow === "register" ? registrationDraft.passwordConfirm : "",
+    registrationDraft ? registrationDraft.passwordConfirm : "",
   );
   const [inviteToken, setInviteToken] = useState(
     registrationDraft?.flow === "register" ? registrationDraft.inviteToken : "",
@@ -177,6 +178,7 @@ export default function LocalAuthForm({ pageMode }: LocalAuthFormProps) {
     router.push("/ketentuan-privasi");
   };
 
+  const resetting = React.useRef(false);
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError("");
@@ -194,6 +196,8 @@ export default function LocalAuthForm({ pageMode }: LocalAuthFormProps) {
       setFormError("Konfirmasi kata sandi baru tidak cocok.");
       return;
     }
+    if (resetting.current) return;
+    resetting.current = true;
     setBusy(true);
     try {
       const res = await apiFetch("/api/auth/reset-password", {
@@ -210,6 +214,7 @@ export default function LocalAuthForm({ pageMode }: LocalAuthFormProps) {
         setFormError(data?.message || "Token pemulihan tidak valid, sudah digunakan, atau kedaluwarsa.");
         return;
       }
+      clearRegistrationDraft();
       setActionToken("");
       setPassword("");
       setPasswordConfirm("");
@@ -220,6 +225,7 @@ export default function LocalAuthForm({ pageMode }: LocalAuthFormProps) {
     } catch {
       setFormError("Belum dapat terhubung ke server. Coba lagi sebentar.");
     } finally {
+      resetting.current = false;
       setBusy(false);
     }
   };
@@ -515,7 +521,14 @@ export default function LocalAuthForm({ pageMode }: LocalAuthFormProps) {
               Lanjut ke ketentuan
             </button>
             <div className="auth-secondary-row">
-              <button type="button" className="auth-inline-link" onClick={() => setSubMode("default")}>
+              <button type="button" className="auth-inline-link" disabled={busy} onClick={() => {
+                clearRegistrationDraft();
+                setActionToken("");
+                setPassword("");
+                setPasswordConfirm("");
+                setFormError("");
+                setSubMode("default");
+              }}>
                 Kembali ke Masuk
               </button>
             </div>
@@ -565,7 +578,14 @@ export default function LocalAuthForm({ pageMode }: LocalAuthFormProps) {
               {busy ? "Menyimpan…" : "Simpan Kata Sandi Baru"}
             </button>
             <div className="auth-secondary-row">
-              <button type="button" className="auth-inline-link" onClick={() => setSubMode("default")}>
+              <button type="button" className="auth-inline-link" disabled={busy} onClick={() => {
+                clearRegistrationDraft();
+                setActionToken("");
+                setPassword("");
+                setPasswordConfirm("");
+                setFormError("");
+                setSubMode("default");
+              }}>
                 Kembali ke Masuk
               </button>
             </div>
