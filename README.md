@@ -124,10 +124,74 @@ Pastikan **Docker PostgreSQL (`:5432`)** sudah berjalan, lalu buka 3 terminal (a
 ```powershell
 # Backend build & unit test (Vitest)
 cd backend
+npm run typecheck
+npm run test
 npm run build
-npx vitest run
 
-# Frontend typecheck
+# Frontend typecheck, unit test & build
 cd ..\frontend
-npx tsc --noEmit
+.\node_modules\.bin\tsc.cmd --noEmit
+npm test
+npm run build
 ```
+
+---
+
+## Aktivasi Akun Lokal, Sesi Wajib & Prosedur Transfer History (Tahap B — Operator)
+
+Autentikasi lokal **wajib aktif** di seluruh lingkungan JST v2 (tidak ada mode bypass `local-developer`, dan `AUTH_ENABLED=false` tidak lagi memberikan akses otomatis). Tamu yang membuka `http://localhost:3002/` diarahkan ke `/login`, sedangkan pemilik sesi valid langsung masuk ruang chat.
+
+### Kebijakan Durasi Sesi Default (Admin & User)
+
+- **Idle timeout (`SESSION_IDLE_TTL_MS`):** default `604800000` ms (**7 hari**). Diperbarui pada setiap verifikasi sesi yang berhasil (`idle_expires_at = min(now + idle_ttl, expires_at)`), termasuk permintaan API berkala yang terautentikasi (misalnya polling dashboard).
+- **Absolute timeout (`SESSION_ABSOLUTE_TTL_MS`):** default `2592000000` ms (**30 hari** sejak login). Batas mutlak yang juga ditulis ke atribut `Expires` cookie persisten (`HttpOnly`, `SameSite=Lax`, ditambah `Secure` jika `SESSION_COOKIE_SECURE=true`).
+- Menutup dan membuka kembali browser tanpa menghapus cookie tetap mempertahankan sesi selama belum melewati batas idle atau absolut. **Anjuran keamanan:** pada perangkat bersama, selalu klik **Keluar** (logout manual segera mencabut sesi di server dan menghapus cookie).
+
+### Prasyarat & Urutan Eksekusi Tahap B (Hanya dengan Izin Eksplisit Pengguna)
+
+Entry point CLI operator hasil build berada di `backend/dist/auth/account-setup.cli.js`. CLI **tidak** memuat `.env`, **tidak** memakai URL fallback, dan **menolak** pengiriman password/DSN lewat argumen perintah (`argv`).
+
+```powershell
+# 0. Cek bantuan CLI (tanpa koneksi DB)
+cd backend
+node dist/auth/account-setup.cli.js --help
+```
+
+1. **Konfirmasi target tunggal & hentikan penulisan:**
+   - Pastikan instance PostgreSQL JST v2, port, volume, dan profil (`lite` = `vector(384)`, `original` = `vector(1024)`) terisolasi. Jangan menyimpulkan target dari nama branch.
+   - Minta pengguna menyelesaikan sinkronisasi tab/draf browser sebelum peralihan, lalu bekukan penulisan dan selesaikan antrean `room-memory-summarize`.
+   - Setel DSN operator **hanya di variabel lingkungan sesi shell** (jangan simpan di repo/log):
+     ```powershell
+     $env:JST_OPERATOR_DATABASE_URL = "postgresql://<user>:<password>@127.0.0.1:<port>/<db_name>"
+     ```
+2. **Inventaris baca-saja & Backup penuh di luar repo:**
+   ```powershell
+   node dist/auth/account-setup.cli.js inspect --profile <lite|original> --confirm-target <db_name> --expected-port <port>
+   ```
+   - Buat backup penuh (`pg_dump`) di luar repo dan buktikan pemulihan pada instance terisolasi dengan profil yang sama.
+   - Jika `schema_state = partial_0013` atau `base_missing`, **hentikan**. Jika `migration_0013_missing`, terapkan `backend/src/db/migrations/0013_local_accounts.sql` secara eksplisit setelah backup terverifikasi, lalu ulangi `inspect`.
+3. **Siapkan Admin & User terpisah:**
+   - Jika `active_admins = 0`, jalankan bootstrap Admin pertama secara interaktif (password dibaca tersembunyi di TTY):
+     ```powershell
+     node dist/auth/account-setup.cli.js bootstrap-admin --profile <lite|original> --confirm-target <db_name> --name "<Nama Admin>" --username "<username_admin>" --email "<email_admin>"
+     ```
+   - Jika sudah ada Admin aktif, pilih 1 UUID Admin tujuan secara eksplisit (jangan memilih otomatis jika >1 Admin).
+   - Siapkan akun User biasa melalui **Dashboard Admin → Manajemen Pengguna** (token aktivasi sekali pakai, password pribadi, dan persetujuan oleh User sendiri).
+   - Verifikasi login kedua akun di `http://localhost:3002`, uji tutup/buka browser dan logout sebelum lanjut ke transfer history.
+4. **Simulasi (`plan-history`) & Transfer Transaksional (`apply-history`):**
+   - Pastikan penulisan dibekukan dan backup terbaru tersedia. Jalankan simulasi baca-saja untuk **satu sumber legacy terkonfirmasi** (`local-developer` atau `local-default`):
+     ```powershell
+     node dist/auth/account-setup.cli.js plan-history --profile <lite|original> --confirm-target <db_name> --source <local-developer|local-default> --target-admin <admin_uuid>
+     ```
+   - Tinjau ringkasan hitungan dan `plan_fingerprint` bersama pengguna. **Berhenti dan tunggu persetujuan eksplisit.** Jika data berubah, ulangi `plan-history`.
+   - Eksekusi transfer atomik satu transaksi:
+     ```powershell
+     node dist/auth/account-setup.cli.js apply-history --profile <lite|original> --confirm-target <db_name> --source <local-developer|local-default> --target-admin <admin_uuid> --plan-fingerprint <sha256_dari_plan> --backup-verified --writes-frozen --confirm-apply
+     ```
+5. **Verifikasi pasca-transfer (`verify`) & Pembukaan kembali:**
+   ```powershell
+   node dist/auth/account-setup.cli.js verify --profile <lite|original> --confirm-target <db_name> --source <local-developer|local-default> --target-admin <admin_uuid> --expected-rooms <n> --expected-messages <n> --expected-revision <rev>
+   ```
+   - Bersihkan `$env:JST_OPERATOR_DATABASE_URL` dari sesi shell setelah selesai.
+   - Uji login Admin di `http://localhost:3002`, cek sidebar, room lama & baru, `pinned`/`saved`, sitasi, dan pastikan akun User tidak dapat melihat atau mengubah riwayat Admin.
+   - **Rollback:** Kegagalan sebelum `COMMIT` otomatis di-`ROLLBACK`. Jika terjadi kegagalan setelah `COMMIT`, pulihkan hanya melalui operator berizin dari backup teruji di target terisolasi; jangan pernah membuka kembali bypass login sebagai pemulihan.

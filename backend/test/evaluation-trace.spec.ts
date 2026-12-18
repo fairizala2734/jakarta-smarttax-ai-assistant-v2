@@ -24,11 +24,12 @@ function makeHit(index: number, overrides: Partial<SearchHit> = {}): SearchHit {
 }
 
 describe('evaluation-trace.util (12B)', () => {
-  it('only allows evaluation_trace in authorized local mode when explicitly opted in', () => {
-    expect(canAttachEvaluationTrace({ evaluationCapture: false, authEnabled: false })).toBe(false);
-    expect(canAttachEvaluationTrace({ evaluationCapture: undefined, authEnabled: false })).toBe(false);
-    expect(canAttachEvaluationTrace({ evaluationCapture: true, authEnabled: false })).toBe(true);
-    expect(canAttachEvaluationTrace({ evaluationCapture: true, authEnabled: true })).toBe(false);
+  it('only allows evaluation_trace for authorized Admin when explicitly opted in (no authEnabled=false bypass)', () => {
+    expect(canAttachEvaluationTrace({ evaluationCapture: false, authEnabled: false, isAdmin: true })).toBe(false);
+    expect(canAttachEvaluationTrace({ evaluationCapture: undefined, authEnabled: false, isAdmin: true })).toBe(false);
+    expect(canAttachEvaluationTrace({ evaluationCapture: true, authEnabled: false, isAdmin: false })).toBe(false);
+    expect(canAttachEvaluationTrace({ evaluationCapture: true, authEnabled: true, isAdmin: false })).toBe(false);
+    expect(canAttachEvaluationTrace({ evaluationCapture: true, authEnabled: true, isAdmin: true })).toBe(true);
     expect(
       canAttachEvaluationTrace({ evaluationCapture: true, authEnabled: true, allowLocalTrace: true }),
     ).toBe(true);

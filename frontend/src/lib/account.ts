@@ -78,10 +78,7 @@ export interface RegistrationDraft {
 
 export function isAdminUser(user: Pick<LocalUser, 'role' | 'local'> | null | undefined): boolean {
   if (!user) return false;
-  if (user.role === 'admin') return true;
-  // Legacy local dev fallback only when local === true
-  if (user.local === true && String(user.role) === 'developer') return true;
-  return false;
+  return user.role === 'admin';
 }
 
 export function getUserInitials(name?: string | null, username?: string | null): string {
@@ -159,7 +156,7 @@ export function validateRegisterStep1(input: {
 }
 
 function localFeedbackKey(userId: string): string {
-  return `jst_local_feedback_v1_${userId || 'local-developer'}`;
+  return `jst_local_feedback_v1_${userId || 'anonymous'}`;
 }
 
 /**

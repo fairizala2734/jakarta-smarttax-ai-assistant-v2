@@ -162,8 +162,8 @@ export class SecurityMiddleware implements NestMiddleware {
       }
     }
 
-    // 5. Fail-closed Auth + Origin/CSRF enforcement when AUTH_ENABLED=true
-    if (cfg.authEnabled && path.startsWith('/api/') && req.method !== 'OPTIONS') {
+    // 5. Fail-closed Auth + Origin/CSRF enforcement (mandatory local authentication)
+    if (path.startsWith('/api/') && req.method !== 'OPTIONS') {
       const policy = resolveRoutePolicy(req.method, path);
       if (policy !== 'public') {
         const hasSessionCookie = Boolean(

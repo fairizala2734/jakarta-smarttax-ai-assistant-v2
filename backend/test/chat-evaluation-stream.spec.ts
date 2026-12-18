@@ -126,13 +126,58 @@ function createMockChatService() {
 }
 
 describe('ChatService streamChat opt-in evaluation_trace (12B / AC03 / AC07)', () => {
+  const adminAuthCtx = {
+    user: { id: 'admin-eval-1', role: 'admin', status: 'active' },
+    session_id: 'sess-admin-1',
+    csrf_token_hash: 'h',
+    local: false,
+  } as never;
+
+  const userAuthCtx = {
+    user: { id: 'user-eval-1', role: 'user', status: 'active' },
+    session_id: 'sess-user-1',
+    csrf_token_hash: 'h',
+    local: false,
+  } as never;
+
   beforeEach(() => {
-    mockEnv.authEnabled = false;
+    mockEnv.authEnabled = true;
     mockEnv.aiProfile = 'lite';
   });
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('rejects unauthenticated streamChat calls with HTTP 401 and zero local-developer fallback', async () => {
+    const { service } = createMockChatService();
+    let statusCode = 0;
+    let body: unknown = null;
+    const res = {
+      status: vi.fn((code: number) => {
+        statusCode = code;
+        return { json: vi.fn((payload: unknown) => { body = payload; }) };
+      }),
+      setHeader: vi.fn(),
+      flushHeaders: vi.fn(),
+      write: vi.fn(),
+      end: vi.fn(),
+      on: vi.fn(),
+      writableEnded: false,
+    } as never;
+
+    await service.streamChat(
+      {
+        message: 'Halo tanpa sesi',
+        room_id: 'room_unauth_1',
+        tema_pajak: 'PBB-P2',
+      },
+      res,
+      undefined,
+    );
+
+    expect(statusCode).toBe(401);
+    expect((body as { code?: string })?.code).toBe('authentication_required');
   });
 
   it('normal chat does NOT emit evaluation_trace and emits exactly one terminal done event', async () => {
@@ -146,6 +191,7 @@ describe('ChatService streamChat opt-in evaluation_trace (12B / AC03 / AC07)', (
         tema_pajak: 'PBB-P2',
       },
       res,
+      userAuthCtx,
     );
 
     const events = parseEvents();
@@ -157,7 +203,7 @@ describe('ChatService streamChat opt-in evaluation_trace (12B / AC03 / AC07)', (
     expect(bossSend).toHaveBeenCalledTimes(1);
   });
 
-  it('opt-in local capture attaches evaluation_trace without altering answer and skips room-memory on isolated replay rooms', async () => {
+  it('opt-in Admin capture attaches evaluation_trace without altering answer and skips room-memory on isolated replay rooms', async () => {
     const { service, bossSend } = createMockChatService();
     const { res, parseEvents } = createMockResponse();
 
@@ -169,6 +215,7 @@ describe('ChatService streamChat opt-in evaluation_trace (12B / AC03 / AC07)', (
         evaluation_capture: true,
       },
       res,
+      adminAuthCtx,
     );
 
     const events = parseEvents();
@@ -182,8 +229,7 @@ describe('ChatService streamChat opt-in evaluation_trace (12B / AC03 / AC07)', (
     expect(bossSend).not.toHaveBeenCalled();
   });
 
-  it('refuses evaluation_trace when AUTH_ENABLED=true even if client sets evaluation_capture=true', async () => {
-    mockEnv.authEnabled = true;
+  it('refuses evaluation_trace for regular User even if client sets evaluation_capture=true', async () => {
     const { service } = createMockChatService();
     const { res, parseEvents } = createMockResponse();
 
@@ -195,6 +241,7 @@ describe('ChatService streamChat opt-in evaluation_trace (12B / AC03 / AC07)', (
         evaluation_capture: true,
       },
       res,
+      userAuthCtx,
     );
 
     const doneEvent = parseEvents().find((e) => e.type === 'done');
@@ -215,6 +262,7 @@ describe('ChatService streamChat opt-in evaluation_trace (12B / AC03 / AC07)', (
         evaluation_capture: true,
       },
       res,
+      adminAuthCtx,
     );
 
     const events = parseEvents();
@@ -247,6 +295,7 @@ describe('ChatService streamChat opt-in evaluation_trace (12B / AC03 / AC07)', (
         evaluation_capture: true,
       },
       res,
+      adminAuthCtx,
     );
 
     const events = parseEvents();

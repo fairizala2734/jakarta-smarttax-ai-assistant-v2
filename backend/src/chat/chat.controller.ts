@@ -1,4 +1,4 @@
-import { Body, Controller, Post, Req, Res } from '@nestjs/common';
+import { Body, Controller, Post, Req, Res, UnauthorizedException } from '@nestjs/common';
 import { Response } from 'express';
 import type { AuthenticatedRequest } from '../auth/session.guard';
 import { ChatService, ChatStreamRequest } from './chat.service';
@@ -13,6 +13,9 @@ export class ChatController {
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ) {
+    if (!req.authContext?.user?.id) {
+      throw new UnauthorizedException('Autentikasi diperlukan untuk memulai percakapan.');
+    }
     await this.chatService.streamChat(body, res, req.authContext);
   }
 }

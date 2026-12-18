@@ -2,9 +2,9 @@ import { type AuthRepositoryPort, type UserRecord } from './auth.repository';
 import {
   validateDisplayName,
   validateEmail,
-  validateUnitKerja,
+  validateUnitKerjaInput,
   validateUsername,
-} from './auth.service';
+} from './account-validation';
 import { hashPassword, isArgon2Available, validatePasswordPolicy } from './password';
 
 export interface BootstrapInitialAdminInput {
@@ -31,8 +31,17 @@ export interface BootstrapInitialAdminResult {
  * - Does NOT automatically claim legacy `local-developer` history; ownership transfer
  *   must be executed separately after explicit backup & user approval.
  */
+export type BootstrapAdminRepositoryPort = Pick<
+  AuthRepositoryPort,
+  | 'countActiveAdmins'
+  | 'findUserByEmailNormalized'
+  | 'findUserByUsernameNormalized'
+  | 'createUser'
+  | 'upsertPreferences'
+>;
+
 export async function bootstrapInitialAdmin(
-  repo: AuthRepositoryPort,
+  repo: BootstrapAdminRepositoryPort,
   input: BootstrapInitialAdminInput,
 ): Promise<BootstrapInitialAdminResult> {
   if (!isArgon2Available()) {
@@ -65,7 +74,9 @@ export async function bootstrapInitialAdmin(
   if (dupEmail) throw new Error('Bootstrap Admin ditolak: email sudah terdaftar.');
   if (dupUser) throw new Error('Bootstrap Admin ditolak: username sudah terdaftar.');
 
-  const unitKerja = validateUnitKerja(input.unit_kerja);
+  const unitRes = validateUnitKerjaInput(input.unit_kerja);
+  if (!unitRes.ok) throw new Error(unitRes.message);
+  const unitKerja = unitRes.value;
   const passwordHash = await hashPassword(input.password);
   const nowIso = new Date().toISOString();
 

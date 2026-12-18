@@ -84,17 +84,16 @@ const PRIVATE_URL_RE = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|10\.\d{1,3}\.\d{1
 const LOCAL_PATH_RE = /(?:[A-Za-z]:\\[^\s"'<>|]+|\/(?:Users|home|var|etc|tmp|mnt|opt)\/[^\s"'<>|]+)/g;
 
 /**
- * Only authorized Admin (or local dev mode when AUTH_ENABLED=false) may attach
- * evaluation_trace when explicitly requested. Client flag alone never elevates privileges.
+ * Only authorized Admin may attach evaluation_trace when explicitly requested.
+ * Client flag or legacy authEnabled=false NEVER elevates privileges.
  */
 export function canAttachEvaluationTrace(params: {
   evaluationCapture?: boolean;
-  authEnabled: boolean;
+  authEnabled?: boolean;
   isAdmin?: boolean;
   allowLocalTrace?: boolean;
 }): boolean {
   if (params.evaluationCapture !== true) return false;
-  if (!params.authEnabled) return true;
   return params.isAdmin === true || params.allowLocalTrace === true;
 }
 

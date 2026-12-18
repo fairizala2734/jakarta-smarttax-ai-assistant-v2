@@ -68,24 +68,15 @@ async function performApiFetch(path: string, options: RequestInit = {}) {
   if (!['GET', 'HEAD', 'OPTIONS'].includes((options.method || 'GET').toUpperCase()) && csrfToken) {
     headers.set('X-CSRF-Token', csrfToken);
   }
-  let response = await fetch(API_BASE + path, { ...options, headers, credentials: 'include', cache: 'no-store' });
-  // Local development restarts rotate CSRF tokens. Retry only a rejected
-  // local-session request; permissions, Origin checks, and account IDs stay intact.
-  if (response.status === 403 && headers.has('X-CSRF-Token') && (options.body == null || typeof options.body === 'string')) {
-    const detail = await response.clone().json().catch(() => null);
-    if (detail?.detail === 'Permintaan tidak valid. Muat ulang halaman.') {
-      const fresh = await fetch(API_BASE + '/api/auth/session', {credentials:'include', cache:'no-store'});
-      if (fresh.ok) {
-        const session = await fresh.json();
-        const account = headers.get('X-JST-Account-ID');
-        if (session.user?.local === true && typeof session.csrf_token === 'string' && (!account || account === session.user.id)) {
-          setCsrfToken(session.csrf_token); headers.set('X-CSRF-Token', session.csrf_token);
-          response = await fetch(API_BASE + path, {...options, headers, credentials:'include',cache:'no-store'});
-        }
-      }
-    }
-  }
-  if (response.status === 401 && path !== '/api/auth/logout' && typeof window !== 'undefined') {
+  const response = await fetch(API_BASE + path, { ...options, headers, credentials: 'include', cache: 'no-store' });
+  const basePath = path.split('?')[0];
+  const isPreLoginAuthPath =
+    basePath === '/api/auth/logout' ||
+    basePath === '/api/auth/login' ||
+    basePath === '/api/auth/register' ||
+    basePath === '/api/auth/activate' ||
+    basePath === '/api/auth/reset-password';
+  if (response.status === 401 && !isPreLoginAuthPath && typeof window !== 'undefined') {
     window.dispatchEvent(new Event('jst-session-expired'));
   }
   return response;

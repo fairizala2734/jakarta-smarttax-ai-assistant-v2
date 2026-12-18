@@ -20,11 +20,10 @@ import {
   resolveEffectiveTheme,
   saveVisitorTheme,
 } from "@/lib/appearance";
-import LocalAuthForm from "./LocalAuthForm";
 
 interface SessionPayload {
   configured: boolean;
-  mode?: "local_dev" | "local_accounts";
+  mode?: "local_accounts";
   app_version?: string;
   user: LocalUser | null;
   preferences?: UserPreferences | null;
@@ -61,7 +60,7 @@ export interface AuthContextValue extends Omit<AuthShellContextValue, "user"> {
 }
 
 const DEFAULT_PREFS: UserPreferences = {
-  user_id: "local-developer",
+  user_id: "visitor",
   theme: "system",
   font_size: "normal",
   privacy_contribution: "none",
@@ -233,12 +232,18 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
     };
   }, [clearSession, refresh]);
 
-  // Redirect already-authenticated user away from /login or /register to /
+  // Redirect authenticated users away from /login or /register to /,
+  // and redirect unauthenticated guests on private routes to /login (unless connection failed).
   useEffect(() => {
-    if (!loading && session?.user && (pathname === "/login" || pathname === "/register")) {
+    if (loading) return;
+    if (session?.user && (pathname === "/login" || pathname === "/register")) {
       router.replace("/");
+      return;
     }
-  }, [loading, session?.user, pathname, router]);
+    if (!session?.user && !isPublicAuthPath(pathname) && !connectionError) {
+      router.replace("/login");
+    }
+  }, [loading, session?.user, pathname, connectionError, router]);
 
   const logout = useCallback(async () => {
     await flushChatHistory();
@@ -254,7 +259,8 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
     } catch {
       // Current tab still logs out
     }
-  }, [clearSession]);
+    router.replace("/login");
+  }, [clearSession, router]);
 
   const updateUser = useCallback((nextUser: LocalUser) => {
     userRef.current = nextUser;
@@ -332,9 +338,35 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
   }
 
   if (!session?.user) {
+    if (connectionError) {
+      return (
+        <AuthShellContext.Provider value={shellValue}>
+          <main className="auth-screen">
+            <section className="auth-card" role="alert">
+              <p className="auth-brand-title">Jakarta SmartTax AI</p>
+              <h1 className="auth-heading-center">Belum dapat memeriksa sesi</h1>
+              <p className="auth-helper">{connectionError}</p>
+              <button
+                type="button"
+                className="auth-primary-btn"
+                onClick={() => {
+                  setLoading(true);
+                  void refresh();
+                }}
+              >
+                Coba lagi
+              </button>
+            </section>
+          </main>
+        </AuthShellContext.Provider>
+      );
+    }
+
     return (
       <AuthShellContext.Provider value={shellValue}>
-        <LocalAuthForm pageMode="login" />
+        <main className="auth-screen">
+          <p role="status">Mengarahkan ke halaman masuk…</p>
+        </main>
       </AuthShellContext.Provider>
     );
   }

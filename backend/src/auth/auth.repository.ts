@@ -594,7 +594,13 @@ export class PgAuthRepository implements AuthRepositoryPort {
 
   async touchSession(sessionId: string, nextIdleExpiresAt: string): Promise<void> {
     await this.pool.query(
-      `UPDATE sessions SET last_seen_at = NOW(), idle_expires_at = $2 WHERE id = $1`,
+      `UPDATE sessions
+       SET last_seen_at = NOW(),
+           idle_expires_at = LEAST($2::timestamptz, expires_at)
+       WHERE id = $1
+         AND revoked_at IS NULL
+         AND expires_at > NOW()
+         AND COALESCE(idle_expires_at, expires_at) > NOW()`,
       [sessionId, nextIdleExpiresAt],
     );
   }
@@ -1157,10 +1163,14 @@ export class InMemoryAuthRepository implements AuthRepositoryPort {
 
   async touchSession(sessionId: string, nextIdleExpiresAt: string): Promise<void> {
     const s = this.sessions.get(sessionId);
-    if (s) {
-      s.last_seen_at = new Date().toISOString();
-      s.idle_expires_at = nextIdleExpiresAt;
-    }
+    if (!s || s.revoked_at) return;
+    const nowMs = Date.now();
+    const absMs = Date.parse(s.expires_at);
+    const curIdleMs = Date.parse(s.idle_expires_at);
+    if (absMs <= nowMs || curIdleMs <= nowMs) return;
+    const clampedMs = Math.min(Date.parse(nextIdleExpiresAt), absMs);
+    s.last_seen_at = new Date(nowMs).toISOString();
+    s.idle_expires_at = new Date(clampedMs).toISOString();
   }
 
   async listActiveSessions(userId: string): Promise<SessionRecord[]> {

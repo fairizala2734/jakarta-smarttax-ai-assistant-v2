@@ -83,7 +83,7 @@ export class SessionGuard implements CanActivate {
 
     if (policy === 'public') {
       // Origin defense on mutating public auth routes when Origin header is present
-      if (cfg.authEnabled && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
         const origin = String(req.headers.origin || '').replace(/\/+$/, '');
         const allowedOrigin = cfg.frontendOrigin.replace(/\/+$/, '');
         if (origin && origin !== allowedOrigin) {
@@ -97,8 +97,8 @@ export class SessionGuard implements CanActivate {
       throw new UnauthorizedException('Sesi tidak valid atau telah berakhir. Silakan masuk kembali.');
     }
 
-    // Enforce Origin + CSRF token on state-changing requests when AUTH_ENABLED=true
-    if (cfg.authEnabled && requiresCsrfProtection(req.method, path)) {
+    // Enforce Origin + CSRF token on state-changing requests (mandatory local auth)
+    if (requiresCsrfProtection(req.method, path)) {
       const origin = String(req.headers.origin || '').replace(/\/+$/, '');
       const allowedOrigin = cfg.frontendOrigin.replace(/\/+$/, '');
       if (origin && origin !== allowedOrigin) {
@@ -111,7 +111,7 @@ export class SessionGuard implements CanActivate {
       }
     }
 
-    if (policy === 'admin' && !isAdminRole(authCtx.user.role, cfg.authEnabled)) {
+    if (policy === 'admin' && !isAdminRole(authCtx.user.role)) {
       throw new ForbiddenException('Akses terbatas untuk Administrator.');
     }
 

@@ -586,8 +586,8 @@ export default function TaxAssistantView() {
   const [copiedId, setCopiedId] = useState<string>("");
   const [localFeedbackMap, setLocalFeedbackMap] = useState<Record<string, LocalFeedbackReaction>>({});
   useEffect(() => {
-    setLocalFeedbackMap(loadLocalFeedbackMap(memoryUser?.id || "local-developer"));
-  }, [memoryUser?.id]);
+    setLocalFeedbackMap(loadLocalFeedbackMap(memoryUser.id));
+  }, [memoryUser.id]);
 
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>("");

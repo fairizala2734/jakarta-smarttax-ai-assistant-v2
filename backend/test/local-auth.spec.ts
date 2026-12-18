@@ -1,11 +1,17 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ExecutionContext } from '@nestjs/common';
+
+vi.mock('dotenv', () => ({
+  config: vi.fn(() => ({ parsed: {} })),
+}));
+
+const DAY_MS = 24 * 3600 * 1000;
 
 const mockCfg = vi.hoisted(() => ({
   authEnabled: true,
   frontendOrigin: 'http://localhost:3002',
-  sessionIdleTtlMs: 12 * 3600 * 1000,
-  sessionAbsoluteTtlMs: 7 * 24 * 3600 * 1000,
+  sessionIdleTtlMs: 7 * 24 * 3600 * 1000,
+  sessionAbsoluteTtlMs: 30 * 24 * 3600 * 1000,
   sessionCookieSecure: false,
   appVersion: '2.0.0',
 }));
@@ -38,8 +44,8 @@ vi.mock('../src/config/env', () => ({
 import { InMemoryAuthRepository } from '../src/auth/auth.repository';
 import { AuthService, PRIVACY_POLICY_VERSION } from '../src/auth/auth.service';
 import { bootstrapInitialAdmin } from '../src/auth/bootstrap-admin';
-import { countUnicodeChars, hashPassword, isArgon2Available, validatePasswordPolicy, verifyPassword } from '../src/auth/password';
-import { SessionGuard, type AuthenticatedRequest } from '../src/auth/session.guard';
+import { countUnicodeChars, hashOpaqueToken, hashPassword, isArgon2Available, validatePasswordPolicy, verifyPassword } from '../src/auth/password';
+import { buildSessionCookieHeader, SessionGuard, type AuthenticatedRequest } from '../src/auth/session.guard';
 import { AuditLogService } from '../src/security/audit-log.service';
 
 const VALID_PASS_1 = 'Frasa Sandi Pajak Jakarta 2026!';
@@ -667,5 +673,167 @@ describe('13A â€” Local Auth, Argon2id, Activation Paths, Sessions & CSRF (AC01â
         { ipHint: attackerIp },
       ),
     ).rejects.toThrow(/Terlalu banyak percobaan/);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    mockCfg.sessionIdleTtlMs = 7 * DAY_MS;
+    mockCfg.sessionAbsoluteTtlMs = 30 * DAY_MS;
+    mockCfg.authEnabled = true;
+  });
+
+  it('AC3 / AC7: real loadAppConfig enforces mandatory authEnabled=true and 7d idle / 30d absolute defaults with validation', async () => {
+    const actualEnv = await vi.importActual<typeof import('../src/config/env')>('../src/config/env');
+    const prevAuth = process.env.AUTH_ENABLED;
+    const prevIdle = process.env.SESSION_IDLE_TTL_MS;
+    const prevAbs = process.env.SESSION_ABSOLUTE_TTL_MS;
+
+    try {
+      // 1. Absent env vars -> defaults 7d (604800000) and 30d (2592000000), authEnabled always true
+      delete process.env.AUTH_ENABLED;
+      delete process.env.SESSION_IDLE_TTL_MS;
+      delete process.env.SESSION_ABSOLUTE_TTL_MS;
+      const defCfg = actualEnv.loadAppConfig();
+      expect(defCfg.authEnabled).toBe(true);
+      expect(defCfg.sessionIdleTtlMs).toBe(604_800_000);
+      expect(defCfg.sessionAbsoluteTtlMs).toBe(2_592_000_000);
+
+      // 2. Legacy AUTH_ENABLED=false and invalid / below-min TTLs still enforce mandatory auth & safe defaults
+      process.env.AUTH_ENABLED = 'false';
+      process.env.SESSION_IDLE_TTL_MS = '1000';
+      process.env.SESSION_ABSOLUTE_TTL_MS = 'not-a-number';
+      const fallbackCfg = actualEnv.loadAppConfig();
+      expect(fallbackCfg.authEnabled).toBe(true);
+      expect(fallbackCfg.sessionIdleTtlMs).toBe(604_800_000);
+      expect(fallbackCfg.sessionAbsoluteTtlMs).toBe(2_592_000_000);
+
+      // 3. Valid overrides respected
+      process.env.SESSION_IDLE_TTL_MS = String(2 * DAY_MS);
+      process.env.SESSION_ABSOLUTE_TTL_MS = String(14 * DAY_MS);
+      const customCfg = actualEnv.loadAppConfig();
+      expect(customCfg.sessionIdleTtlMs).toBe(2 * DAY_MS);
+      expect(customCfg.sessionAbsoluteTtlMs).toBe(14 * DAY_MS);
+    } finally {
+      if (prevAuth === undefined) delete process.env.AUTH_ENABLED;
+      else process.env.AUTH_ENABLED = prevAuth;
+      if (prevIdle === undefined) delete process.env.SESSION_IDLE_TTL_MS;
+      else process.env.SESSION_IDLE_TTL_MS = prevIdle;
+      if (prevAbs === undefined) delete process.env.SESSION_ABSOLUTE_TTL_MS;
+      else process.env.SESSION_ABSOLUTE_TTL_MS = prevAbs;
+    }
+  });
+
+  it('AC7: simulated clock enforces 7d idle sliding window, 30d absolute ceiling, persistent cookie Expires, and immediate logout revocation for both Admin and User', async () => {
+    const admin = (
+      await bootstrapInitialAdmin(repo, {
+        name: 'Admin Sesi',
+        username: 'admin.sesi',
+        email: 'admin.sesi@example.local',
+        password: VALID_PASS_1,
+      })
+    ).admin;
+
+    const inv = await auth.adminCreateInvitation(admin.id, { email: 'user.sesi@example.local', role: 'user' });
+    await auth.register(
+      {
+        name: 'User Sesi',
+        username: 'user.sesi',
+        email: 'user.sesi@example.local',
+        password: VALID_PASS_1,
+        password_confirm: VALID_PASS_1,
+        terms_accepted: true,
+        policy_version: PRIVACY_POLICY_VERSION,
+        invite_token: inv.invite_token,
+      },
+      { ipHint: '127.0.0.1' },
+    );
+
+    vi.useFakeTimers();
+    const t0 = new Date('2026-12-18T00:00:00.000Z').getTime();
+
+    for (const identifier of ['admin.sesi', 'user.sesi']) {
+      vi.setSystemTime(t0);
+
+      // A1. Cookie attributes & valid JUST BEFORE Day 7 (6d 23h 59m 59s)
+      const loginJustBefore7 = await auth.login({ identifier, password: VALID_PASS_1 }, { ipHint: '127.0.0.1' });
+      const cookieHeader = buildSessionCookieHeader(loginJustBefore7.rawSessionToken, loginJustBefore7.expiresAt, false);
+      expect(cookieHeader).toContain('HttpOnly');
+      expect(cookieHeader).toContain('SameSite=Lax');
+      expect(cookieHeader).toContain(`Expires=${new Date(t0 + 30 * DAY_MS).toUTCString()}`);
+
+      const storedAtLogin = await repo.findSessionByTokenHash(hashOpaqueToken(loginJustBefore7.rawSessionToken));
+      expect(storedAtLogin?.idle_expires_at).toBe(new Date(t0 + 7 * DAY_MS).toISOString());
+      expect(storedAtLogin?.expires_at).toBe(new Date(t0 + 30 * DAY_MS).toISOString());
+
+      vi.setSystemTime(t0 + 7 * DAY_MS - 1000);
+      expect(await auth.authenticateRequest(loginJustBefore7.rawSessionToken)).toBeTruthy();
+
+      // A2. Strictly inactive session expires at EXACT Day 7 and is NOT extended on subsequent activity
+      vi.setSystemTime(t0);
+      const loginStrictInactive = await auth.login({ identifier, password: VALID_PASS_1 }, { ipHint: '127.0.0.1' });
+      vi.setSystemTime(t0 + 7 * DAY_MS);
+      expect(await auth.authenticateRequest(loginStrictInactive.rawSessionToken)).toBeNull();
+      const expiredRow = await repo.findSessionByTokenHash(hashOpaqueToken(loginStrictInactive.rawSessionToken));
+      expect(expiredRow?.revoked_at).toBeTruthy();
+      expect(expiredRow?.idle_expires_at).toBe(new Date(t0 + 7 * DAY_MS).toISOString());
+      // Subsequent activity after expiry must NEVER extend or resurrect the session
+      vi.setSystemTime(t0 + 7 * DAY_MS + 5000);
+      expect(await auth.authenticateRequest(loginStrictInactive.rawSessionToken)).toBeNull();
+      const afterRetryRow = await repo.findSessionByTokenHash(hashOpaqueToken(loginStrictInactive.rawSessionToken));
+      expect(afterRetryRow?.idle_expires_at).toBe(new Date(t0 + 7 * DAY_MS).toISOString());
+
+      // B1. Day 6 activity shifts stored idle_expires_at to EXACT Day 13; valid just before Day 13, rejected at EXACT Day 13
+      vi.setSystemTime(t0);
+      const loginDay6ThenIdle = await auth.login({ identifier, password: VALID_PASS_1 }, { ipHint: '127.0.0.1' });
+      vi.setSystemTime(t0 + 6 * DAY_MS);
+      expect(await auth.authenticateRequest(loginDay6ThenIdle.rawSessionToken)).toBeTruthy();
+      const afterDay6Row = await repo.findSessionByTokenHash(hashOpaqueToken(loginDay6ThenIdle.rawSessionToken));
+      expect(afterDay6Row?.idle_expires_at).toBe(new Date(t0 + 13 * DAY_MS).toISOString());
+
+      // Separate Day-6-touched session checked just before Day 13 -> still valid
+      vi.setSystemTime(t0);
+      const loginDay6CheckBefore13 = await auth.login({ identifier, password: VALID_PASS_1 }, { ipHint: '127.0.0.1' });
+      vi.setSystemTime(t0 + 6 * DAY_MS);
+      expect(await auth.authenticateRequest(loginDay6CheckBefore13.rawSessionToken)).toBeTruthy();
+      vi.setSystemTime(t0 + 13 * DAY_MS - 1000);
+      expect(await auth.authenticateRequest(loginDay6CheckBefore13.rawSessionToken)).toBeTruthy();
+
+      // Original Day-6-touched session with no activity after Day 6 -> rejected at EXACT Day 13
+      vi.setSystemTime(t0 + 13 * DAY_MS);
+      expect(await auth.authenticateRequest(loginDay6ThenIdle.rawSessionToken)).toBeNull();
+
+      // B2. Periodic activity up to Day 29 clamps stored idle_expires_at to expires_at (Day 30); valid just before Day 30, rejected at EXACT Day 30
+      vi.setSystemTime(t0);
+      const loginActive = await auth.login({ identifier, password: VALID_PASS_1 }, { ipHint: '127.0.0.1' });
+      for (const day of [6, 12, 18, 24, 29]) {
+        vi.setSystemTime(t0 + day * DAY_MS);
+        expect(await auth.authenticateRequest(loginActive.rawSessionToken)).toBeTruthy();
+      }
+      const afterDay29Row = await repo.findSessionByTokenHash(hashOpaqueToken(loginActive.rawSessionToken));
+      // Stored idle_expires_at MUST be clamped to expires_at (Day 30), NEVER Day 36
+      expect(afterDay29Row?.idle_expires_at).toBe(new Date(t0 + 30 * DAY_MS).toISOString());
+      expect(afterDay29Row?.idle_expires_at).toBe(afterDay29Row?.expires_at);
+
+      // Still valid just before Day 30
+      vi.setSystemTime(t0 + 30 * DAY_MS - 1000);
+      expect(await auth.authenticateRequest(loginActive.rawSessionToken)).toBeTruthy();
+
+      // At EXACT Day 30 -> rejected even though last activity was 1 second earlier
+      vi.setSystemTime(t0 + 30 * DAY_MS);
+      expect(await auth.authenticateRequest(loginActive.rawSessionToken)).toBeNull();
+
+      // C. Manual logout immediately revokes session and subsequent touch/auth never extends it
+      vi.setSystemTime(t0);
+      const loginLogout = await auth.login({ identifier, password: VALID_PASS_1 }, { ipHint: '127.0.0.1' });
+      expect(await auth.authenticateRequest(loginLogout.rawSessionToken)).toBeTruthy();
+      await auth.logout(loginLogout.rawSessionToken);
+      const revokedRow = await repo.findSessionByTokenHash(hashOpaqueToken(loginLogout.rawSessionToken));
+      expect(revokedRow?.revoked_at).toBeTruthy();
+      vi.setSystemTime(t0 + 10_000);
+      expect(await auth.authenticateRequest(loginLogout.rawSessionToken)).toBeNull();
+      await repo.touchSession(revokedRow!.id, new Date(t0 + 10 * DAY_MS).toISOString());
+      const stillRevokedRow = await repo.findSessionByTokenHash(hashOpaqueToken(loginLogout.rawSessionToken));
+      expect(stillRevokedRow?.idle_expires_at).toBe(revokedRow?.idle_expires_at);
+    }
   });
 });

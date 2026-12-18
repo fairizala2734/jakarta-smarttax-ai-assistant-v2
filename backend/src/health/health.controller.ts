@@ -27,7 +27,7 @@ export class HealthController {
   @Get('health')
   getHealth(@Req() req?: AuthenticatedRequest) {
     const cfg = loadAppConfig();
-    if (cfg.authEnabled && !req?.authContext) {
+    if (!req?.authContext) {
       return {
         status: 'ok',
         service: 'jst-v2-backend',
@@ -72,7 +72,7 @@ export class HealthController {
   @Get('ready')
   async getReady(@Res() res: Response, @Req() req?: AuthenticatedRequest) {
     const cfg = loadAppConfig();
-    const isUnauthenticatedPublic = cfg.authEnabled && !req?.authContext;
+    const isUnauthenticatedPublic = !req?.authContext;
     const checks: Record<string, unknown> = {
       database: false,
       extensions: [] as string[],

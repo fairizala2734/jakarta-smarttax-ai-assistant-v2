@@ -758,7 +758,8 @@ export class ChatService implements OnApplicationBootstrap {
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(roomId);
     if (!isUuid) return '';
     try {
-      const ownerId = (accountId || 'local-developer').trim() || 'local-developer';
+      const ownerId = (accountId || '').trim();
+      if (!ownerId) return '';
       const res = await this.pool.query<{ summary_text: string }>(
         `SELECT rm.summary_text
          FROM room_memories rm
@@ -1550,12 +1551,19 @@ export class ChatService implements OnApplicationBootstrap {
     const cfg = loadAppConfig();
     const strategy = getProfileStrategy(cfg.aiProfile);
     const budget = strategy.budget;
-    const ownerAccountId = authContext?.user?.id || 'local-developer';
-    const callerIsAdmin =
-      !cfg.authEnabled || String(authContext?.user?.role || '').toLowerCase() === 'admin';
+    const ownerAccountId = (authContext?.user?.id || '').trim();
+    if (!ownerAccountId) {
+      res.status(401).json({
+        statusCode: 401,
+        code: 'authentication_required',
+        message: 'Autentikasi diperlukan untuk memulai percakapan.',
+      });
+      return;
+    }
+    const callerIsAdmin = String(authContext?.user?.role || '').toLowerCase() === 'admin';
     const evaluationCaptureAllowed = canAttachEvaluationTrace({
       evaluationCapture: req.evaluation_capture === true,
-      authEnabled: cfg.authEnabled,
+      authEnabled: true,
       isAdmin: callerIsAdmin,
     });
     const noThinkSuffix =

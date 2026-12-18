@@ -83,6 +83,7 @@ describe('13B — Account Isolation, RBAC & Deny-by-Default (AC03–AC04)', () =
 
     // User B tries to spoof User A's account ID via header
     const userBReq = {
+      headers: { 'x-jst-account-id': 'user-a-uuid' },
       authContext: {
         user: { id: 'user-b-uuid', role: 'user', status: 'active' },
         session_id: 'sess-b',
@@ -91,10 +92,10 @@ describe('13B — Account Isolation, RBAC & Deny-by-Default (AC03–AC04)', () =
       },
     } as never;
 
-    await ctrl.getIndex(userBReq, 'user-a-uuid');
-    await ctrl.getRoom(userBReq, 'user-a-uuid', 'room-shared-1');
-    await ctrl.deleteRoom(userBReq, 'user-a-uuid', 'room-shared-1');
-    await ctrl.continueRoom(userBReq, 'user-a-uuid', 'room-shared-1', { continue_room: true });
+    await ctrl.getIndex(userBReq);
+    await ctrl.getRoom(userBReq, 'room-shared-1');
+    await ctrl.deleteRoom(userBReq, 'room-shared-1');
+    await ctrl.continueRoom(userBReq, 'room-shared-1', { continue_room: true });
 
     expect(getHistory).toHaveBeenCalledWith('user-b-uuid', false);
     expect(getRoom).toHaveBeenCalledWith('user-b-uuid', 'room-shared-1');

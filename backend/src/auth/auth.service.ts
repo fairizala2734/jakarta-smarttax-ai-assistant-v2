@@ -12,7 +12,15 @@ import {
 } from '@nestjs/common';
 import { loadAppConfig } from '../config/env';
 import { AuditLogService } from '../security/audit-log.service';
-import { type AppRole, normalizeAppRole } from './access-policy';
+import { type AppRole } from './access-policy';
+import {
+  normalizeEmail,
+  validateDisplayName,
+  validateEmail,
+  validateUnitKerjaInput,
+  validateUsername,
+} from './account-validation';
+export { normalizeEmail, validateDisplayName, validateEmail, validateUsername };
 import {
   AUTH_REPOSITORY,
   type AuthRepositoryPort,
@@ -125,53 +133,14 @@ interface LoginAttemptBucket {
   lastAttemptMs: number;
 }
 
-const USERNAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{2,31}$/;
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const GENERIC_LOGIN_ERROR = 'Username/email atau kata sandi tidak valid, atau akun belum aktif.';
 
-export function normalizeEmail(raw: string): string {
-  return String(raw || '').trim().toLowerCase();
-}
-
-export function validateUsername(raw: string): { ok: true; value: string; normalized: string } | { ok: false; message: string } {
-  const value = String(raw || '').trim();
-  if (!value) return { ok: false, message: 'Username wajib diisi.' };
-  if (value.includes('@')) {
-    return { ok: false, message: 'Username tidak boleh mengandung karakter @.' };
-  }
-  if (!USERNAME_REGEX.test(value)) {
-    return {
-      ok: false,
-      message: 'Username harus 3–32 karakter (huruf, angka, titik, garis bawah, atau tanda hubung).',
-    };
-  }
-  return { ok: true, value, normalized: value.toLowerCase() };
-}
-
-export function validateEmail(raw: string): { ok: true; value: string; normalized: string } | { ok: false; message: string } {
-  const value = String(raw || '').trim();
-  if (!value || value.length > 254 || !EMAIL_REGEX.test(value)) {
-    return { ok: false, message: 'Format email tidak valid.' };
-  }
-  return { ok: true, value, normalized: value.toLowerCase() };
-}
-
-export function validateDisplayName(raw: string): { ok: true; value: string } | { ok: false; message: string } {
-  const value = String(raw || '').trim().replace(/\s+/g, ' ');
-  if (value.length < 2 || value.length > 100) {
-    return { ok: false, message: 'Nama lengkap harus 2–100 karakter.' };
-  }
-  return { ok: true, value };
-}
-
 export function validateUnitKerja(raw: string | null | undefined): string | null {
-  if (raw == null) return null;
-  const trimmed = String(raw).trim().replace(/\s+/g, ' ');
-  if (!trimmed) return null;
-  if (trimmed.length > 120) {
-    throw new BadRequestException('Unit kerja maksimal 120 karakter.');
+  const res = validateUnitKerjaInput(raw);
+  if (!res.ok) {
+    throw new BadRequestException(res.message);
   }
-  return trimmed;
+  return res.value;
 }
 
 export function validatePrivacyChoice(raw: unknown): PrivacyContributionChoice {
@@ -201,15 +170,6 @@ export class AuthService {
   private readonly registrationSuccessByIp = new Map<string, number[]>();
   private static readonly MAX_REGISTRATIONS_PER_IP_WINDOW = 30;
   private static readonly REGISTRATION_WINDOW_MS = 15 * 60_000;
-  private readonly localDevPreferences: UserPreferencesRecord = {
-    user_id: 'local-developer',
-    theme: 'system',
-    font_size: 'normal',
-    privacy_contribution: 'none',
-    privacy_version: PRIVACY_POLICY_VERSION,
-    terms_accepted_at: null,
-    updated_at: new Date().toISOString(),
-  };
 
   constructor(
     @Inject(AUTH_REPOSITORY) private readonly repo: AuthRepositoryPort,
@@ -303,30 +263,11 @@ export class AuthService {
 
   /**
    * Resolves the authenticated principal for a request.
-   * - When AUTH_ENABLED=false: returns local-developer (private local dev mode only).
-   * - When AUTH_ENABLED=true: strictly verifies session token hash against DB, idle & absolute TTL,
-   *   and active account status. NEVER falls back to local-developer on failure.
+   * Local authentication is mandatory: strictly verifies session token hash against DB,
+   * idle & absolute TTL, and active account status. NEVER falls back to local-developer.
    */
   async authenticateRequest(rawSessionToken: string | null): Promise<AuthenticatedContext | null> {
     const cfg = loadAppConfig();
-    if (!cfg.authEnabled) {
-      return {
-        user: {
-          id: 'local-developer',
-          username: 'local-developer',
-          email: 'local@jakarta-smarttax.local',
-          email_verified: false,
-          name: 'Local Developer',
-          unit_kerja: 'Pengembangan Lokal',
-          role: normalizeAppRole('developer', false),
-          status: 'active',
-          local: true,
-        },
-        session_id: null,
-        csrf_token_hash: hashOpaqueToken('local-dev-csrf'),
-        local: true,
-      };
-    }
 
     if (!rawSessionToken || rawSessionToken.length < 16) {
       return null;
@@ -365,41 +306,19 @@ export class AuthService {
   }
 
   verifyCsrfToken(ctx: AuthenticatedContext, providedCsrf: string | null | undefined): boolean {
-    if (ctx.local) return true;
     if (!providedCsrf || !ctx.csrf_token_hash) return false;
     return constantTimeEqual(hashOpaqueToken(providedCsrf), ctx.csrf_token_hash);
   }
 
   async getSessionPayload(rawSessionToken: string | null): Promise<{
     configured: boolean;
-    mode: 'local_dev' | 'local_accounts';
+    mode: 'local_accounts';
     app_version: string;
     user: PublicUserDto | null;
     preferences: UserPreferencesRecord | null;
     csrf_token: string | null;
   }> {
     const cfg = loadAppConfig();
-    if (!cfg.authEnabled) {
-      return {
-        configured: false,
-        mode: 'local_dev',
-        app_version: cfg.appVersion,
-        user: {
-          id: 'local-developer',
-          username: 'local-developer',
-          email: 'local@jakarta-smarttax.local',
-          email_verified: false,
-          name: 'Local Developer',
-          unit_kerja: 'Pengembangan Lokal',
-          role: 'admin',
-          status: 'active',
-          local: true,
-        },
-        preferences: { ...this.localDevPreferences },
-        csrf_token: 'local-dev-csrf',
-      };
-    }
-
     const authCtx = await this.authenticateRequest(rawSessionToken);
     if (!authCtx) {
       return {
@@ -620,7 +539,9 @@ export class AuthService {
     const rawSessionToken = generateOpaqueToken(32);
     const tokenHash = hashOpaqueToken(rawSessionToken);
     const expiresAt = new Date(nowMs + cfg.sessionAbsoluteTtlMs);
-    const idleExpiresAt = new Date(nowMs + cfg.sessionIdleTtlMs);
+    const idleExpiresAt = new Date(
+      Math.min(nowMs + cfg.sessionIdleTtlMs, expiresAt.getTime()),
+    );
 
     const createdSession = await this.repo.createSession({
       user_id: user.id,
@@ -784,7 +705,6 @@ export class AuthService {
   }
 
   async getPreferences(ctx: AuthenticatedContext): Promise<UserPreferencesRecord> {
-    if (ctx.local) return { ...this.localDevPreferences };
     return this.repo.getPreferences(ctx.user.id);
   }
 
@@ -813,11 +733,6 @@ export class AuthService {
     }
     if (dto.privacy_contribution !== undefined) {
       patch.privacy_contribution = validatePrivacyChoice(dto.privacy_contribution);
-    }
-
-    if (ctx.local) {
-      Object.assign(this.localDevPreferences, patch, { updated_at: new Date().toISOString() });
-      return { ...this.localDevPreferences };
     }
 
     // Preserve existing privacy_version and terms_accepted_at; never fabricate v1.1 consent via preference patch (13C-8 / AC05)

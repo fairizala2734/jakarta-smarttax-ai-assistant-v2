@@ -285,9 +285,15 @@ export class ConversationsService implements OnModuleInit {
     assistantMessage: string,
     accountId?: string,
   ): Promise<void> {
-    // Only persist to room_memories if roomId is a valid UUID
+    // Only persist to room_memories if roomId is a valid UUID and an explicit non-legacy owner is present
     if (!this.isValidUuid(roomId)) return;
-    const ownerId = (accountId || 'local-developer').trim() || 'local-developer';
+    const ownerId = (accountId || '').trim();
+    if (!ownerId || ownerId === 'local-developer' || ownerId === 'local-default') {
+      this.logger.warn(
+        `Melewati room-memory-summarize untuk room ${roomId}: pemilik job tidak valid atau kosong.`,
+      );
+      return;
+    }
 
     const summary = `Tanya: ${userMessage.slice(0, 180)} | Jawab: ${assistantMessage.slice(0, 260)}`;
     const existing = await this.pool.query<{ account_id: string }>(

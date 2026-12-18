@@ -3,17 +3,16 @@ export type RouteAccessLevel = 'public' | 'authenticated' | 'admin';
 
 /**
  * Normalizes a stored or runtime role into the strict two-role application model ('admin' | 'user').
- * Legacy 'developer' is mapped to 'admin' ONLY when AUTH_ENABLED=false (local private development).
+ * Legacy 'developer' is NEVER promoted to 'admin'; authentication is mandatory.
  */
-export function normalizeAppRole(rawRole: string | null | undefined, authEnabled: boolean): AppRole {
+export function normalizeAppRole(rawRole: string | null | undefined): AppRole {
   const normalized = (rawRole || '').trim().toLowerCase();
   if (normalized === 'admin') return 'admin';
-  if (!authEnabled && normalized === 'developer') return 'admin';
   return 'user';
 }
 
-export function isAdminRole(rawRole: string | null | undefined, authEnabled: boolean): boolean {
-  return normalizeAppRole(rawRole, authEnabled) === 'admin';
+export function isAdminRole(rawRole: string | null | undefined): boolean {
+  return normalizeAppRole(rawRole) === 'admin';
 }
 
 const PUBLIC_AUTH_PATHS = new Set([
