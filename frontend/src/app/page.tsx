@@ -22,6 +22,15 @@ import { SunIcon } from "@phosphor-icons/react/dist/csr/Sun";
 import { MoonIcon } from "@phosphor-icons/react/dist/csr/Moon";
 import RenameChatDialog from "@/components/RenameChatDialog";
 import SourcePanel, { type AnswerReference } from "@/components/SourcePanel";
+import EvaluationDialog from "@/components/EvaluationDialog";
+import type { EvaluationTrace } from "@/types/responseQuality";
+import {
+  armNextCapture,
+  consumeArmedCapture,
+  createCaptureArmState,
+  disarmCapture,
+  type CaptureArmState,
+} from "@/lib/qualityCapture";
 import {useVirtualizer, defaultRangeExtractor} from "@tanstack/react-virtual";
 import {CHAT_RENDERING, shouldVirtualizeChat, selectVirtualMessages} from "@/lib/chatRendering";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -593,6 +602,22 @@ export default function TaxAssistantView() {
   },[]);
   // Per-session generation state is derived from activeSession below.
   const [copiedId, setCopiedId] = useState<string>("");
+  const [captureArm, setCaptureArm] = useState<CaptureArmState>(() => createCaptureArmState());
+  const captureArmRef = useRef<CaptureArmState>(captureArm);
+  useEffect(() => {
+    captureArmRef.current = captureArm;
+  }, [captureArm]);
+  const capturedTracesRef = useRef<Map<string, EvaluationTrace>>(new Map());
+  const [evalTarget, setEvalTarget] = useState<{
+    messageId: string;
+    triggerEl: HTMLElement | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (captureArm.armed && captureArm.room_id && captureArm.room_id !== activeSessionId) {
+      setCaptureArm((prev) => disarmCapture(prev));
+    }
+  }, [activeSessionId, captureArm.armed, captureArm.room_id]);
 
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>("");
@@ -931,6 +956,16 @@ export default function TaxAssistantView() {
       theme: effectiveTheme,
     };
 
+    const captureDecision = consumeArmedCapture(captureArmRef.current, {
+      roomId: targetSessionId,
+      turnKey: `${targetSessionId}:${assistantMsgId}`,
+    });
+    if (captureDecision.next_state !== captureArmRef.current) {
+      captureArmRef.current = captureDecision.next_state;
+      setCaptureArm(captureDecision.next_state);
+    }
+    const shouldCaptureTrace = captureDecision.should_capture;
+
     const latestSessionMessages =
       sessionsRef.current.find((s) => s.id === targetSessionId)?.messages ??
       targetSession.messages;
@@ -1010,6 +1045,7 @@ export default function TaxAssistantView() {
           }),
           client_timezone:
             Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakarta",
+          ...(shouldCaptureTrace ? { evaluation_capture: true } : {}),
         }),
         signal: controller.signal,
       });
@@ -1115,6 +1151,7 @@ export default function TaxAssistantView() {
               evidence_reused?: boolean;
               retrieval_skipped?: boolean;
               follow_ups?: string[];
+              evaluation_trace?: EvaluationTrace;
             };
             try {
               evt = JSON.parse(rawLine) as typeof evt;
@@ -1139,7 +1176,12 @@ export default function TaxAssistantView() {
               continue;
             }
             flushPendingDeltas();
-            if (evt.type === "done") completed = true;
+            if (evt.type === "done") {
+              completed = true;
+              if (shouldCaptureTrace && evt.evaluation_trace) {
+                capturedTracesRef.current.set(assistantMsgId, evt.evaluation_trace);
+              }
+            }
             setSessions((prev) =>
               prev.map((s) => {
                 if (s.id !== targetSessionId) return s;
@@ -1785,6 +1827,21 @@ export default function TaxAssistantView() {
                               )}
                             </button>
 
+                            <button
+                              type="button"
+                              onClick={(e) =>
+                                setEvalTarget({
+                                  messageId: m.id,
+                                  triggerEl: e.currentTarget,
+                                })
+                              }
+                              className="action-bar-btn"
+                              title="Tandai respons ini untuk evaluasi kualitas lokal"
+                            >
+                              <BookmarkSimpleIcon size={14} weight="regular" aria-hidden="true" />
+                              <span>Tandai untuk Evaluasi</span>
+                            </button>
+
                             {idx === activeSession.messages.length - 1 && (
                               <button
                                 onClick={regenerateLastResponse}
@@ -2081,6 +2138,40 @@ export default function TaxAssistantView() {
                   )}
                 </div>
 
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (captureArm.armed && captureArm.room_id === activeSessionId) {
+                      setCaptureArm((prev) => disarmCapture(prev));
+                    } else {
+                      setCaptureArm((prev) => armNextCapture(prev, { roomId: activeSessionId }));
+                    }
+                  }}
+                  className={`composer-pill-btn ${
+                    captureArm.armed && captureArm.room_id === activeSessionId
+                      ? "jst-capture-armed"
+                      : ""
+                  }`}
+                  title={
+                    captureArm.armed && captureArm.room_id === activeSessionId
+                      ? "Mode rekam aktif untuk 1 putaran berikutnya. Klik untuk membatalkan."
+                      : "Aktifkan rekam jejak retrieval untuk 1 pertanyaan berikutnya (opt-in)"
+                  }
+                  aria-pressed={captureArm.armed && captureArm.room_id === activeSessionId}
+                >
+                  <span
+                    className={`jst-capture-dot ${
+                      captureArm.armed && captureArm.room_id === activeSessionId ? "active" : ""
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {captureArm.armed && captureArm.room_id === activeSessionId
+                      ? "Rekam pengujian berikutnya (Aktif · Batal)"
+                      : "Rekam pengujian berikutnya"}
+                  </span>
+                </button>
+
               </div>
 
               {isGenerating ? (
@@ -2117,6 +2208,61 @@ export default function TaxAssistantView() {
 
       {isContinuing && <ContinuationOverlay/>}
       {sourceSelection && !historyView && <SourcePanel key={`${activeSessionId}-${sourceSelection.messageId}`} message={activeSession.messages.find(message => message.id === sourceSelection.messageId)} selectedNumber={sourceSelection.number} onClose={() => setSourceSelection(null)}/>}
+      {evalTarget && (() => {
+        const msgIdx = activeSession.messages.findIndex((msg) => msg.id === evalTarget.messageId);
+        const targetMsg = msgIdx >= 0 ? activeSession.messages[msgIdx] : null;
+        if (!targetMsg) return null;
+        const priorMsgs = activeSession.messages.slice(0, msgIdx);
+        const candidateUsers = priorMsgs
+          .filter((msg) => msg.role === "user" && msg.content.trim())
+          .map((msg) => ({ id: msg.id, role: "user" as const, content: msg.content }));
+        const pairedUser =
+          msgIdx > 0 && activeSession.messages[msgIdx - 1]?.role === "user"
+            ? {
+                id: activeSession.messages[msgIdx - 1].id,
+                role: "user" as const,
+                content: activeSession.messages[msgIdx - 1].content,
+              }
+            : targetMsg.originalQuestion
+              ? {
+                  id: `orig_${targetMsg.id}`,
+                  role: "user" as const,
+                  content: targetMsg.originalQuestion,
+                }
+              : null;
+        return (
+          <EvaluationDialog
+            open={true}
+            onClose={() => setEvalTarget(null)}
+            userKey={memoryUser?.id || "local-user"}
+            workspaceKey="default"
+            roomId={activeSessionId}
+            theme={targetMsg.theme || currentTheme}
+            assistantMessage={{
+              id: targetMsg.id,
+              role: "assistant",
+              content: targetMsg.content,
+              references: targetMsg.references as unknown as Array<Record<string, unknown>>,
+              model_used: targetMsg.modelUsed,
+              request_id: targetMsg.requestId,
+              turn_id: targetMsg.turnId,
+              timings: targetMsg.timings,
+            }}
+            pairedUserMessage={pairedUser}
+            candidateUserMessages={candidateUsers}
+            priorMessages={priorMsgs.map((pm) => ({
+              message_id: pm.id,
+              role: pm.role,
+              content: pm.content,
+            }))}
+            capturedTrace={capturedTracesRef.current.get(targetMsg.id) ?? null}
+            returnFocusTo={evalTarget.triggerEl}
+            onSaved={({ caseItem, run }) => {
+              setToast({ message: `Disimpan ke Lab Evaluasi: ${caseItem.title} (Putaran #${run.run_number})` });
+            }}
+          />
+        );
+      })()}
 
       {/* Quick Search & Theme Switcher Dialog (Cmd+K) */}
       {cmdOpen && (

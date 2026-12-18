@@ -1,0 +1,262 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Response } from 'express';
+
+// Mock env before importing ChatService so dotenv is never read from real workspace secrets
+const mockEnv = vi.hoisted(() => ({
+  authEnabled: false,
+  aiProfile: 'lite' as 'lite' | 'original',
+}));
+
+vi.mock('../src/config/env', () => ({
+  loadAppConfig: () => ({
+    aiProfile: mockEnv.aiProfile,
+    port: 8020,
+    frontendOrigin: 'http://localhost:3002',
+    databaseUrl: 'postgresql://mock:mock@127.0.0.1:5432/mock',
+    llmBaseUrl: 'http://127.0.0.1:8080/v1',
+    llmModel: mockEnv.aiProfile === 'original' ? 'gemma-4-e4b-local' : 'qwen3-1.7b-q4_k_m',
+    llmThinking: false,
+    llmTimeoutMs: 10000,
+    llmDeepDiveTimeoutMs: 10000,
+    embeddingDim: mockEnv.aiProfile === 'original' ? 1024 : 384,
+    embeddingModelDir: './models/mock',
+    rerankerModelDir: './models/mock',
+    uploadStagingDir: './staging',
+    kmMaxUploadBytes: 32 * 1024 * 1024,
+    authEnabled: mockEnv.authEnabled,
+    shareFeatureEnabled: false,
+  }),
+}));
+
+import { ChatService } from '../src/chat/chat.service';
+
+function createMockResponse() {
+  const chunks: string[] = [];
+  let ended = false;
+  const res = {
+    writableEnded: false,
+    setHeader: vi.fn(),
+    flushHeaders: vi.fn(),
+    on: vi.fn(),
+    write: vi.fn((chunk: string) => {
+      chunks.push(chunk);
+      return true;
+    }),
+    end: vi.fn(() => {
+      ended = true;
+      (res as unknown as { writableEnded: boolean }).writableEnded = true;
+    }),
+  } as unknown as Response;
+
+  const parseEvents = () =>
+    chunks
+      .join('')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+
+  return { res, parseEvents, isEnded: () => ended };
+}
+
+function createMockChatService() {
+  const bossSend = vi.fn().mockResolvedValue('job_1');
+  const pool = { query: vi.fn().mockResolvedValue({ rows: [] }) };
+  const hybridSearchService = {
+    search: vi.fn().mockResolvedValue({
+      hits: [
+        {
+          chunk_id: 'chk_synth_1',
+          document_id: 'doc_synth_1',
+          title: 'Peraturan Sintetis Nomor 77 Tahun 2099',
+          content: 'Tarif pajak hunian sintetis adalah 0,25% sesuai Pasal 12.',
+          legal_path: 'Pasal 12',
+          page_number: 14,
+          score: 0.92,
+        },
+      ],
+      missing_requested_doc: false,
+      document_summary_meta: null,
+      focused_document_meta: null,
+      timings_ms: { total: 12, embed: 3, sql: 4, rerank: 5 },
+    }),
+  };
+  const structuredContextService = {
+    buildPromptNotes: vi.fn().mockResolvedValue({
+      promptBlock: '',
+      relationNotes: [],
+      verifiedRelations: [],
+      counts: { legal_relations: 0, services: 0, forms: 0 },
+    }),
+  };
+  const inferenceQueueService = {
+    acquire: vi.fn().mockResolvedValue(() => undefined),
+  };
+  const llmClientService = {
+    completeShort: vi.fn().mockResolvedValue(''),
+    streamChatCompletion: vi.fn().mockImplementation(async function* () {
+      yield { type: 'token', content: 'Tarif pajak hunian sintetis adalah 0,25% [1].' };
+      return { model: 'qwen3-1.7b-q4_k_m', totalMs: 42 };
+    }),
+  };
+  const calculatorService = {
+    tryExtractAndCalculate: vi.fn().mockReturnValue(null),
+    reconstructFollowupFromHistory: vi.fn().mockReturnValue(null),
+  };
+  const bossService = {
+    isReady: vi.fn().mockReturnValue(true),
+    getClient: vi.fn().mockReturnValue({ send: bossSend }),
+  };
+  const auditLogService = {
+    record: vi.fn().mockResolvedValue(undefined),
+  };
+
+  const service = new ChatService(
+    pool as never,
+    hybridSearchService as never,
+    inferenceQueueService as never,
+    llmClientService as never,
+    calculatorService as never,
+    bossService as never,
+    structuredContextService as never,
+    auditLogService as never,
+  );
+
+  return { service, bossSend, hybridSearchService };
+}
+
+describe('ChatService streamChat opt-in evaluation_trace (12B / AC03 / AC07)', () => {
+  beforeEach(() => {
+    mockEnv.authEnabled = false;
+    mockEnv.aiProfile = 'lite';
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('normal chat does NOT emit evaluation_trace and emits exactly one terminal done event', async () => {
+    const { service, bossSend } = createMockChatService();
+    const { res, parseEvents } = createMockResponse();
+
+    await service.streamChat(
+      {
+        message: 'Berapa tarif pajak hunian sintetis pada Pasal 12?',
+        room_id: 'room_normal_1',
+        tema_pajak: 'PBB-P2',
+      },
+      res,
+    );
+
+    const events = parseEvents();
+    const doneEvents = events.filter((e) => e.type === 'done');
+    const errorEvents = events.filter((e) => e.type === 'error');
+    expect(doneEvents.length).toBe(1);
+    expect(errorEvents.length).toBe(0);
+    expect(doneEvents[0].evaluation_trace).toBeUndefined();
+    expect(bossSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('opt-in local capture attaches evaluation_trace without altering answer and skips room-memory on isolated replay rooms', async () => {
+    const { service, bossSend } = createMockChatService();
+    const { res, parseEvents } = createMockResponse();
+
+    await service.streamChat(
+      {
+        message: 'Berapa tarif pajak hunian sintetis pada Pasal 12?',
+        room_id: 'eval_replay_case_synth_001',
+        tema_pajak: 'PBB-P2',
+        evaluation_capture: true,
+      },
+      res,
+    );
+
+    const events = parseEvents();
+    const doneEvent = events.find((e) => e.type === 'done');
+    expect(doneEvent).toBeTruthy();
+    expect(doneEvent.answer).toContain('0,25%');
+    expect(doneEvent.evaluation_trace).toBeTruthy();
+    expect(doneEvent.evaluation_trace.retrieved_hits.length).toBe(1);
+    expect(doneEvent.evaluation_trace.model_context_evidence.length).toBe(1);
+    expect(doneEvent.evaluation_trace.final_citations.length).toBe(1);
+    expect(bossSend).not.toHaveBeenCalled();
+  });
+
+  it('refuses evaluation_trace when AUTH_ENABLED=true even if client sets evaluation_capture=true', async () => {
+    mockEnv.authEnabled = true;
+    const { service } = createMockChatService();
+    const { res, parseEvents } = createMockResponse();
+
+    await service.streamChat(
+      {
+        message: 'Berapa tarif pajak hunian sintetis pada Pasal 12?',
+        room_id: 'room_auth_1',
+        tema_pajak: 'PBB-P2',
+        evaluation_capture: true,
+      },
+      res,
+    );
+
+    const doneEvent = parseEvents().find((e) => e.type === 'done');
+    expect(doneEvent).toBeTruthy();
+    expect(doneEvent.evaluation_trace).toBeUndefined();
+  });
+
+  it('supports opt-in evaluation_trace on original profile (GPU/1024 strategy) without altering answer', async () => {
+    mockEnv.aiProfile = 'original';
+    const { service, bossSend } = createMockChatService();
+    const { res, parseEvents } = createMockResponse();
+
+    await service.streamChat(
+      {
+        message: 'Berapa tarif pajak hunian sintetis pada Pasal 12?',
+        room_id: 'eval_replay_original_001',
+        tema_pajak: 'PBB-P2',
+        evaluation_capture: true,
+      },
+      res,
+    );
+
+    const events = parseEvents();
+    const doneEvents = events.filter((e) => e.type === 'done');
+    expect(doneEvents.length).toBe(1);
+    expect(doneEvents[0].answer).toContain('0,25%');
+    expect(doneEvents[0].evaluation_trace).toBeTruthy();
+    expect(doneEvents[0].evaluation_trace.profile).toBe('original');
+    expect(doneEvents[0].evaluation_trace.retrieved_hits.length).toBe(1);
+    expect(bossSend).not.toHaveBeenCalled();
+  });
+
+  it('emits evaluation_trace on insufficient-evidence terminal path when evaluation_capture=true', async () => {
+    mockEnv.aiProfile = 'original';
+    const { service, hybridSearchService } = createMockChatService();
+    hybridSearchService.search.mockResolvedValueOnce({
+      hits: [],
+      missing_requested_doc: true,
+      document_summary_meta: null,
+      focused_document_meta: null,
+      timings_ms: { total: 8, embed: 2, sql: 3, rerank: 3 },
+    });
+    const { res, parseEvents } = createMockResponse();
+
+    await service.streamChat(
+      {
+        message: 'Apa isi Peraturan Sintetis Nomor 999 Tahun 2099 yang tidak ada di korpus?',
+        room_id: 'eval_replay_missing_001',
+        tema_pajak: 'PBB-P2',
+        evaluation_capture: true,
+      },
+      res,
+    );
+
+    const events = parseEvents();
+    const doneEvents = events.filter((e) => e.type === 'done');
+    const errorEvents = events.filter((e) => e.type === 'error');
+    expect(doneEvents.length).toBe(1);
+    expect(errorEvents.length).toBe(0);
+    expect(doneEvents[0].evaluation_trace).toBeTruthy();
+    expect(doneEvents[0].evaluation_trace.retrieved_hits).toEqual([]);
+    expect(doneEvents[0].evaluation_trace.final_citations).toEqual([]);
+    expect(doneEvents[0].evaluation_trace.profile).toBe('original');
+  });
+});

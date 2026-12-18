@@ -60,6 +60,11 @@ import {
   TAX_THEME_NAMES,
   validatedDestinations,
 } from './engagement.util';
+import {
+  buildEvaluationTrace,
+  canAttachEvaluationTrace,
+  isIsolatedEvaluationRoom,
+} from './evaluation-trace.util';
 
 const CATALOG_TYPE_MATCHERS: ReadonlyArray<readonly [number, RegExp]> = [
   [1, /\b(?:undang[- ]undang|\buu\b)/i],
@@ -388,6 +393,8 @@ export interface ChatStreamRequest {
   client_local_hour?: number;
   client_local_time?: string;
   client_timezone?: string;
+  /** Opt-in evaluation trace capture flag; only honored in authorized local mode. */
+  evaluation_capture?: boolean;
 }
 
 // Profile-isolated prompts, budgets, sampling, and router config live in
@@ -1535,6 +1542,10 @@ export class ChatService implements OnApplicationBootstrap {
     const cfg = loadAppConfig();
     const strategy = getProfileStrategy(cfg.aiProfile);
     const budget = strategy.budget;
+    const evaluationCaptureAllowed = canAttachEvaluationTrace({
+      evaluationCapture: req.evaluation_capture === true,
+      authEnabled: cfg.authEnabled,
+    });
     const noThinkSuffix =
       cfg.aiProfile === 'lite' && cfg.llmModel.toLowerCase().includes('qwen3')
         ? '\n/no_think'
@@ -2676,6 +2687,22 @@ export class ChatService implements OnApplicationBootstrap {
         }
 
         const durationMs = Date.now() - start;
+        let insufficientTrace: ReturnType<typeof buildEvaluationTrace> | undefined;
+        if (evaluationCaptureAllowed) {
+          try {
+            insufficientTrace = buildEvaluationTrace({
+              retrievedHits: hits,
+              modelContextHits: [],
+              finalReferences: [],
+              profile: cfg.aiProfile,
+              model: modelUsed,
+              mode,
+              route: 'insufficient_evidence',
+            });
+          } catch {
+            insufficientTrace = undefined;
+          }
+        }
         this.writeEvent(res, {
           type: 'done',
           answer: limitation.trim(),
@@ -2689,6 +2716,7 @@ export class ChatService implements OnApplicationBootstrap {
           request_id: requestId,
           turn_id: turnId,
           llm_calls: routerCalled ? 2 : 1,
+          ...(insufficientTrace ? { evaluation_trace: insufficientTrace } : {}),
           timings: {
             router_ms: routerMs,
             retrieval_ms: retrievalTimings.total,
@@ -3206,6 +3234,23 @@ export class ChatService implements OnApplicationBootstrap {
       const answer = redactPersonalNop(remappedRagAnswer);
       const durationMs = Date.now() - start;
 
+      let evaluationTrace: ReturnType<typeof buildEvaluationTrace> | undefined;
+      if (evaluationCaptureAllowed) {
+        try {
+          evaluationTrace = buildEvaluationTrace({
+            retrievedHits: hits,
+            modelContextHits: contextHits,
+            finalReferences: references,
+            profile: cfg.aiProfile,
+            model: modelUsed,
+            mode,
+            route: detectedCalc ? 'calculator' : 'passage_rag',
+          });
+        } catch {
+          evaluationTrace = undefined;
+        }
+      }
+
       this.writeEvent(res, {
         type: 'done',
         answer,
@@ -3220,6 +3265,7 @@ export class ChatService implements OnApplicationBootstrap {
               })),
             }
           : {}),
+        ...(evaluationTrace ? { evaluation_trace: evaluationTrace } : {}),
         tema_pajak: domain,
         mode_kapabilitas: mode,
         duration_ms: durationMs,
@@ -3244,7 +3290,11 @@ export class ChatService implements OnApplicationBootstrap {
       doneSent = true;
       res.end();
 
-      if (req.room_id && this.bossService.isReady()) {
+      if (
+        req.room_id &&
+        !isIsolatedEvaluationRoom(req.room_id) &&
+        this.bossService.isReady()
+      ) {
         this.bossService
           .getClient()
           .send('room-memory-summarize', {

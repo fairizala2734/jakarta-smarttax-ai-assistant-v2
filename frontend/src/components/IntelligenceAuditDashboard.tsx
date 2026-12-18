@@ -36,6 +36,8 @@ import KmUploadPanel from "@/components/KmUploadPanel";
 import SourceReviewPanel from "@/components/SourceReviewPanel";
 import ChunkDetailPanel from "@/components/ChunkDetailPanel";
 import KnowledgeNeuralMap from "@/components/KnowledgeNeuralMap";
+import ResponseQualityLab from "@/components/ResponseQualityLab";
+import { useAuth } from "@/components/AuthProvider";
 
 import type {
   DashboardTelemetryState,
@@ -97,9 +99,10 @@ export default function IntelligenceAuditDashboard({
 }: {
   onBackToChat?: () => void;
 }) {
+  const { user: memoryUser } = useAuth();
   const [navOpen, setNavOpen] = useState(false);
   const [surfaceTheme, setSurfaceTheme] = useState<"dark" | "light">("dark");
-  const [page, setPage] = useState<"overview" | "sources" | "evaluation" | "history" | "system" | "health" | "logs" | "health" | "logs">("overview");
+  const [page, setPage] = useState<"overview" | "sources" | "evaluation" | "quality_lab" | "history" | "system" | "health" | "logs">("overview");
   const [chunksOpen, setChunksOpen] = useState(false);
   const firstPageRender = useRef(true);
   useEffect(() => {
@@ -323,8 +326,8 @@ export default function IntelligenceAuditDashboard({
   const timeline = data?.history_timeline || [];
   const busy = isEvaluating || isIngesting || sourceProcessing || !data;
   const missingDomains = TAX_DOMAINS.map(domain => ({ domain, missing: (Object.keys(SOURCE_TYPE_LABELS) as RagSourceType[]).filter(key => !((vs?.domain_matrix?.[domain]?.[key] ?? 0) > 0)) })).filter(item => item.missing.length);
-  const titles = { overview: "Ringkasan", sources: "Dokumen", evaluation: "Data & evaluasi", history: "Riwayat evaluasi", system: "Pengaturan", health: "Kesehatan sistem", logs: "Log sistem" };
-  const descriptions = { overview: "Pantau layanan, aktivitas, dan kesiapan pengetahuan chatbot.", sources: "Kelola dokumen, tabel, dan kasus yang menjadi rujukan chatbot.", evaluation: "Periksa hasil per soal, perubahan skor, dan sumber yang mendasari jawaban.", history: "Bandingkan hasil evaluasi setelah sumber data diperbarui.", system: "Konfigurasi model dan pencarian yang digunakan aplikasi.", health: "Koneksi layanan dan penggunaan perangkat server.", logs: "Telusuri aktivitas dan kegagalan tanpa membuka isi percakapan." };
+  const titles = { overview: "Ringkasan", sources: "Dokumen", evaluation: "Data & evaluasi", quality_lab: "Kualitas Respons", history: "Riwayat evaluasi", system: "Pengaturan", health: "Kesehatan sistem", logs: "Log sistem" };
+  const descriptions = { overview: "Pantau layanan, aktivitas, dan kesiapan pengetahuan chatbot.", sources: "Kelola dokumen, tabel, dan kasus yang menjadi rujukan chatbot.", evaluation: "Periksa hasil per soal, perubahan skor, dan sumber yang mendasari jawaban.", quality_lab: "Repositori evaluasi lokal multi-evaluator, narasi pengguna, perbandingan putaran, dan uji regresi terisolasi.", history: "Bandingkan hasil evaluasi setelah sumber data diperbarui.", system: "Konfigurasi model dan pencarian yang digunakan aplikasi.", health: "Koneksi layanan dan penggunaan perangkat server.", logs: "Telusuri aktivitas dan kegagalan tanpa membuka isi percakapan." };
   const formatDate = (value?: string) => value ? new Date(value).toLocaleString("id-ID", { timeZone: "Asia/Jakarta", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) + " WIB" : "Belum ada evaluasi";
   const pct = (value?: number | null) => value == null ? "—" : value.toFixed(1);
   function chooseSourceTab(source: StudioSource) { setPdfFile(null); setExcelFile(null); setActiveStudioTab(source); }
@@ -359,7 +362,7 @@ export default function IntelligenceAuditDashboard({
       <div className="jst-brand"><span className="jst-monogram">ST</span><div>Jakarta SmartTax</div></div>
 
       <nav id="jst-dashboard-nav" aria-label="Navigasi dashboard">{([
-        ["overview", "Ringkasan", SquaresFourIcon], ["sources", "Dokumen", FoldersIcon], ["evaluation", "Data & evaluasi", ShieldCheckIcon], ["health", "Kesehatan sistem", DatabaseIcon], ["logs", "Log sistem", ClockCounterClockwiseIcon], ["system", "Pengaturan", SlidersHorizontalIcon],
+        ["overview", "Ringkasan", SquaresFourIcon], ["sources", "Dokumen", FoldersIcon], ["evaluation", "Data & evaluasi", ShieldCheckIcon], ["quality_lab", "Kualitas Respons", BrainIcon], ["health", "Kesehatan sistem", DatabaseIcon], ["logs", "Log sistem", ClockCounterClockwiseIcon], ["system", "Pengaturan", SlidersHorizontalIcon],
       ] as const).map(([key, label, Icon]) => <button key={key} onClick={() => {setPage(key);setNavOpen(false);}} aria-current={page === key ? "page" : undefined}><Icon size={19} weight={page === key ? "fill" : "regular"} /><span>{label}</span>{key === "sources" && <small>{vs?.total_documents ?? "—"}</small>}</button>)}</nav>
       <div className="jst-sidebar-bottom"><div className="jst-model-status"><i className={hw?.ollama_online ? "is-online" : ""} /><div>{hw?.primary_llm || "Model lokal"}<small>{!data ? "Status belum tersedia" : hw?.ollama_online ? "llama.cpp terhubung" : "llama.cpp tidak terhubung"}</small></div></div>{onBackToChat && <button className="jst-chat-link" onClick={onBackToChat}><ArrowLeftIcon size={16} /> Buka ruang chat <ArrowUpRightIcon size={16} /></button>}</div>
     </aside>
@@ -375,6 +378,12 @@ export default function IntelligenceAuditDashboard({
         {page === "sources" && data && vs?.total_chunks === 0 && <section className="jst-empty-data" aria-labelledby="empty-data-title"><DatabaseIcon size={24} /><div><h2 id="empty-data-title">Belum ada sumber yang siap digunakan</h2></div>{page !== "sources" && <button className="jst-button" onClick={() => openSource()}>Tambah sumber <PlusIcon size={15} /></button>}</section>}
         {page === "evaluation" && data && !snap && <p className="jst-readiness-note">{data.evaluation_readiness.reason} Skor dan riwayat evaluasi belum tersedia.</p>}
         {page === "overview" && <OperationsPanel view="overview" sourceCount={vs?.total_documents} onNavigate={destination=>setPage(destination)} knowledge={<section className="jst-section"><div className="jst-section-heading"><h2>Sumber jawaban</h2><button className="jst-button" onClick={() => setPage("sources")}>Kelola dokumen</button></div><div className="jst-operation-metrics"><div className="jst-operation-metric"><span>Sumber aktif</span><strong>{vs?.total_documents ?? "—"}</strong></div><div className="jst-operation-metric"><span>Bagian teks siap dicari</span><strong>{vs?.total_chunks ?? "—"}</strong></div><div className="jst-operation-metric"><span>Evaluasi terakhir</span><strong style={{fontSize:14}}>{formatDate(snap?.timestamp)}</strong></div></div></section>} />}
+        {page === "quality_lab" && (
+          <ResponseQualityLab
+            userKey={memoryUser?.id || "local-user"}
+            workspaceKey="default"
+          />
+        )}
         {page === "health" && <OperationsPanel view="health"/>}
         {page === "logs" && <OperationsPanel view="logs"/>}
 
