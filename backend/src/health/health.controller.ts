@@ -1,8 +1,9 @@
-import { Controller, Get, HttpStatus, Inject, Query, Res } from '@nestjs/common';
+import { Controller, Get, HttpStatus, Inject, Query, Req, Res } from '@nestjs/common';
 import { Response } from 'express';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { Pool } from 'pg';
+import type { AuthenticatedRequest } from '../auth/session.guard';
 import { loadAppConfig } from '../config/env';
 import { getProfileStrategy } from '../config/profile-strategy';
 import { BossService } from '../db/boss.service';
@@ -24,8 +25,17 @@ export class HealthController {
   ) {}
 
   @Get('health')
-  getHealth() {
+  getHealth(@Req() req?: AuthenticatedRequest) {
     const cfg = loadAppConfig();
+    if (cfg.authEnabled && !req?.authContext) {
+      return {
+        status: 'ok',
+        service: 'jst-v2-backend',
+        auth_enabled: true,
+        app_version: cfg.appVersion,
+        timestamp: new Date().toISOString(),
+      };
+    }
     const strategy = getProfileStrategy(cfg.aiProfile);
     const contextLimit = cfg.aiProfile === 'original' ? 12288 : 8192;
     const roomBudget = cfg.aiProfile === 'original' ? 8800 : 5600;
@@ -60,8 +70,9 @@ export class HealthController {
   }
 
   @Get('ready')
-  async getReady(@Res() res: Response) {
+  async getReady(@Res() res: Response, @Req() req?: AuthenticatedRequest) {
     const cfg = loadAppConfig();
+    const isUnauthenticatedPublic = cfg.authEnabled && !req?.authContext;
     const checks: Record<string, unknown> = {
       database: false,
       extensions: [] as string[],
@@ -122,6 +133,13 @@ export class HealthController {
           Boolean((rerankTelemetry as { ready?: boolean }).ready ?? true),
       );
 
+      if (isUnauthenticatedPublic) {
+        return res.status(storageReady ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE).json({
+          status: storageReady ? 'ready' : 'not_ready',
+          timestamp: new Date().toISOString(),
+        });
+      }
+
       return res.status(storageReady ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE).json({
         status: storageReady ? 'ready' : 'not_ready',
         storage_ready: storageReady,
@@ -138,6 +156,12 @@ export class HealthController {
         timestamp: new Date().toISOString(),
       });
     } catch (error) {
+      if (isUnauthenticatedPublic) {
+        return res.status(HttpStatus.SERVICE_UNAVAILABLE).json({
+          status: 'not_ready',
+          timestamp: new Date().toISOString(),
+        });
+      }
       return res.status(HttpStatus.SERVICE_UNAVAILABLE).json({
         status: 'not_ready',
         profile: cfg.aiProfile,

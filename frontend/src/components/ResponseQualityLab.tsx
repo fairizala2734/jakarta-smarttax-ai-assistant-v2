@@ -40,6 +40,7 @@ import {
   revokeCaseFromCollection,
 } from "../lib/qualityInsights";
 import EvaluationExchange from "./EvaluationExchange";
+import AdminTestPanel from "./AdminTestPanel";
 
 export interface ResponseQualityLabProps {
   userKey?: string;
@@ -72,7 +73,7 @@ export default function ResponseQualityLab({
   const [baselineRunId, setBaselineRunId] = useState<string>("");
   const [candidateRunId, setCandidateRunId] = useState<string>("");
   const [selectedEvaluator, setSelectedEvaluator] = useState<EvaluatorId>("codex");
-  const [labView, setLabView] = useState<"cases" | "exchange" | "insights">("cases");
+  const [labView, setLabView] = useState<"cases" | "admin_test" | "exchange" | "insights">("cases");
   const [replaying, setReplaying] = useState(false);
   const [replayStatus, setReplayStatus] = useState<string | null>(null);
   const [replayPreviewOpen, setReplayPreviewOpen] = useState(false);
@@ -565,6 +566,13 @@ export default function ResponseQualityLab({
           </button>
           <button
             type="button"
+            className={`q-subtab ${labView === "admin_test" ? "active" : ""}`}
+            onClick={() => setLabView("admin_test")}
+          >
+            Uji Chat &amp; Rekam Trace
+          </button>
+          <button
+            type="button"
             className={`q-subtab ${labView === "exchange" ? "active" : ""}`}
             onClick={() => setLabView("exchange")}
           >
@@ -583,7 +591,16 @@ export default function ResponseQualityLab({
         </button>
       </div>
 
-      {labView === "exchange" ? (
+      {labView === "admin_test" ? (
+        <AdminTestPanel
+          userKey={userKey}
+          workspaceKey={workspaceKey}
+          onCaseSaved={() => {
+            void loadAll();
+            setLabView("cases");
+          }}
+        />
+      ) : labView === "exchange" ? (
         <EvaluationExchange
           repository={repository}
           selectedCase={selectedCase}

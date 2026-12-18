@@ -170,16 +170,33 @@ export const ingestionJobs = pgTable(
   (table) => [index('idx_ingestion_jobs_status').on(table.status, table.createdAt)],
 );
 
-// Skema Go-Live (Disiapkan, OFF di Localhost saat AUTH_ENABLED=false)
-export const users = pgTable('users', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  email: text('email').notNull().unique(),
-  name: text('name').notNull(),
-  role: text('role').notNull().default('user'),
-  createdAt: timestamp('created_at', { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+// Skema Akun Lokal & Sesi (Batch 13A–13B, aditif di atas tabel users & sessions lama)
+export const users = pgTable(
+  'users',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    email: text('email').notNull().unique(),
+    emailNormalized: text('email_normalized'),
+    username: text('username'),
+    usernameNormalized: text('username_normalized'),
+    name: text('name').notNull(),
+    unitKerja: text('unit_kerja'),
+    passwordHash: text('password_hash'),
+    role: text('role').notNull().default('user'),
+    status: text('status').notNull().default('locked_legacy'),
+    emailVerified: boolean('email_verified').notNull().default(false),
+    approvedBy: uuid('approved_by'),
+    approvedAt: timestamp('approved_at', { withTimezone: true }),
+    disabledAt: timestamp('disabled_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index('idx_users_role_status').on(table.role, table.status)],
+);
 
 export const sessions = pgTable('sessions', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -187,11 +204,97 @@ export const sessions = pgTable('sessions', {
     .notNull()
     .references(() => users.id, { onDelete: 'cascade' }),
   tokenHash: text('token_hash').notNull().unique(),
+  csrfTokenHash: text('csrf_token_hash'),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  idleExpiresAt: timestamp('idle_expires_at', { withTimezone: true }),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  userAgent: text('user_agent'),
+  ipHint: text('ip_hint'),
+  lastSeenAt: timestamp('last_seen_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
   createdAt: timestamp('created_at', { withTimezone: true })
     .notNull()
     .defaultNow(),
 });
+
+export const userPreferences = pgTable('user_preferences', {
+  userId: uuid('user_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  theme: text('theme').notNull().default('system'),
+  fontSize: text('font_size').notNull().default('normal'),
+  privacyContribution: text('privacy_contribution').notNull().default('none'),
+  privacyVersion: text('privacy_version').notNull().default('1.0'),
+  termsAcceptedAt: timestamp('terms_accepted_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+export const userConsentHistory = pgTable(
+  'user_consent_history',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    consentType: text('consent_type').notNull(),
+    choice: text('choice').notNull(),
+    policyVersion: text('policy_version').notNull().default('1.0'),
+    actorUserId: uuid('actor_user_id'),
+    changedAt: timestamp('changed_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index('idx_user_consent_history_user').on(table.userId, table.changedAt)],
+);
+
+export const accountInvitations = pgTable(
+  'account_invitations',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    email: text('email').notNull(),
+    emailNormalized: text('email_normalized').notNull(),
+    role: text('role').notNull().default('user'),
+    tokenHash: text('token_hash').notNull().unique(),
+    createdBy: uuid('created_by'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+    usedBy: uuid('used_by'),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index('idx_account_invitations_email').on(table.emailNormalized, table.expiresAt)],
+);
+
+export const accountActionTokens = pgTable(
+  'account_action_tokens',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    purpose: text('purpose').notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    createdBy: uuid('created_by'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('idx_account_action_tokens_user_purpose').on(
+      table.userId,
+      table.purpose,
+      table.expiresAt,
+    ),
+  ],
+);
 
 export const sharedConversations = pgTable('shared_conversations', {
   id: uuid('id').defaultRandom().primaryKey(),

@@ -22,6 +22,10 @@ export interface AppConfig {
   kmMaxUploadBytes: number;
   authEnabled: boolean;
   shareFeatureEnabled: boolean;
+  sessionIdleTtlMs: number;
+  sessionAbsoluteTtlMs: number;
+  sessionCookieSecure: boolean;
+  appVersion: string;
 }
 
 const projectRoot = path.resolve(__dirname, '../../..');
@@ -31,6 +35,8 @@ export function loadAppConfig(): AppConfig {
   const aiProfile: AiProfile = rawProfile === 'original' ? 'original' : 'lite';
   const defaultDim = aiProfile === 'original' ? 1024 : 384;
   const maxMiB = Number(process.env.KM_MAX_UPLOAD_MIB || 32);
+  const idleTtl = Number(process.env.SESSION_IDLE_TTL_MS || 12 * 3600 * 1000);
+  const absTtl = Number(process.env.SESSION_ABSOLUTE_TTL_MS || 7 * 24 * 3600 * 1000);
 
   return {
     aiProfile,
@@ -66,5 +72,10 @@ export function loadAppConfig(): AppConfig {
       (Number.isFinite(maxMiB) && maxMiB > 0 ? maxMiB : 32) * 1024 * 1024,
     authEnabled: process.env.AUTH_ENABLED === 'true',
     shareFeatureEnabled: process.env.SHARE_FEATURE_ENABLED === 'true',
+    sessionIdleTtlMs: Number.isFinite(idleTtl) && idleTtl >= 60_000 ? idleTtl : 12 * 3600 * 1000,
+    sessionAbsoluteTtlMs:
+      Number.isFinite(absTtl) && absTtl >= 300_000 ? absTtl : 7 * 24 * 3600 * 1000,
+    sessionCookieSecure: process.env.SESSION_COOKIE_SECURE === 'true',
+    appVersion: '2.0.0',
   };
 }

@@ -2,6 +2,7 @@ import { Injectable, NestMiddleware } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import { NextFunction, Request, Response } from 'express';
 import { loadAppConfig } from '../config/env';
+import { resolveRoutePolicy } from '../auth/access-policy';
 import { AuditLogService } from './audit-log.service';
 
 interface RateBucket {
@@ -163,17 +164,12 @@ export class SecurityMiddleware implements NestMiddleware {
 
     // 5. Fail-closed Auth + Origin/CSRF enforcement when AUTH_ENABLED=true
     if (cfg.authEnabled && path.startsWith('/api/') && req.method !== 'OPTIONS') {
-      const isPublicHealth = path === '/api/health' || path === '/api/ready' || path.startsWith('/api/auth/');
-      if (!isPublicHealth) {
+      const policy = resolveRoutePolicy(req.method, path);
+      if (policy !== 'public') {
         const hasSessionCookie = Boolean(
           req.headers.cookie && /(?:__Host-)?jst_session=/.test(req.headers.cookie),
         );
-        const hasBearer = Boolean(
-          typeof req.headers.authorization === 'string' &&
-            req.headers.authorization.startsWith('Bearer ') &&
-            req.headers.authorization.length > 16,
-        );
-        if (!hasSessionCookie && !hasBearer) {
+        if (!hasSessionCookie) {
           res.status(401).json({
             statusCode: 401,
             code: 'authentication_required',
@@ -182,19 +178,19 @@ export class SecurityMiddleware implements NestMiddleware {
           });
           return;
         }
-        // Origin check on state-changing requests (CSRF defense)
-        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
-          const origin = String(req.headers.origin || '').replace(/\/+$/, '');
-          const allowedOrigin = cfg.frontendOrigin.replace(/\/+$/, '');
-          if (origin && origin !== allowedOrigin) {
-            res.status(403).json({
-              statusCode: 403,
-              code: 'csrf_origin_mismatch',
-              message: 'Permintaan lintas origin tidak diizinkan.',
-              request_id: requestId,
-            });
-            return;
-          }
+      }
+      // Origin check on state-changing requests (CSRF defense)
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+        const origin = String(req.headers.origin || '').replace(/\/+$/, '');
+        const allowedOrigin = cfg.frontendOrigin.replace(/\/+$/, '');
+        if (origin && origin !== allowedOrigin) {
+          res.status(403).json({
+            statusCode: 403,
+            code: 'csrf_origin_mismatch',
+            message: 'Permintaan lintas origin tidak diizinkan.',
+            request_id: requestId,
+          });
+          return;
         }
       }
     }

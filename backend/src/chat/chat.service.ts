@@ -752,15 +752,19 @@ export class ChatService implements OnApplicationBootstrap {
     }
   }
 
-  private async loadRoomMemory(roomId?: string): Promise<string> {
+  private async loadRoomMemory(roomId?: string, accountId?: string): Promise<string> {
     if (!roomId) return '';
     const isUuid =
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(roomId);
     if (!isUuid) return '';
     try {
+      const ownerId = (accountId || 'local-developer').trim() || 'local-developer';
       const res = await this.pool.query<{ summary_text: string }>(
-        `SELECT summary_text FROM room_memories WHERE conversation_id = $1`,
-        [roomId],
+        `SELECT rm.summary_text
+         FROM room_memories rm
+         JOIN conversations c ON c.id = rm.conversation_id
+         WHERE rm.conversation_id = $1 AND c.account_id = $2`,
+        [roomId, ownerId],
       );
       return (res.rows[0]?.summary_text || '').trim();
     } catch {
@@ -1527,7 +1531,11 @@ export class ChatService implements OnApplicationBootstrap {
     });
   }
 
-  async streamChat(req: ChatStreamRequest, res: Response): Promise<void> {
+  async streamChat(
+    req: ChatStreamRequest,
+    res: Response,
+    authContext?: { user?: { id?: string; role?: string } },
+  ): Promise<void> {
     const start = Date.now();
     const requestId = crypto.randomUUID();
     const turnId = crypto.randomUUID();
@@ -1542,9 +1550,13 @@ export class ChatService implements OnApplicationBootstrap {
     const cfg = loadAppConfig();
     const strategy = getProfileStrategy(cfg.aiProfile);
     const budget = strategy.budget;
+    const ownerAccountId = authContext?.user?.id || 'local-developer';
+    const callerIsAdmin =
+      !cfg.authEnabled || String(authContext?.user?.role || '').toLowerCase() === 'admin';
     const evaluationCaptureAllowed = canAttachEvaluationTrace({
       evaluationCapture: req.evaluation_capture === true,
       authEnabled: cfg.authEnabled,
+      isAdmin: callerIsAdmin,
     });
     const noThinkSuffix =
       cfg.aiProfile === 'lite' && cfg.llmModel.toLowerCase().includes('qwen3')
@@ -1669,7 +1681,7 @@ export class ChatService implements OnApplicationBootstrap {
 
       // 3. Auto-deteksi Kalkulator PBB-P2 deterministik — angka dihitung eksak oleh decimal.js,
       // lalu disajikan 100% secara natural oleh LLM (tanpa template kaku) tanpa LLM menghitung ulang.
-      const calcSessionKey = req.room_id ? String(req.room_id) : null;
+      const calcSessionKey = req.room_id ? `${ownerAccountId}:${String(req.room_id)}` : null;
       const historyList = Array.isArray(req.history) ? req.history : [];
       if (calcSessionKey && historyList.length === 0) {
         // Fresh session or reused default room_id: never inherit stale calc state
@@ -2422,7 +2434,7 @@ export class ChatService implements OnApplicationBootstrap {
         NON_TAX_OOS_RE.test(query);
 
       // 5. Multi-turn room_memories + Evidence Reuse (paritas v1 lines 787-805 & 900-910)
-      const roomMemory = await this.loadRoomMemory(req.room_id);
+      const roomMemory = await this.loadRoomMemory(req.room_id, ownerAccountId);
       const priorHits = this.extractPriorEvidenceHits(req.history);
       const isAnaphoricMoreFromDoc =
         /\b(?:apa\s+lagi|info(?:rmasi)?\s+apa\s+lagi|hal\s+(?:penting\s+)?apa\s+lagi|poin\s+apa\s+lagi|selain\s+itu)\b/i.test(
@@ -3298,6 +3310,7 @@ export class ChatService implements OnApplicationBootstrap {
         this.bossService
           .getClient()
           .send('room-memory-summarize', {
+            accountId: ownerAccountId,
             roomId: req.room_id,
             userMessage: query,
             assistantMessage: answer,

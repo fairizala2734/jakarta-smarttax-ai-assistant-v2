@@ -1792,3 +1792,665 @@ details[open] > .thinking-summary .thinking-caret {
   opacity: 0.6;
   cursor: not-allowed;
 }
+
+
+/* ============================================================================
+ * Batch 13D — Account Popover, Floating Profile/Settings Modals & Feedback
+ * ============================================================================ */
+
+html[data-font-size="small"] {
+  font-size: 14px;
+}
+html[data-font-size="normal"] {
+  font-size: 16px;
+}
+html[data-font-size="large"] {
+  font-size: 18px;
+}
+
+.jst-account-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+}
+
+.jst-admin-entry-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hover, rgba(255, 255, 255, 0.14));
+  background: var(--bg-hover, rgba(255, 255, 255, 0.04));
+  color: var(--text-primary, #ececec);
+  font-size: 12.5px;
+  font-weight: 550;
+  text-decoration: none;
+  transition: background 160ms ease, border-color 160ms ease;
+}
+.jst-admin-entry-btn:hover {
+  background: var(--bg-active, rgba(255, 255, 255, 0.09));
+}
+
+.jst-account-trigger {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary, #ececec);
+  text-align: left;
+  cursor: pointer;
+  transition: background 160ms ease, border-color 160ms ease;
+}
+.jst-account-trigger:hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  border-color: var(--border-hover, rgba(255, 255, 255, 0.12));
+}
+.jst-account-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 650;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.jst-account-meta {
+  min-width: 0;
+  flex: 1;
+}
+.jst-account-meta strong,
+.jst-account-meta span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.jst-account-meta strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.jst-account-meta span {
+  font-size: 11px;
+  color: var(--text-secondary, #a1a1aa);
+}
+.jst-account-err {
+  font-size: 11px;
+  color: #f87171;
+  padding: 0 4px;
+}
+
+.jst-account-popover {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: calc(100% + 6px);
+  z-index: 60;
+  border-radius: 12px;
+  border: 1px solid var(--border-hover, rgba(255, 255, 255, 0.16));
+  background: var(--bg-elevated, #252529);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: jstFadeSlideUp 170ms ease;
+}
+.jst-account-popover-head {
+  padding: 6px 8px 8px;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  margin-bottom: 4px;
+}
+.jst-account-popover-head strong {
+  display: block;
+  font-size: 12.5px;
+}
+.jst-account-popover-head span {
+  display: block;
+  font-size: 11px;
+  color: var(--text-secondary, #a1a1aa);
+}
+.jst-account-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary, #ececec);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.jst-account-popover-item:hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+}
+.jst-account-popover-item.is-danger {
+  color: #f87171;
+}
+
+/* Floating Modal (Profile <= 440px, Settings <= 680px & <= 80dvh, margin >= 16px even on mobile) */
+.jst-float-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.52);
+  backdrop-filter: blur(4px);
+  animation: jstFadeIn 170ms ease;
+}
+.jst-float-modal {
+  display: flex;
+  flex-direction: column;
+  max-height: 80dvh;
+  border-radius: 16px;
+  border: 1px solid var(--border-hover, rgba(255, 255, 255, 0.16));
+  background: var(--bg-elevated, #222226);
+  color: var(--text-primary, #f4f4f5);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  outline: none;
+}
+.jst-float-modal.is-profile {
+  width: min(calc(100vw - 32px), 440px);
+}
+.jst-float-modal.is-settings {
+  width: min(calc(100vw - 32px), 680px);
+}
+.jst-float-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  flex-shrink: 0;
+}
+.jst-float-header h2 {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 0;
+}
+.jst-float-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary, #a1a1aa);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.jst-float-close:hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text-primary, #fff);
+}
+.jst-float-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+}
+.jst-float-discard {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 18px;
+  background: rgba(234, 179, 8, 0.14);
+  border-bottom: 1px solid rgba(234, 179, 8, 0.35);
+  font-size: 12.5px;
+}
+.jst-float-discard-actions {
+  display: flex;
+  gap: 8px;
+}
+.jst-float-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.jst-float-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.jst-float-field label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-secondary, #d4d4d8);
+}
+.jst-float-field input,
+.jst-float-field select,
+.jst-float-field textarea {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hover, rgba(255, 255, 255, 0.18));
+  background: var(--bg-main, #18181b);
+  color: var(--text-primary, #f4f4f5);
+  font-size: 13px;
+}
+.jst-float-field input:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+.jst-float-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary, #a1a1aa);
+}
+.jst-float-msg {
+  font-size: 12.5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  margin: 0;
+}
+.jst-float-msg.is-ok {
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+.jst-float-msg.is-error {
+  background: rgba(239, 68, 68, 0.15);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+}
+.jst-float-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+.jst-float-btn {
+  padding: 7px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hover, rgba(255, 255, 255, 0.18));
+  background: transparent;
+  color: var(--text-primary, #f4f4f5);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.jst-float-btn.primary {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+.jst-float-btn.danger {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fca5a5;
+}
+.jst-float-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Settings split shell: left nav desktop, horizontal tabs mobile; ONLY content scrolls */
+.jst-settings-shell {
+  display: grid;
+  grid-template-columns: 175px 1fr;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.jst-settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border-right: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+}
+.jst-settings-nav button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary, #a1a1aa);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.jst-settings-nav button.is-active {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
+  color: var(--text-primary, #fff);
+  font-weight: 600;
+}
+.jst-settings-content {
+  padding: 16px 18px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.jst-settings-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.jst-seg-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.jst-seg-btn {
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hover, rgba(255, 255, 255, 0.18));
+  background: transparent;
+  color: var(--text-primary, #e4e4e7);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.jst-seg-btn.is-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+.jst-version-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary, #a1a1aa);
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+}
+.jst-password-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 420px;
+}
+.jst-password-form h3,
+.jst-sessions-block h3 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0;
+}
+.jst-sessions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.jst-sessions-list {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.jst-sessions-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  font-size: 12.5px;
+}
+.jst-sessions-list li small {
+  display: block;
+  font-size: 11px;
+  color: var(--text-secondary, #a1a1aa);
+}
+
+/* Simple Thumbs Feedback Popover (13D-2) */
+.jst-fb-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.jst-fb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary, #a1a1aa);
+  cursor: pointer;
+}
+.jst-fb-btn:hover,
+.jst-fb-btn.is-active {
+  color: var(--text-primary, #fff);
+  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+}
+.jst-fb-status {
+  font-size: 11px;
+  color: var(--text-secondary, #a1a1aa);
+  margin-left: 4px;
+}
+.jst-fb-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 80;
+  width: min(calc(100vw - 32px), 320px);
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hover, rgba(255, 255, 255, 0.16));
+  background: var(--bg-elevated, #252529);
+  color: var(--text-primary, #f4f4f5);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.4);
+}
+.jst-fb-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+}
+.jst-fb-close {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  padding: 2px;
+}
+.jst-fb-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.jst-fb-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.jst-fb-chip {
+  padding: 5px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hover, rgba(255, 255, 255, 0.16));
+  background: transparent;
+  color: var(--text-primary, #e4e4e7);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.jst-fb-chip.is-selected {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+.jst-fb-form textarea {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hover, rgba(255, 255, 255, 0.16));
+  background: var(--bg-main, #18181b);
+  color: var(--text-primary, #f4f4f5);
+  font-size: 12px;
+}
+.jst-fb-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+@media (max-width: 640px) {
+  .jst-settings-shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+  }
+  .jst-settings-nav {
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+    padding: 8px 12px;
+  }
+}
+
+@keyframes jstFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes jstFadeSlideUp {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jst-float-backdrop,
+  .jst-account-popover,
+  .jst-admin-entry-btn,
+  .jst-account-trigger {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+
+/* Batch 13D Revision — Standalone Admin Row, Light-Theme Portal Modal & Simplified Privacy Panel */
+.jst-sidebar-admin-row {
+  padding: 0 8px 8px;
+}
+
+html[data-theme="light"] .jst-admin-entry-btn {
+  border-color: rgba(15, 23, 42, 0.14);
+  background: rgba(15, 23, 42, 0.04);
+  color: #0f172a;
+}
+html[data-theme="light"] .jst-admin-entry-btn:hover {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .jst-account-trigger {
+  color: #0f172a;
+}
+html[data-theme="light"] .jst-account-meta span {
+  color: #475569;
+}
+
+html[data-theme="light"] .jst-account-popover,
+html[data-theme="light"] .jst-float-modal,
+html[data-theme="light"] .jst-fb-popover {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.16);
+}
+html[data-theme="light"] .jst-account-popover-item,
+html[data-theme="light"] .jst-float-btn,
+html[data-theme="light"] .jst-seg-btn,
+html[data-theme="light"] .jst-fb-chip {
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.16);
+}
+html[data-theme="light"] .jst-float-btn.primary,
+html[data-theme="light"] .jst-seg-btn.is-active,
+html[data-theme="light"] .jst-fb-chip.is-selected {
+  color: #ffffff;
+}
+html[data-theme="light"] .jst-float-field input,
+html[data-theme="light"] .jst-float-field select,
+html[data-theme="light"] .jst-float-field textarea,
+html[data-theme="light"] .jst-fb-form textarea {
+  background: #f8fafc;
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.18);
+}
+html[data-theme="light"] .jst-float-field label,
+html[data-theme="light"] .jst-float-hint,
+html[data-theme="light"] .jst-settings-nav button {
+  color: #475569;
+}
+html[data-theme="light"] .jst-settings-nav button.is-active {
+  background: rgba(15, 23, 42, 0.08);
+  color: #0f172a;
+}
+html[data-theme="light"] .jst-float-header,
+html[data-theme="light"] .jst-settings-nav,
+html[data-theme="light"] .jst-account-popover-head {
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+.jst-privacy-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.jst-privacy-status-box,
+.jst-privacy-legacy-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  background: var(--bg-main, rgba(255, 255, 255, 0.03));
+  font-size: 13px;
+  line-height: 1.55;
+}
+html[data-theme="light"] .jst-privacy-status-box,
+html[data-theme="light"] .jst-privacy-legacy-box {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+.jst-privacy-status-box p,
+.jst-privacy-legacy-box p {
+  margin: 6px 0 0;
+  color: var(--text-secondary, #a1a1aa);
+}
+html[data-theme="light"] .jst-privacy-status-box p,
+html[data-theme="light"] .jst-privacy-legacy-box p {
+  color: #475569;
+}
+.jst-privacy-meta {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin: 0;
+}
+.jst-privacy-meta dt {
+  font-size: 11.5px;
+  color: var(--text-secondary, #a1a1aa);
+}
+.jst-privacy-meta dd {
+  margin: 3px 0 0;
+  font-size: 13px;
+  font-weight: 550;
+}
+.jst-privacy-actions a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+}

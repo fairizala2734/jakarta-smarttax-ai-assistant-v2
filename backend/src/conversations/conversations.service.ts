@@ -55,6 +55,7 @@ export class ConversationsService implements OnModuleInit {
         .work('room-memory-summarize', async (jobs) => {
           for (const job of jobs) {
             const data = job.data as {
+              accountId?: string;
               roomId?: string;
               userMessage?: string;
               assistantMessage?: string;
@@ -64,6 +65,7 @@ export class ConversationsService implements OnModuleInit {
               data.roomId,
               data.userMessage || '',
               data.assistantMessage || '',
+              data.accountId,
             );
           }
         });
@@ -281,15 +283,27 @@ export class ConversationsService implements OnModuleInit {
     roomId: string,
     userMessage: string,
     assistantMessage: string,
+    accountId?: string,
   ): Promise<void> {
     // Only persist to room_memories if roomId is a valid UUID
     if (!this.isValidUuid(roomId)) return;
+    const ownerId = (accountId || 'local-developer').trim() || 'local-developer';
 
     const summary = `Tanya: ${userMessage.slice(0, 180)} | Jawab: ${assistantMessage.slice(0, 260)}`;
-    await this.pool.query(
-      `INSERT INTO conversations (id, title) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
-      [roomId, userMessage.slice(0, 80) || 'Percakapan'],
+    const existing = await this.pool.query<{ account_id: string }>(
+      `SELECT account_id FROM conversations WHERE id = $1 LIMIT 1`,
+      [roomId],
     );
+    if (existing.rows[0] && existing.rows[0].account_id !== ownerId) {
+      // Never overwrite another account's conversation or room_memories on roomId collision
+      return;
+    }
+    if (!existing.rows[0]) {
+      await this.pool.query(
+        `INSERT INTO conversations (id, account_id, title) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING`,
+        [roomId, ownerId, userMessage.slice(0, 80) || 'Percakapan'],
+      );
+    }
     await this.pool.query(
       `INSERT INTO room_memories (conversation_id, summary_text, facts_json, updated_at)
        VALUES ($1, $2, $3::jsonb, NOW())
@@ -298,7 +312,7 @@ export class ConversationsService implements OnModuleInit {
          summary_text = EXCLUDED.summary_text,
          facts_json = COALESCE(room_memories.facts_json, '{}'::jsonb) || EXCLUDED.facts_json,
          updated_at = NOW()`,
-      [roomId, summary, JSON.stringify({ updated_at: new Date().toISOString() })],
+      [roomId, summary, JSON.stringify({ updated_at: new Date().toISOString(), account_id: ownerId })],
     );
   }
 }

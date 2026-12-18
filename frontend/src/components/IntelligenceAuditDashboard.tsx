@@ -35,8 +35,10 @@ import MarkdownImport from "@/components/MarkdownImport";
 import KmUploadPanel from "@/components/KmUploadPanel";
 import SourceReviewPanel from "@/components/SourceReviewPanel";
 import ChunkDetailPanel from "@/components/ChunkDetailPanel";
+import { UsersThreeIcon } from "@phosphor-icons/react/dist/csr/UsersThree";
 import KnowledgeNeuralMap from "@/components/KnowledgeNeuralMap";
 import ResponseQualityLab from "@/components/ResponseQualityLab";
+import UserManagement from "@/components/UserManagement";
 import { useAuth } from "@/components/AuthProvider";
 
 import type {
@@ -102,7 +104,7 @@ export default function IntelligenceAuditDashboard({
   const { user: memoryUser } = useAuth();
   const [navOpen, setNavOpen] = useState(false);
   const [surfaceTheme, setSurfaceTheme] = useState<"dark" | "light">("dark");
-  const [page, setPage] = useState<"overview" | "sources" | "evaluation" | "quality_lab" | "history" | "system" | "health" | "logs">("overview");
+  const [page, setPage] = useState<"overview" | "sources" | "evaluation" | "quality_lab" | "users" | "history" | "system" | "health" | "logs">("overview");
   const [chunksOpen, setChunksOpen] = useState(false);
   const firstPageRender = useRef(true);
   useEffect(() => {
@@ -326,8 +328,8 @@ export default function IntelligenceAuditDashboard({
   const timeline = data?.history_timeline || [];
   const busy = isEvaluating || isIngesting || sourceProcessing || !data;
   const missingDomains = TAX_DOMAINS.map(domain => ({ domain, missing: (Object.keys(SOURCE_TYPE_LABELS) as RagSourceType[]).filter(key => !((vs?.domain_matrix?.[domain]?.[key] ?? 0) > 0)) })).filter(item => item.missing.length);
-  const titles = { overview: "Ringkasan", sources: "Dokumen", evaluation: "Data & evaluasi", quality_lab: "Kualitas Respons", history: "Riwayat evaluasi", system: "Pengaturan", health: "Kesehatan sistem", logs: "Log sistem" };
-  const descriptions = { overview: "Pantau layanan, aktivitas, dan kesiapan pengetahuan chatbot.", sources: "Kelola dokumen, tabel, dan kasus yang menjadi rujukan chatbot.", evaluation: "Periksa hasil per soal, perubahan skor, dan sumber yang mendasari jawaban.", quality_lab: "Repositori evaluasi lokal multi-evaluator, narasi pengguna, perbandingan putaran, dan uji regresi terisolasi.", history: "Bandingkan hasil evaluasi setelah sumber data diperbarui.", system: "Konfigurasi model dan pencarian yang digunakan aplikasi.", health: "Koneksi layanan dan penggunaan perangkat server.", logs: "Telusuri aktivitas dan kegagalan tanpa membuka isi percakapan." };
+  const titles = { overview: "Ringkasan", sources: "Dokumen", evaluation: "Data & evaluasi", quality_lab: "Kualitas Respons", users: "Pengguna", history: "Riwayat evaluasi", system: "Pengaturan", health: "Kesehatan sistem", logs: "Log sistem" };
+  const descriptions = { overview: "Pantau layanan, aktivitas, dan kesiapan pengetahuan chatbot.", sources: "Kelola dokumen, tabel, dan kasus yang menjadi rujukan chatbot.", evaluation: "Periksa hasil per soal, perubahan skor, dan sumber yang mendasari jawaban.", quality_lab: "Repositori evaluasi lokal multi-evaluator, narasi pengguna, perbandingan putaran, dan uji regresi terisolasi.", users: "Kelola akun lokal, persetujuan pendaftaran, kode undangan, peran Admin/User, dan pemulihan kata sandi.", history: "Bandingkan hasil evaluasi setelah sumber data diperbarui.", system: "Konfigurasi model dan pencarian yang digunakan aplikasi.", health: "Koneksi layanan dan penggunaan perangkat server.", logs: "Telusuri aktivitas dan kegagalan tanpa membuka isi percakapan." };
   const formatDate = (value?: string) => value ? new Date(value).toLocaleString("id-ID", { timeZone: "Asia/Jakarta", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) + " WIB" : "Belum ada evaluasi";
   const pct = (value?: number | null) => value == null ? "—" : value.toFixed(1);
   function chooseSourceTab(source: StudioSource) { setPdfFile(null); setExcelFile(null); setActiveStudioTab(source); }
@@ -362,7 +364,7 @@ export default function IntelligenceAuditDashboard({
       <div className="jst-brand"><span className="jst-monogram">ST</span><div>Jakarta SmartTax</div></div>
 
       <nav id="jst-dashboard-nav" aria-label="Navigasi dashboard">{([
-        ["overview", "Ringkasan", SquaresFourIcon], ["sources", "Dokumen", FoldersIcon], ["evaluation", "Data & evaluasi", ShieldCheckIcon], ["quality_lab", "Kualitas Respons", BrainIcon], ["health", "Kesehatan sistem", DatabaseIcon], ["logs", "Log sistem", ClockCounterClockwiseIcon], ["system", "Pengaturan", SlidersHorizontalIcon],
+        ["overview", "Ringkasan", SquaresFourIcon], ["sources", "Dokumen", FoldersIcon], ["evaluation", "Data & evaluasi", ShieldCheckIcon], ["quality_lab", "Kualitas Respons", BrainIcon], ["users", "Pengguna", UsersThreeIcon], ["health", "Kesehatan sistem", DatabaseIcon], ["logs", "Log sistem", ClockCounterClockwiseIcon], ["system", "Pengaturan", SlidersHorizontalIcon],
       ] as const).map(([key, label, Icon]) => <button key={key} onClick={() => {setPage(key);setNavOpen(false);}} aria-current={page === key ? "page" : undefined}><Icon size={19} weight={page === key ? "fill" : "regular"} /><span>{label}</span>{key === "sources" && <small>{vs?.total_documents ?? "—"}</small>}</button>)}</nav>
       <div className="jst-sidebar-bottom"><div className="jst-model-status"><i className={hw?.ollama_online ? "is-online" : ""} /><div>{hw?.primary_llm || "Model lokal"}<small>{!data ? "Status belum tersedia" : hw?.ollama_online ? "llama.cpp terhubung" : "llama.cpp tidak terhubung"}</small></div></div>{onBackToChat && <button className="jst-chat-link" onClick={onBackToChat}><ArrowLeftIcon size={16} /> Buka ruang chat <ArrowUpRightIcon size={16} /></button>}</div>
     </aside>
@@ -384,6 +386,7 @@ export default function IntelligenceAuditDashboard({
             workspaceKey="default"
           />
         )}
+        {page === "users" && <UserManagement />}
         {page === "health" && <OperationsPanel view="health"/>}
         {page === "logs" && <OperationsPanel view="logs"/>}
 
