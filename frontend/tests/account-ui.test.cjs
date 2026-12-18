@@ -140,6 +140,9 @@ function createComponentHarness() {
     useEffect(fn) {
       effects.push(fn);
     },
+    useLayoutEffect(fn) {
+      effects.push(fn);
+    },
     useCallback(fn) {
       return fn;
     },
@@ -353,6 +356,19 @@ test('AC09 / AC05: TermsPrivacyPage handles Daftar -> Ketentuan -> Kembali, dire
   assert.ok(tpHtml.includes('Bagaimana saya menghubungi pengelola?'));
   const submitBtn = findElements(tpEl, (el) => el.type === 'button' && el.props.type === 'submit')[0];
   assert.equal(submitBtn.props.disabled, true, 'Submit must be disabled before checkbox is checked');
+
+  // Attempting form submit while unchecked must NOT invoke onConfirmAccept
+  const tpFormUnchecked = findElements(tpEl, (el) => el.type === 'form')[0];
+  await tpFormUnchecked.props.onSubmit({ preventDefault() {} });
+  assert.equal(apiCalls.length, 0, 'Submitting TermsPrivacy while unchecked must NOT send POST');
+
+  // Checking the explicit consent checkbox enables submit button
+  const tpCheckbox = findElements(tpEl, (el) => el.type === 'input' && el.props.type === 'checkbox')[0];
+  assert.ok(tpCheckbox, 'Expected explicit consent checkbox');
+  tpCheckbox.props.onChange({ target: { checked: true } });
+  const tpElChecked = tpHarness.render(TermsPrivacy, pageEl.props);
+  const submitBtnChecked = findElements(tpElChecked, (el) => el.type === 'button' && el.props.type === 'submit')[0];
+  assert.equal(submitBtnChecked.props.disabled, false, 'Submit must be enabled after checkbox is checked');
 
   // 2. Clicking Kembali returns to /register WITHOUT clearing draft or sending POST
   pageEl.props.onBack();
@@ -695,4 +711,275 @@ test('AC04 / AC06: FeedbackPopover renders honest local-only notice and page.tsx
   assert.ok(!pageSrc.includes('Tandai untuk Evaluasi'));
   assert.ok(!pageSrc.includes('Rekam pengujian berikutnya'));
   assert.ok(!pageSrc.includes('EvaluationDialog'));
+});
+
+// ---------------------------------------------------------------------------
+// 6. Cleanup AC1 / AC3 — History load-error recovery button & Quality Lab empty-state hint
+// ---------------------------------------------------------------------------
+test('Cleanup AC1: history load-error recovery screen renders active auth-primary-btn (zero auth-google-button) and invokes reload on click', () => {
+  let reloaded = false;
+  const prevWin = global.window;
+  global.window = {
+    location: { reload: () => { reloaded = true; }, pathname: '/', search: '' },
+    innerWidth: 1280,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    localStorage: createMemoryStorage(),
+  };
+
+  try {
+    const harness = createComponentHarness();
+    const { default: HomePage } = loadFrontendModule('app/page.tsx', {
+      react: harness.reactMock,
+      '@tanstack/react-virtual': {
+        useVirtualizer: () => ({
+          getVirtualItems: () => [],
+          getTotalSize: () => 0,
+          measureElement: () => {},
+          scrollToIndex: () => {},
+        }),
+        defaultRangeExtractor: (r) => r,
+      },
+      '@/components/AuthProvider': {
+        useAuth: () => ({
+          user: { id: 'u1', username: 'u1', email: 'u1@example.local', name: 'User Satu', role: 'user' },
+          preferences: { theme: 'dark', font_size: 'normal', privacy_contribution: 'none', privacy_version: '1.1' },
+          effectiveTheme: 'dark',
+          toggleTheme: () => {},
+          logout: async () => {},
+        }),
+        AccountMenu: () => null,
+      },
+      '@/components/PanelResizeHandle': {
+        __esModule: true,
+        default: () => null,
+        usePanelSize: () => [260, () => {}],
+      },
+      '@/lib/useServerHistory': {
+        useServerHistory: () => ({
+          sessions: [{ id: 's1', title: 'Chat baru', theme: 'PBB-P2', updatedAt: 1, messages: [], messagesLoaded: true }],
+          setSessions: () => {},
+          activeSessionId: 's1',
+          setActiveSessionId: () => {},
+          hydrated: false,
+          loadError: true,
+          syncError: false,
+          retrySync: () => {},
+          syncStatus: 'error',
+        }),
+      },
+      '@/lib/api': {
+        apiFetch: async () => ({ ok: true, json: async () => ({}) }),
+        ApiRequestLimitError: class extends Error {},
+        getChatWaitMs: () => 0,
+      },
+    });
+
+    const tree = harness.render(HomePage);
+    const html = renderToStaticMarkup(tree);
+    assert.ok(html.includes('Riwayat belum dapat dimuat'), 'Must render history load error heading');
+    assert.ok(!html.includes('auth-google-button'), 'Must NOT contain legacy auth-google-button class');
+    assert.ok(html.includes('auth-primary-btn'), 'Recovery button must use active auth-primary-btn class');
+
+    const reloadBtn = findElements(tree, (el) => el.type === 'button' && el.props.className === 'auth-primary-btn')[0];
+    assert.ok(reloadBtn, 'Expected active Muat ulang button');
+    assert.equal(reloadBtn.props.type, 'button');
+    reloadBtn.props.onClick();
+    assert.equal(reloaded, true, 'Clicking Muat ulang must invoke window.location.reload()');
+  } finally {
+    global.window = prevWin;
+  }
+});
+
+test('Cleanup AC3: ResponseQualityLab empty state guides Admin to Uji Jalur Chat Aktual and Simpan ke Quality Lab without legacy chat button hint', async () => {
+  const harness = createComponentHarness();
+  const repoMod = loadFrontendModule('lib/qualityRepository.ts');
+  const backing = repoMod.createSharedMemoryBacking();
+  const memAdapter = repoMod.createMemoryQualityStorageAdapter(backing);
+
+  const { default: ResponseQualityLab } = loadFrontendModule('components/ResponseQualityLab.tsx', {
+    react: harness.reactMock,
+    '../lib/qualityRepository': {
+      ...repoMod,
+      createIndexedDbQualityStorageAdapter: () => memAdapter,
+    },
+    './EvaluationExchange': { __esModule: true, default: () => null },
+    './AdminTestPanel': { __esModule: true, default: () => null },
+  });
+
+  harness.render(ResponseQualityLab, { userKey: 'admin-1', workspaceKey: 'default' });
+  harness.flushEffects();
+  await new Promise((resolve) => setImmediate(resolve));
+  const tree = harness.render(ResponseQualityLab, { userKey: 'admin-1', workspaceKey: 'default' });
+  const html = renderToStaticMarkup(tree);
+  assert.ok(html.includes('Uji Jalur Chat Aktual'), 'Empty state must reference Uji Jalur Chat Aktual');
+  assert.ok(html.includes('Simpan ke Quality Lab'), 'Empty state must reference Simpan ke Quality Lab');
+  assert.ok(!html.includes('Tandai untuk Evaluasi'), 'Empty state must NOT reference removed Tandai untuk Evaluasi chat button');
+});
+
+test('Cleanup AC2 / AC3: pruned CSS selectors have zero literal or dynamic references in frontend/src and active components retain all required styles', () => {
+  function collectSourceFiles(dir, out = []) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) collectSourceFiles(full, out);
+      else if (/\.(ts|tsx|js|jsx)$/.test(entry.name)) out.push(full);
+    }
+    return out;
+  }
+
+  const sourceFiles = collectSourceFiles(SRC_ROOT);
+  const allSrc = sourceFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+
+  // 1. Entire removed families must have zero literal OR dynamic prefix matches (e.g. `audit-${...}`, `neural-${...}`)
+  for (const familyRegex of [
+    /\baudit-[a-z0-9_-]*/gi,
+    /\bneural-[a-z0-9_-]*/gi,
+    /\bjst-capture-[a-z0-9_-]*/gi,
+    /\bjst-score-[a-z0-9_-]*/gi,
+    /\bjst-coverage-[a-z0-9_-]*/gi,
+    /\bjst-summary-strip\b/g,
+    /\bjst-text-summary[a-z0-9_-]*/gi,
+  ]) {
+    const matches = allSrc.match(familyRegex) || [];
+    assert.deepEqual(
+      matches,
+      [],
+      `Removed CSS family ${familyRegex} must have zero literal or dynamic references in frontend/src`,
+    );
+  }
+
+  // 2. Every individual pruned selector in globals.css & dashboard.css must have zero references in frontend/src
+  const removedSelectors = [
+    'auth-google-button',
+    'audit-shell',
+    'audit-container',
+    'audit-telemetry-bar',
+    'audit-bento-grid',
+    'audit-card',
+    'audit-primary-btn',
+    'audit-secondary-btn',
+    'audit-badge',
+    'audit-badge-pass',
+    'audit-badge-partial',
+    'audit-badge-fail',
+    'audit-source-pill',
+    'audit-studio-grid',
+    'audit-input',
+    'audit-select',
+    'audit-textarea',
+    'audit-table-wrap',
+    'audit-table',
+    'audit-diff-grid',
+    'audit-guide-summary',
+    'audit-neural-map',
+    'font-mono-tabular',
+    'chat-references',
+    'chat-reference-title',
+    'model-selector-btn',
+    'model-dropdown',
+    'delete-btn',
+    'rename-session-btn',
+    'jst-history-search',
+    'jst-history-filters',
+    'jst-context-summary',
+    'jst-context-help',
+    'jst-command-symbol',
+    'jst-thinking-orb',
+    'jst-response-elapsed',
+    'jst-capture-armed',
+    'jst-capture-dot',
+    'jst-summary-strip',
+    'jst-last-eval',
+    'jst-knowledge-grid',
+    'jst-score-panel',
+    'jst-section-kicker',
+    'jst-main-score',
+    'jst-score-caption',
+    'jst-score-rule',
+    'jst-threshold',
+    'jst-metric-ledger',
+    'jst-bottom-grid',
+    'jst-coverage-table',
+    'jst-empty-cell',
+    'jst-coverage-dots',
+    'jst-table-note',
+    'jst-attention-list',
+    'jst-list-index',
+    'jst-training-note',
+    'jst-training-dot',
+    'jst-demo-tools',
+    'jst-danger-button',
+    'jst-dialog',
+    'jst-neural-selection',
+    'jst-text-summary',
+    'jst-text-summary-top',
+    'jst-review-panel',
+    'jst-review-check',
+    'jst-case-form',
+  ];
+  for (const cls of removedSelectors) {
+    assert.ok(!allSrc.includes(cls), `Removed CSS class "${cls}" must have zero references in frontend/src`);
+  }
+
+  // 3. Extract dynamic class template prefixes (`prefix-${...}`) across frontend/src and ensure none target removed classes
+  const dynamicPrefixes = [...allSrc.matchAll(/([a-z][a-z0-9_-]*-)\$\{/gi)].map((m) => m[1].toLowerCase());
+  const forbiddenDynamicPrefixes = [
+    'audit-',
+    'neural-',
+    'chat-reference',
+    'jst-capture-',
+    'jst-score-',
+    'jst-coverage-',
+    'jst-summary-',
+    'jst-attention-',
+    'jst-review-panel',
+    'jst-case-',
+    'model-',
+    'rename-session',
+  ];
+  for (const prefix of dynamicPrefixes) {
+    for (const forbidden of forbiddenDynamicPrefixes) {
+      assert.ok(
+        !prefix.startsWith(forbidden),
+        `Dynamic class prefix "${prefix}" must not overlap removed family "${forbidden}"`,
+      );
+    }
+  }
+
+  // 4. Verify every static class used by active components (AdminTestPanel, KmUploadPanel, SourceReviewPanel,
+  //    RoomActions, RenameChatDialog, SourcePanel, IntelligenceAuditDashboard) still exists in active stylesheets
+  const globalsCss = fs.readFileSync(path.join(SRC_ROOT, 'app/globals.css'), 'utf8');
+  const dashboardCss = fs.readFileSync(path.join(SRC_ROOT, 'app/dashboard.css'), 'utf8');
+  const authCss = fs.readFileSync(path.join(SRC_ROOT, 'app/auth.css'), 'utf8');
+  const allCss = `${globalsCss}\n${dashboardCss}\n${authCss}`;
+
+  const activeComponents = [
+    'components/AdminTestPanel.tsx',
+    'components/KmUploadPanel.tsx',
+    'components/SourceReviewPanel.tsx',
+    'components/RoomActions.tsx',
+    'components/RenameChatDialog.tsx',
+    'components/SourcePanel.tsx',
+  ];
+  for (const rel of activeComponents) {
+    const src = fs.readFileSync(path.join(SRC_ROOT, rel), 'utf8');
+    for (const match of src.matchAll(/className="([^"]+)"/g)) {
+      for (const token of match[1].split(/\s+/).filter(Boolean)) {
+        if (/^(jst-|q-|chat-reference-|rename-chat-|icon-btn$)/.test(token)) {
+          assert.ok(
+            allCss.includes(`.${token}`),
+            `Active class ".${token}" used in ${rel} must remain defined in stylesheets`,
+          );
+        }
+      }
+    }
+  }
+
+  // 5. Verify dynamic/KaTeX classes remain preserved
+  for (const cls of ['.edge-left', '.edge-right', '.edge-top', '.katex-display']) {
+    assert.ok(globalsCss.includes(cls), `Dynamic/KaTeX globals.css selector "${cls}" must be preserved`);
+  }
+  for (const cls of ['.is-pass-with-notes', '.is-unverified']) {
+    assert.ok(dashboardCss.includes(cls), `Dynamic dashboard.css selector "${cls}" must be preserved`);
+  }
 });

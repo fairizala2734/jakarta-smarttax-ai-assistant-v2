@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  classifyDocumentSizeTier,
   computeDynamicMaxTokens,
   normalizeChapterIdentifier,
 } from '../src/retrieval/document-adaptive-plan.util';
@@ -36,18 +35,6 @@ function makeSearchHit(idx: number, pasal: number): SearchHit {
 }
 
 describe('Reusable Document Foundation Utilities', () => {
-  it('classifies document size across 3 dimensions (including pageless Excel/CSV)', () => {
-    expect(
-      classifyDocumentSizeTier({ totalChunks: 6, totalChars: 7500, pageMin: 1, pageMax: 4 }).tier,
-    ).toBe('short');
-    expect(
-      classifyDocumentSizeTier({ totalChunks: 10, totalChars: 42_000, pageMin: 1, pageMax: 4 }).tier,
-    ).toBe('long');
-    expect(
-      classifyDocumentSizeTier({ totalChunks: 18, totalChars: 24_000, pageMin: null, pageMax: null }).tier,
-    ).toBe('medium');
-  });
-
   it('normalizes Arabic and Roman chapter strings', () => {
     expect(normalizeChapterIdentifier('bab 3')).toBe('BAB III');
     expect(normalizeChapterIdentifier('BAB iii - Objek Pajak')).toBe('BAB III');

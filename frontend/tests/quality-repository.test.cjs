@@ -62,9 +62,10 @@ test('12B / AC02: backup export, restore preview, and transactional restore work
 
   const applied = await repo2.applyRestore(JSON.stringify(backup), { mode: 'merge_safe' });
   assert.equal(applied.applied, true);
+  const restoredSnap = await repo2.syncVersion();
   assert.equal((await repo2.listRuns()).length, 2);
-  assert.equal((await repo2.listAssessments()).length, 6);
-  assert.equal((await repo2.listFeedbacks()).length, 2);
+  assert.equal(restoredSnap.assessments.length, 6);
+  assert.equal(restoredSnap.feedbacks.length, 2);
 });
 
 test('12B / AC02: rejects duplicate ID with different content and prevents silent two-tab overwrite', async () => {
@@ -238,7 +239,7 @@ test('12B / AC02: merge_safe restore rejects conflicting IDs and atomic save lea
   );
   assert.equal((await repo.listCases()).length, 0);
   assert.equal((await repo.listRuns()).length, 0);
-  assert.equal((await repo.listFeedbacks()).length, 0);
+  assert.equal((await repo.syncVersion()).feedbacks.length, 0);
 
   // Successful atomic save commits all 3 entities together
   await repo.saveMarkedEvaluationAtomic({
@@ -248,7 +249,7 @@ test('12B / AC02: merge_safe restore rejects conflicting IDs and atomic save lea
   });
   assert.equal((await repo.listCases()).length, 1);
   assert.equal((await repo.listRuns()).length, 1);
-  assert.equal((await repo.listFeedbacks()).length, 1);
+  assert.equal((await repo.syncVersion()).feedbacks.length, 1);
 
   // merge_safe conflict when incoming bundle has same case ID with modified title
   const conflictingBundle = {

@@ -3,9 +3,6 @@ import {
   ClaimFinding,
   DimensionScoreEntry,
   EvaluatorAssessment,
-  FindingSeverity,
-  QUALITY_RUBRIC_VERSION,
-  QUALITY_SCHEMA_VERSION,
   RubricDimensionKey,
   RubricDimensionSpec,
   RunMetadata,
@@ -478,12 +475,4 @@ export function createStableQualityId(prefix: string, now = Date.now(), randomHe
       ? globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)
       : Math.random().toString(16).slice(2, 14).padEnd(12, '0'));
   return `${prefix}_${now.toString(36)}_${rand}`;
-}
-
-export function getRubricMetadata() {
-  return {
-    schema_version: QUALITY_SCHEMA_VERSION,
-    rubric_version: QUALITY_RUBRIC_VERSION,
-    dimension_count: QUALITY_RUBRIC_V1.length,
-  };
 }

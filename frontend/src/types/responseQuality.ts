@@ -8,9 +8,6 @@
 export const QUALITY_SCHEMA_VERSION = '1.0.0' as const;
 export const QUALITY_RUBRIC_VERSION = '1.0.0' as const;
 
-export type QualitySchemaVersion = typeof QUALITY_SCHEMA_VERSION;
-export type QualityRubricVersion = typeof QUALITY_RUBRIC_VERSION;
-
 export type TaskType =
   | 'factual_lookup'
   | 'cross_chapter_summary'

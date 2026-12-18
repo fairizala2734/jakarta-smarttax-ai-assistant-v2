@@ -6,31 +6,6 @@ const { loadFrontendTs } = require('./quality-fixtures.cjs');
 
 const capture = loadFrontendTs('lib/qualityCapture.ts');
 
-test('12B / AC03: one-shot capture arms, binds to matching room, deduplicates clicks, and auto-disarms', () => {
-  let state = capture.createCaptureArmState();
-  state = capture.armNextCapture(state, { roomId: 'room_A', caseId: 'case_1' });
-  assert.equal(state.armed, true);
-
-  // Room switch cancels capture instead of misbinding
-  const wrongRoom = capture.consumeArmedCapture(state, { roomId: 'room_B', turnKey: 'turn_1' });
-  assert.equal(wrongRoom.should_capture, false);
-  assert.equal(wrongRoom.reason, 'room_mismatch');
-  assert.equal(wrongRoom.next_state.armed, false);
-
-  // Re-arm on room_A and consume once
-  state = capture.armNextCapture(wrongRoom.next_state, { roomId: 'room_A', caseId: 'case_1' });
-  const first = capture.consumeArmedCapture(state, { roomId: 'room_A', turnKey: 'turn_1' });
-  assert.equal(first.should_capture, true);
-  assert.equal(first.bound_case_id, 'case_1');
-  assert.equal(first.next_state.armed, false);
-
-  // Double-click on same turnKey after re-arming is deduplicated
-  const rearmed = capture.armNextCapture(first.next_state, { roomId: 'room_A', caseId: 'case_1' });
-  const dup = capture.consumeArmedCapture(rearmed, { roomId: 'room_A', turnKey: 'turn_1' });
-  assert.equal(dup.should_capture, false);
-  assert.equal(dup.reason, 'duplicate_turn');
-});
-
 test('12B / AC03: post-hoc marking of normal chat sets missing_trace notice and prompts when question is missing', () => {
   const missingQ = capture.buildRunFromMarkedTurn({
     caseId: 'case_1',

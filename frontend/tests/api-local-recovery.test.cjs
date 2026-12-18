@@ -24,7 +24,7 @@ test('local restart recovery retries once with refreshed CSRF and same account',
   assert.equal(calls[2].headers.get('X-CSRF-Token'),'new-test-token');
   assert.equal(calls[2].headers.get('X-JST-Account-ID'),'local');
 });
-test('different accounts and Google sessions are not automatically retried',async()=>{
+test('different accounts and non-local sessions are not automatically retried',async()=>{
   for(const user of [{id:'other',local:true},{id:'local',local:false}]){
     const {api,calls}=setup({user,csrf_token:'new-test-token'});
     const response=await api.apiFetch('/api/history',{method:'PATCH',headers:{'X-JST-Account-ID':'local'},body:'{}'});

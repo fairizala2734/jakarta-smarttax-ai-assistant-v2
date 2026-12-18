@@ -39,16 +39,6 @@ export function saveVisitorTheme(
   }
 }
 
-export function clearVisitorTheme(storage?: Pick<Storage, 'removeItem'>): void {
-  const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
-  if (!store) return;
-  try {
-    store.removeItem(VISITOR_THEME_KEY);
-  } catch {
-    // Ignore storage unavailability
-  }
-}
-
 /**
  * Applies the unified JST theme and font size across document root and chat surfaces
  * so pre-login pages, chat, sidebar, popovers, and portaled modals always stay in sync.

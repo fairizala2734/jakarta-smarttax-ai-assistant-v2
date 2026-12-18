@@ -125,11 +125,3 @@ export interface DashboardTelemetryState {
   evaluation_readiness: { ready: boolean; source_chunks: number; golden_items: number; reason: string };
   history_timeline: HistoryTimelinePoint[];
 }
-
-export interface LearnReasoningInput {
-  pertanyaan_kasus: string;
-  alur_penalaran: string;
-  jawaban_final: string;
-  topik_pajak: TaxDomainCode;
-  kontributor: string;
-}

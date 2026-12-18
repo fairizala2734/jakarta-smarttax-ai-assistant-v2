@@ -158,21 +158,6 @@ export function validateRegisterStep1(input: {
   return errors;
 }
 
-export function validateRegisterForm(input: {
-  name: string;
-  username: string;
-  email: string;
-  password: string;
-  passwordConfirm: string;
-  termsAccepted: boolean;
-}): Record<string, string> {
-  const errors = validateRegisterStep1(input);
-  if (!input.termsAccepted) {
-    errors.termsAccepted = 'Anda wajib menyetujui Ketentuan Penggunaan & Kebijakan Privasi.';
-  }
-  return errors;
-}
-
 function localFeedbackKey(userId: string): string {
   return `jst_local_feedback_v1_${userId || 'local-developer'}`;
 }

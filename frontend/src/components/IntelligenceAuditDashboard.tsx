@@ -17,7 +17,6 @@ import { PlayIcon } from "@phosphor-icons/react/dist/csr/Play";
 import { ShieldCheckIcon } from "@phosphor-icons/react/dist/csr/ShieldCheck";
 import { SlidersHorizontalIcon } from "@phosphor-icons/react/dist/csr/SlidersHorizontal";
 import { SunIcon } from "@phosphor-icons/react/dist/csr/Sun";
-import { UploadSimpleIcon } from "@phosphor-icons/react/dist/csr/UploadSimple";
 import { WarningIcon } from "@phosphor-icons/react/dist/csr/Warning";
 import { XCircleIcon } from "@phosphor-icons/react/dist/csr/XCircle";
 
@@ -36,7 +35,6 @@ import KmUploadPanel from "@/components/KmUploadPanel";
 import SourceReviewPanel from "@/components/SourceReviewPanel";
 import ChunkDetailPanel from "@/components/ChunkDetailPanel";
 import { UsersThreeIcon } from "@phosphor-icons/react/dist/csr/UsersThree";
-import KnowledgeNeuralMap from "@/components/KnowledgeNeuralMap";
 import ResponseQualityLab from "@/components/ResponseQualityLab";
 import UserManagement from "@/components/UserManagement";
 import { useAuth } from "@/components/AuthProvider";
@@ -327,35 +325,11 @@ export default function IntelligenceAuditDashboard({
   const snap = data?.latest_snapshot;
   const timeline = data?.history_timeline || [];
   const busy = isEvaluating || isIngesting || sourceProcessing || !data;
-  const missingDomains = TAX_DOMAINS.map(domain => ({ domain, missing: (Object.keys(SOURCE_TYPE_LABELS) as RagSourceType[]).filter(key => !((vs?.domain_matrix?.[domain]?.[key] ?? 0) > 0)) })).filter(item => item.missing.length);
   const titles = { overview: "Ringkasan", sources: "Dokumen", evaluation: "Data & evaluasi", quality_lab: "Kualitas Respons", users: "Pengguna", history: "Riwayat evaluasi", system: "Pengaturan", health: "Kesehatan sistem", logs: "Log sistem" };
   const descriptions = { overview: "Pantau layanan, aktivitas, dan kesiapan pengetahuan chatbot.", sources: "Kelola dokumen, tabel, dan kasus yang menjadi rujukan chatbot.", evaluation: "Periksa hasil per soal, perubahan skor, dan sumber yang mendasari jawaban.", quality_lab: "Repositori evaluasi lokal multi-evaluator, narasi pengguna, perbandingan putaran, dan uji regresi terisolasi.", users: "Kelola akun lokal, persetujuan pendaftaran, kode undangan, peran Admin/User, dan pemulihan kata sandi.", history: "Bandingkan hasil evaluasi setelah sumber data diperbarui.", system: "Konfigurasi model dan pencarian yang digunakan aplikasi.", health: "Koneksi layanan dan penggunaan perangkat server.", logs: "Telusuri aktivitas dan kegagalan tanpa membuka isi percakapan." };
   const formatDate = (value?: string) => value ? new Date(value).toLocaleString("id-ID", { timeZone: "Asia/Jakarta", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) + " WIB" : "Belum ada evaluasi";
-  const pct = (value?: number | null) => value == null ? "—" : value.toFixed(1);
   function chooseSourceTab(source: StudioSource) { setPdfFile(null); setExcelFile(null); setActiveStudioTab(source); }
   function openSource(domain?: TaxDomainCode) { if (domain) { setPdfDomain(domain); setExcelDomain(domain); } chooseSourceTab("pdf_regulasi"); setPage("sources"); }
-
-  const coverageTable = <div className="jst-table-scroll"><table className="jst-table jst-coverage-table"><caption className="jst-sr-only">Ketersediaan sumber per kategori pajak</caption><thead><tr><th>Pajak</th><th>Dokumen</th><th>Tabel</th><th>Kasus</th><th>Cakupan</th></tr></thead><tbody>{TAX_DOMAINS.map(domain => {
-    const row = vs?.domain_matrix?.[domain];
-    const filled = (Object.keys(SOURCE_TYPE_LABELS) as RagSourceType[]).filter(key => (row?.[key] ?? 0) > 0).length;
-    return <tr key={domain}><th scope="row">{domain}</th>{(["pdf_regulasi", "excel_data", "user_reasoning"] as RagSourceType[]).map(key => <td key={key} className={row?.[key] ? "" : "jst-empty-cell"}>{row?.[key] ?? (data ? 0 : "—")}</td>)}<td><span className="jst-coverage-dots" aria-label={`${filled} dari 3 jenis sumber tersedia`}>{[0, 1, 2].map(i => <i key={i} className={i < filled ? "is-filled" : ""} />)}</span></td></tr>;
-  })}</tbody></table></div>;
-
-  const scorePanel = <aside className="jst-score-panel" aria-label="Hasil evaluasi terakhir">
-    <div className="jst-section-kicker">EVALUASI TERAKHIR <span>01</span></div>
-    <div className="jst-main-score">{pct(snap?.smarttax_iq_percentage)}<span>/100</span></div>
-    <div className="jst-score-caption"><strong>Skor evaluasi RAG</strong>{snap && <DeltaPill delta={snap.delta_change} />}</div>
-    <p className="jst-note">{snap ? "Skor ini mengukur kecocokan teks dengan sumber. Belum menilai jawaban langsung dari model." : "Belum ada evaluasi. Skor akan tersedia setelah sumber dan dataset uji resmi siap."}</p>
-    <div className="jst-score-rule"><span style={{ width: `${Math.min(100, Math.max(0, snap?.smarttax_iq_percentage ?? 0))}%` }} /><i /></div>
-    <div className="jst-threshold">Ambang internal <strong>75 / 100</strong></div>
-    <dl className="jst-metric-ledger">
-      <div><dt>Rubrik soal <small>40%</small></dt><dd>{pct(snap?.golden_eval_accuracy)}<small>%</small></dd></div>
-      <div><dt>Kemiripan sumber <small>25%</small></dt><dd>{pct(snap?.faithfulness_score)}<small>%</small></dd></div>
-      <div><dt>Kemiripan pencarian <small>20%</small></dt><dd>{pct(snap?.retrieval_precision)}<small>%</small></dd></div>
-      <div><dt>Kelengkapan sumber <small>15%</small></dt><dd>{pct(snap?.domain_coverage)}<small>%</small></dd></div>
-    </dl>
-    <button className="jst-text-button" onClick={() => setPage("evaluation")}>Lihat hasil per soal <ArrowUpRightIcon size={16} /></button>
-  </aside>;
 
   return <div className="jst-workspace" data-jst-theme={surfaceTheme}>
     {chunksOpen && <ChunkDetailPanel onClose={() => setChunksOpen(false)} />}

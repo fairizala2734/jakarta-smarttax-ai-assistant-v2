@@ -133,10 +133,6 @@ export function normalizeEmail(raw: string): string {
   return String(raw || '').trim().toLowerCase();
 }
 
-export function normalizeUsername(raw: string): string {
-  return String(raw || '').trim().toLowerCase();
-}
-
 export function validateUsername(raw: string): { ok: true; value: string; normalized: string } | { ok: false; message: string } {
   const value = String(raw || '').trim();
   if (!value) return { ok: false, message: 'Username wajib diisi.' };

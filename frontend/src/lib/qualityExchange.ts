@@ -16,7 +16,6 @@ import {
   createStableQualityId,
   createUnknownRunMetadata,
   getApplicableDimensions,
-  QUALITY_RUBRIC_V1,
   RUBRIC_DIMENSION_MAP,
   validateDimensionScore,
 } from './qualityRubric';

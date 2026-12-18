@@ -1,15 +1,7 @@
-export type DocumentSizeTier = 'short' | 'medium' | 'long';
 export type DocumentCoverageScope =
   | 'full_document'
   | 'theme_filtered'
   | 'partial_corpus_extract';
-
-export interface DocumentSizeClassification {
-  tier: DocumentSizeTier;
-  totalChunks: number;
-  totalChars: number;
-  pageSpan: number | null;
-}
 
 const ROMAN_PAIRS: ReadonlyArray<readonly [number, string]> = [
   [30, 'XXX'],
@@ -66,45 +58,6 @@ export function normalizeChapterIdentifier(input: string | null | undefined): st
   }
   const num = ROMAN_TO_ARABIC.get(token);
   return num ? `BAB ${ARABIC_TO_ROMAN.get(num)}` : `BAB ${token}`;
-}
-
-/**
- * Classifies document size using 3 dimensions (totalChars, pageSpan, totalChunks)
- * so classification remains consistent across profiles and pageless formats (Excel/CSV).
- */
-export function classifyDocumentSizeTier(meta: {
-  totalChunks: number;
-  totalChars: number;
-  pageMin: number | null;
-  pageMax: number | null;
-}): DocumentSizeClassification {
-  const totalChunks = Math.max(0, Math.floor(meta.totalChunks || 0));
-  const totalChars = Math.max(0, Math.floor(meta.totalChars || 0));
-  const hasValidPages =
-    typeof meta.pageMin === 'number' &&
-    typeof meta.pageMax === 'number' &&
-    meta.pageMin > 0 &&
-    meta.pageMax >= meta.pageMin;
-  const pageSpan = hasValidPages ? meta.pageMax! - meta.pageMin! + 1 : null;
-
-  let tier: DocumentSizeTier;
-  if (
-    totalChars <= 12_000 &&
-    (pageSpan === null || pageSpan <= 5) &&
-    totalChunks <= 12
-  ) {
-    tier = 'short';
-  } else if (
-    totalChars > 38_000 ||
-    (pageSpan !== null && pageSpan > 15) ||
-    totalChunks > 30
-  ) {
-    tier = 'long';
-  } else {
-    tier = 'medium';
-  }
-
-  return { tier, totalChunks, totalChars, pageSpan };
 }
 
 /**

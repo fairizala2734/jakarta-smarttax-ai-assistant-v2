@@ -387,14 +387,6 @@ export class StructuredContextService {
 
   constructor(@Inject(PG_POOL) private readonly pool: Pool) {}
 
-  invalidateCache(domain?: string) {
-    if (domain) {
-      this.cache.delete(domain);
-    } else {
-      this.cache.clear();
-    }
-  }
-
   private async loadDomainArtifacts(domain: string): Promise<DomainCacheEntry> {
     const now = Date.now();
     const cached = this.cache.get(domain);

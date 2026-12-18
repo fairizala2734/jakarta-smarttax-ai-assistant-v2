@@ -506,7 +506,6 @@ export default function TaxAssistantView() {
   const activeViewRef = useRef({id: activeSessionId, history: historyView || homeView});
   activeViewRef.current = {id: activeSessionId, history: historyView || homeView};
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const streamQueueRef = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
     if(!hydrated)return;
     const sync=()=>{
@@ -607,7 +606,6 @@ export default function TaxAssistantView() {
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
   const themeDropdownRef = useRef<HTMLDivElement | null>(null);
   const toastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const lastNewChatAtRef = useRef<number>(0);
 
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) || sessions[0];
@@ -965,9 +963,8 @@ export default function TaxAssistantView() {
       }
     }
 
-    // Per-session controller and single-flight queue.
+    // Per-session controller for up to 2 parallel rooms.
     sessionsRef.current = sessionsRef.current.map((s) => s.id === targetSessionId ? { ...s, theme: effectiveTheme, title: resolveChatTitle(s, [...s.messages.filter(m => m.role === "user").map(m => m.content), query]), updatedAt: Date.now(), messages: [...s.messages, userMsg, placeholderAssistant] } : s);
-    const previousTurn = streamQueueRef.current.catch(() => {});
     let completed = false;
     const controller = new AbortController();
     abortControllersRef.current.set(targetSessionId, controller);
@@ -1244,12 +1241,7 @@ export default function TaxAssistantView() {
       });
     }
     };
-    const turnPromise = runTurn();
-    streamQueueRef.current = turnPromise.catch(() => {});
-    await turnPromise;
-    {
-      // no-op
-    }
+    await runTurn();
   }
 
   function submitEditedMessage(msgIndex: number) {
@@ -1337,7 +1329,7 @@ export default function TaxAssistantView() {
 
   if (!hydrated) return <main className="auth-screen"><section className={loadError ? "auth-card" : "jst-loading-shell"}>
     {loadError ? <h1>Riwayat belum dapat dimuat</h1> : <span className="jst-page-loader" role="status" aria-label="Memuat percakapan"/>}
-    {loadError && <><p>Periksa koneksi lalu muat ulang. Riwayat di server tidak akan ditimpa.</p><button className="auth-google-button" onClick={() => window.location.reload()}>Muat ulang</button></>}
+    {loadError && <><p>Periksa koneksi lalu muat ulang. Riwayat di server tidak akan ditimpa.</p><button type="button" className="auth-primary-btn" onClick={() => window.location.reload()}>Muat ulang</button></>}
   </section></main>;
 
 

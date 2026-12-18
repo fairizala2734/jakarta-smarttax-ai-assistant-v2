@@ -97,3 +97,29 @@ test('completed rooms save while another streams; partial assistant text never p
   rooms[1].messages[1].isStreaming=false;
   assert.equal(historyTransport(rooms,'b').sessions[1].messages.length,2);
 });
+
+test('Cleanup AC4: parallel 2-room abort and retry release only the target room while page.tsx preserves await runTurn() rejection semantics', () => {
+  const rooms = [
+    {id: 'room-1', messagesLoaded: true, messages: [{role: 'user', content: 'Q1'}, {role: 'assistant', content: 'Partial', isStreaming: true}]},
+    {id: 'room-2', messagesLoaded: true, messages: [{role: 'user', content: 'Q2'}, {role: 'assistant', content: 'Streaming', isStreaming: true}]},
+    {id: 'room-3', messagesLoaded: true, messages: []},
+  ];
+  assert.equal(countGeneratingSessions(rooms), 2);
+  assert.equal(canStartSessionGeneration(rooms, 'room-1', 2).allowed, false);
+  assert.equal(canStartSessionGeneration(rooms, 'room-3', 2).reason, 'queue_full');
+
+  // Aborting room-1 frees room-1 for retry while room-2 continues streaming undisturbed
+  rooms[0].messages[1] = {role: 'assistant', content: 'Respons dihentikan oleh pengguna.', isStreaming: false, failed: true};
+  assert.equal(isSessionGenerating(rooms[0]), false);
+  assert.equal(isSessionGenerating(rooms[1]), true);
+  assert.deepEqual(plain(canStartSessionGeneration(rooms, 'room-1', 2)), {allowed: true, queued: true});
+  assert.equal(canStartSessionGeneration(rooms, 'room-2', 2).reason, 'already_generating');
+
+  // Verify page.tsx preserves per-room AbortController and awaits runTurn() directly without swallowing rejections
+  const pageSrc = fs.readFileSync(path.join(__dirname, '../src/app/page.tsx'), 'utf8');
+  assert.ok(pageSrc.includes('abortControllersRef.current.set(targetSessionId, controller)'));
+  assert.ok(pageSrc.includes('abortControllersRef.current.delete(targetSessionId)'));
+  assert.ok(pageSrc.includes('await runTurn();'), 'page.tsx must await runTurn() directly without swallowing rejections');
+  assert.ok(!pageSrc.includes('runTurn().catch('), 'page.tsx must not swallow runTurn() rejections');
+  assert.ok(!pageSrc.includes('streamQueueRef'), 'Dead streamQueueRef must remain removed');
+});

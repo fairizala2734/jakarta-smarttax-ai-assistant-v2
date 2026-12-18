@@ -314,15 +314,6 @@ export class QualityRepository {
     this.workspaceKey = workspaceKey;
   }
 
-  getStorageInfo() {
-    return {
-      adapter_kind: this.adapter.kind,
-      user_key: this.userKey,
-      workspace_key: this.workspaceKey,
-      warning: QUALITY_STORAGE_WARNING,
-    };
-  }
-
   async syncVersion(): Promise<QualityWorkspaceSnapshot> {
     const snap = await this.adapter.readSnapshot();
     this.lastKnownVersionToken = snap.version_token;
@@ -439,11 +430,6 @@ export class QualityRepository {
     return caseId ? snap.runs.filter((r) => r.case_id === caseId) : snap.runs;
   }
 
-  async getRun(runId: string): Promise<EvaluationRun | null> {
-    const snap = await this.syncVersion();
-    return snap.runs.find((r) => r.id === runId) ?? null;
-  }
-
   async saveRun(run: EvaluationRun): Promise<EvaluationRun> {
     if (!run.id || !run.case_id) {
       throw new QualityValidationError('Putaran wajib memiliki id dan case_id.');
@@ -471,15 +457,6 @@ export class QualityRepository {
     });
   }
 
-  async listAssessments(filter?: { caseId?: string; runId?: string }): Promise<EvaluatorAssessment[]> {
-    const snap = await this.syncVersion();
-    return snap.assessments.filter((a) => {
-      if (filter?.caseId && a.case_id !== filter.caseId) return false;
-      if (filter?.runId && a.run_id !== filter.runId) return false;
-      return true;
-    });
-  }
-
   async addAssessment(assessment: EvaluatorAssessment): Promise<EvaluatorAssessment> {
     if (!assessment.id || !assessment.case_id || !assessment.run_id) {
       throw new QualityValidationError('Penilaian wajib memiliki id, case_id, dan run_id.');
@@ -503,15 +480,6 @@ export class QualityRepository {
       const created = deepClone(assessment);
       snap.assessments.push(created);
       return created;
-    });
-  }
-
-  async listFeedbacks(filter?: { caseId?: string; runId?: string }): Promise<HumanFeedback[]> {
-    const snap = await this.syncVersion();
-    return snap.feedbacks.filter((f) => {
-      if (filter?.caseId && f.case_id !== filter.caseId) return false;
-      if (filter?.runId && f.run_id !== filter.runId) return false;
-      return true;
     });
   }
 
@@ -732,11 +700,6 @@ export class QualityRepository {
     });
   }
 
-  async listCorrections(caseId?: string): Promise<VerifiedCorrection[]> {
-    const snap = await this.syncVersion();
-    return caseId ? snap.corrections.filter((c) => c.case_id === caseId) : snap.corrections;
-  }
-
   async addCorrection(correction: VerifiedCorrection): Promise<VerifiedCorrection> {
     if (!correction.id || !correction.case_id || !correction.run_id) {
       throw new QualityValidationError('Koreksi wajib memiliki id, case_id, dan run_id.');
@@ -778,29 +741,6 @@ export class QualityRepository {
       };
       snap.corrections[idx] = updated;
       return updated;
-    });
-  }
-
-  async listComparisons(caseId?: string): Promise<RunComparisonRecord[]> {
-    const snap = await this.syncVersion();
-    return caseId ? snap.comparisons.filter((c) => c.case_id === caseId) : snap.comparisons;
-  }
-
-  async saveComparison(record: RunComparisonRecord): Promise<RunComparisonRecord> {
-    return this.mutate((snap) => {
-      const existing = snap.comparisons.find((c) => c.id === record.id);
-      if (existing) {
-        if (canonicalJson(existing) === canonicalJson(record)) return existing;
-        throw new QualityConflictError(
-          `Pembandingan "${record.id}" sudah ada dengan isi berbeda.`,
-          'comparison',
-          record.id,
-          'id_content_conflict',
-        );
-      }
-      const created = deepClone(record);
-      snap.comparisons.push(created);
-      return created;
     });
   }
 

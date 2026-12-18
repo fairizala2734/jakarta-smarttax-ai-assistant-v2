@@ -785,7 +785,7 @@ export default function ResponseQualityLab({
               <div className="q-empty-box">
                 <p>
                   {cases.length === 0
-                    ? 'Belum ada kasus di Response Quality Lab. Gunakan tombol "Tandai untuk Evaluasi" di ruang chat atau impor kasus historis.'
+                    ? 'Belum ada kasus di Response Quality Lab. Jalankan "Uji Jalur Chat Aktual" lalu klik "Simpan ke Quality Lab", atau impor kasus historis.'
                     : "Tidak ada kasus yang cocok dengan filter saat ini."}
                 </p>
               </div>

@@ -31,16 +31,18 @@ test('13C / AC01 / AC12: register validation enforces 8-128 Unicode password, us
   });
   assert.deepEqual(step1Ok, {});
 
-  // Full form validation requires termsAccepted
-  const missingTerms = account.validateRegisterForm({
-    name: 'Budi Santoso',
-    username: 'budi.santoso',
-    email: 'budi@example.local',
+  // Step 1 validation rejects invalid username (@), email, and mismatched password confirmation
+  const step1Invalid = account.validateRegisterStep1({
+    name: 'A',
+    username: 'budi@example.local',
+    email: 'not-an-email',
     password: 'sandi8ch',
-    passwordConfirm: 'sandi8ch',
-    termsAccepted: false,
+    passwordConfirm: 'berbeda8',
   });
-  assert.ok(missingTerms.termsAccepted);
+  assert.ok(step1Invalid.name);
+  assert.ok(step1Invalid.username);
+  assert.ok(step1Invalid.email);
+  assert.ok(step1Invalid.passwordConfirm);
 });
 
 test('13C / AC02 / AC09: AuthProvider and LocalAuthForm contain zero Google OAuth references and zero ST monogram/tabs', () => {
@@ -74,6 +76,8 @@ test('13C / AC05: TermsPrivacy & PrivacyChoices reflect v1.1 pilot status withou
   assert.ok(termsSrc.includes('Siapa yang dapat melihat percakapan saya?'));
   assert.ok(termsSrc.includes('Bagaimana saya menghubungi pengelola?'));
   assert.ok(termsSrc.includes('Setuju dan buat akun'));
+  assert.ok(termsSrc.includes('if (!accepted || busy || !onConfirmAccept) return;'), 'TermsPrivacy must block submit until explicitly accepted');
+  assert.ok(termsSrc.includes('disabled={!accepted || busy}'), 'TermsPrivacy submit button must stay disabled until checkbox is checked');
   assert.ok(!privacySrc.includes('role="radiogroup"'), 'Settings Privasi & Data must not show 3 old radio options');
   assert.ok(privacySrc.includes('Baca Ketentuan &amp; Kebijakan Privasi'));
   assert.ok(privacySrc.includes('rel="noopener noreferrer"'));
@@ -92,8 +96,15 @@ test('13D / AC10: unified appearance helper manages visitor theme independently 
   assert.equal(appearance.resolveEffectiveTheme('system', false), 'light');
   assert.equal(appearance.saveVisitorTheme('light', mockStorage), true);
   assert.equal(appearance.readVisitorTheme(mockStorage), 'light');
-  appearance.clearVisitorTheme(mockStorage);
-  assert.equal(appearance.readVisitorTheme(mockStorage), null);
+  assert.equal(appearance.saveVisitorTheme('dark', mockStorage), true);
+  assert.equal(appearance.readVisitorTheme(mockStorage), 'dark');
+
+  // Logged-in user preferences stay isolated from visitor theme and across account switches
+  assert.equal(appearance.resolveEffectiveTheme('light', true), 'light');
+  assert.equal(appearance.resolveEffectiveTheme('dark', false), 'dark');
+  assert.equal(appearance.resolveEffectiveTheme('system', false), 'light');
+  // Visitor preference remains intact for post-logout fallback
+  assert.equal(appearance.readVisitorTheme(mockStorage), 'dark');
 });
 
 test('13D / AC06: transitional local feedback stores per-account vote without copying chat text and supports undo', () => {
