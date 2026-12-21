@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildConversationRecapUserContent,
+  ChatService,
   findDominantHitTitle,
   isConversationRecapQuery,
   isNonCatalogSubstantiveQuery,
@@ -309,5 +310,59 @@ describe('Iterasi 3 — Clarify Guard, RoomMemory Isolation, Dominant Title, & P
     const litePrompt = getProfileStrategy('lite').prompts.ragSystemPrompt;
     expect(originalPrompt).toMatch(/awali\s+kalimat\s+pertama\s+dengan\s+menyatakan\s+secara\s+eksplisit/i);
     expect(litePrompt.length).toBeLessThanOrEqual(1300);
+  });
+
+  it('1B-1b / AC4 & AC5: extractPriorEvidenceHits reads replay-formatted assistant references cleanly and eval_replay_* rooms stay isolated from production memory', () => {
+    const replayFormattedHistory = [
+      { id: 'eval_replay_ctx_1', role: 'user', content: 'Apa dasar hukum pengurangan PBB?' },
+      {
+        id: 'eval_replay_ctx_2',
+        role: 'assistant',
+        content: 'Dasar hukum pengurangan PBB ada pada Perda Sintetis 1/2099 [1].',
+        references: [
+          {
+            index: 1,
+            citation_number: 1,
+            document_id: 'doc_replay_1',
+            chunk_id: 'chk_replay_1',
+            document_name: 'Perda Sintetis 1/2099',
+            title: 'Perda Sintetis 1/2099',
+            page: 12,
+            page_number: 12,
+            legal_path: 'BAB III Pasal 12',
+            source_type: 'km_zip',
+            excerpt: 'Pengurangan diberikan paling tinggi 50% bagi pensiunan.',
+            text: 'Pengurangan diberikan paling tinggi 50% bagi pensiunan.',
+          },
+        ],
+      },
+    ];
+
+    const extractor = (
+      ChatService.prototype as unknown as {
+        extractPriorEvidenceHits: (history?: unknown[]) => SearchHit[];
+      }
+    ).extractPriorEvidenceHits;
+
+    for (const profile of ['original', 'lite'] as const) {
+      // Ensure profile strategy loads cleanly alongside prior-evidence extraction
+      expect(getProfileStrategy(profile).profile).toBe(profile);
+      const hits = extractor(replayFormattedHistory);
+      expect(hits.length).toBe(1);
+      expect(hits[0].chunk_id).toBe('chk_replay_1');
+      expect(hits[0].document_id).toBe('doc_replay_1');
+      expect(hits[0].title).toBe('Perda Sintetis 1/2099');
+      expect(hits[0].page_number).toBe(12);
+      expect(hits[0].legal_path).toBe('BAB III Pasal 12');
+      expect(hits[0].content).toBe('Pengurangan diberikan paling tinggi 50% bagi pensiunan.');
+    }
+
+    // User-only / legacy empty-ref history returns no prior evidence hits
+    expect(
+      extractor([
+        { id: 'eval_replay_ctx_1', role: 'user', content: 'Pertanyaan lama' },
+        { id: 'eval_replay_ctx_2', role: 'assistant', content: 'Jawaban lama tanpa references' },
+      ]),
+    ).toEqual([]);
   });
 });

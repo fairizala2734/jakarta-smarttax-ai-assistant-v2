@@ -8,6 +8,10 @@ import {
 import { buildRunFromCapturedStream } from './qualityCapture';
 import { readChatNdjsonStream } from './chatStreamReader';
 import { QualityRepository } from './qualityRepository';
+import {
+  buildReplayHistoryFromContext,
+  inspectRunContextForReplay,
+} from './qualityContext';
 
 export const PROFILE_LATENCY_BUDGET_MS: Record<RuntimeProfile, number> = {
   original: 30_000,
@@ -262,16 +266,41 @@ export async function replayCaseViaActualChat(
       : existingRuns.reduce((max, r) => Math.max(max, r.run_number), 0) + 1;
 
   const selectedContext = baselineRun.selected_context || [];
-  const contextLimitationNote =
-    caseItem.task_type === 'multi_turn' && selectedContext.length === 0
-      ? 'Kasus multi-turn dijalankan tanpa konteks percakapan sebelumnya yang tersimpan.'
-      : null;
+  const contextInspection = inspectRunContextForReplay(caseItem, baselineRun);
+  const contextLimitationNote = contextInspection.context_limitation_note;
 
-  const historyPayload = selectedContext.map((c, idx) => ({
-    id: c.message_id || `ctx_${idx + 1}`,
-    role: c.role,
-    content: c.content,
-  }));
+  const allowInternalSnippets =
+    baselineRun.metadata.context_snapshot?.internal_snippets_included === true;
+  const historyPayload = buildReplayHistoryFromContext(selectedContext, {
+    allowInternalSnippets,
+  });
+
+  const effectiveTheme =
+    baselineRun.metadata.context_snapshot?.request_theme?.trim() ||
+    caseItem.theme ||
+    'PBB-P2';
+  const effectiveMode =
+    baselineRun.metadata.context_snapshot?.request_mode?.trim() ||
+    (baselineRun.metadata.mode.value !== 'unknown'
+      ? baselineRun.metadata.mode.value
+      : 'konsultasi');
+
+  const replayContextSnapshotMeta = {
+    request_theme: effectiveTheme,
+    request_mode: effectiveMode,
+    original_message_count:
+      baselineRun.metadata.context_snapshot?.original_message_count ?? selectedContext.length,
+    selected_message_count: selectedContext.length,
+    completeness: contextInspection.completeness,
+    limitations: contextInspection.limitations,
+    ...(baselineRun.metadata.context_snapshot?.evidence_altered
+      ? { evidence_altered: true }
+      : {}),
+    ...(contextInspection.is_calculator_state_limited
+      ? { server_state_unrecoverable: true }
+      : {}),
+    ...(allowInternalSnippets ? { internal_snippets_included: true } : {}),
+  };
 
   const response = await options.apiFetchImpl('/api/chat/stream', {
     method: 'POST',
@@ -280,11 +309,8 @@ export async function replayCaseViaActualChat(
       message: baselineRun.exact_question || caseItem.question,
       room_id: isolatedRoomId,
       model: options.model,
-      tema_pajak: caseItem.theme || 'PBB-P2',
-      mode_kapabilitas:
-        baselineRun.metadata.mode.value !== 'unknown'
-          ? baselineRun.metadata.mode.value
-          : 'konsultasi',
+      tema_pajak: effectiveTheme,
+      mode_kapabilitas: effectiveMode,
       history: historyPayload,
       evaluation_capture: true,
     }),
@@ -313,6 +339,7 @@ export async function replayCaseViaActualChat(
         corpus_version: options.corpusVersion?.trim()
           ? { value: options.corpusVersion.trim(), provenance: 'user_input' }
           : { value: 'unknown', provenance: 'unknown' },
+        context_snapshot: replayContextSnapshotMeta,
       },
     });
     let savedFailedRun = failedRun;
@@ -385,6 +412,7 @@ export async function replayCaseViaActualChat(
       corpus_version: options.corpusVersion?.trim()
         ? { value: options.corpusVersion.trim(), provenance: 'user_input' }
         : { value: 'unknown', provenance: 'unknown' },
+      context_snapshot: replayContextSnapshotMeta,
     },
   });
 

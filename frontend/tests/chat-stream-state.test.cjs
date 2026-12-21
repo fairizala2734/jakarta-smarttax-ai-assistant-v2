@@ -77,6 +77,13 @@ function loadAdminTestPanelForParity(mockApiFetch) {
           if (fs.existsSync(p)) return loadMod(sub + ext);
         }
       }
+      if (spec.startsWith('./') || spec.startsWith('../')) {
+        const baseDir = path.dirname(fullPath);
+        for (const ext of ['.tsx', '.ts']) {
+          const p = path.resolve(baseDir, spec + ext);
+          if (fs.existsSync(p)) return loadMod(path.relative(SRC_ROOT, p));
+        }
+      }
       return require(spec);
     };
     vm.runInNewContext(transpiled.outputText, {
