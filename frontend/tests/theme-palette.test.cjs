@@ -27,7 +27,7 @@ function luminance(hex) {
 }
 
 const palette = {
-  dark: ['#0f172a', '#e2e8f0', '#3b82f6', '#60a5fa', '#93c5fd', '#22d3ee', '#ffffff12', '#ffffff1a'],
+  dark: ['#0b1220', '#e2e8f0', '#3b82f6', '#60a5fa', '#93c5fd', '#22d3ee', '#ffffff12', '#ffffff1a'],
   light: ['#f1f5f9', '#1e293b', '#1e3a8a', '#3b82f6', '#60a5fa', '#008ed3', '#0f172a14', '#0f172a1f'],
 };
 for (const [mode, expected] of Object.entries(palette)) {
