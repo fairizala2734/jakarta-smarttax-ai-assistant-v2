@@ -243,11 +243,56 @@ export interface VerifiedCorrection {
   schema_version: string;
 }
 
+export type ContextReferenceStatus =
+  | 'recorded'
+  | 'none_in_original'
+  | 'omitted_internal'
+  | 'truncated_or_redacted'
+  | 'legacy_unrecorded';
+
+export interface ContextReferenceSnapshot {
+  citation_number: number;
+  document_id?: string | null;
+  chunk_id?: string | null;
+  title: string;
+  page?: number | string | null;
+  legal_path?: string | null;
+  source_type?: string | null;
+  excerpt?: string | null;
+  is_internal?: boolean;
+}
+
 export interface ContextMessageSnapshot {
   message_id?: string;
   role: 'user' | 'assistant';
   content: string;
   timestamp?: string;
+  /** Sanitized assistant references only (max 12 per message). Never set on user turns. */
+  references?: ContextReferenceSnapshot[];
+  /** Distinguishes original no-refs vs legacy unrecorded vs altered/omitted references. */
+  reference_status?: ContextReferenceStatus;
+  /** True if this assistant message carried references in the original effective 4-message window. */
+  had_effective_references?: boolean;
+  /** True if content or reference evidence was redacted, truncated, or omitted. */
+  evidence_altered?: boolean;
+}
+
+export type ContextSnapshotCompleteness =
+  | 'complete'
+  | 'partial'
+  | 'legacy_unrecorded'
+  | 'unknown';
+
+export interface ContextSnapshotMeta {
+  request_theme?: string | null;
+  request_mode?: string | null;
+  original_message_count: number;
+  selected_message_count: number;
+  completeness: ContextSnapshotCompleteness;
+  limitations: string[];
+  evidence_altered?: boolean;
+  server_state_unrecoverable?: boolean;
+  internal_snippets_included?: boolean;
 }
 
 export interface EvaluationSourceRef {
@@ -329,6 +374,8 @@ export interface RunMetadata {
   completed_at: ProvenancedValue<string>;
   ttft_ms: ProvenancedValue<number | null>;
   total_ms: ProvenancedValue<number | null>;
+  /** Optional metadata describing the pre-target conversation context snapshot (no second history copy). */
+  context_snapshot?: ContextSnapshotMeta | null;
 }
 
 export interface AutomatedCheckItem {

@@ -42,6 +42,7 @@ import {
   replayCaseViaActualChat,
   replayMultipleCasesSequentially,
 } from "../lib/qualityReplay";
+import { inspectRunContextForReplay } from "../lib/qualityContext";
 import {
   analyzeFailurePatterns,
   approveCaseForCollection,
@@ -465,6 +466,7 @@ export default function ResponseQualityLab({
       baseAssessments,
       candAssessments,
       selectedEvaluator,
+      selectedCase,
     );
   }, [selectedCase, baselineRun, candidateRun, baseAssessments, candAssessments, selectedEvaluator]);
 
@@ -569,7 +571,7 @@ export default function ResponseQualityLab({
           commonOpts,
         );
         setReplayStatus(
-          `Uji ulang selesai (${res.run.terminal_status}) di ruang terisolasi ${res.isolated_room_id}. Putaran #${res.run.run_number} tersimpan — menunggu penilaian evaluator.`,
+          `Uji ulang selesai (${res.run.terminal_status}) di ruang terisolasi ${res.isolated_room_id}. Putaran #${res.run.run_number} tersimpan — menunggu penilaian evaluator.${res.context_limitation_note ? ` Catatan keterbatasan: ${res.context_limitation_note}` : ""}`,
         );
       } else {
         const results = await replayMultipleCasesSequentially(replayTargets, {
@@ -578,8 +580,9 @@ export default function ResponseQualityLab({
             setReplayStatus(`Menjalankan uji ulang ${idx + 1}/${total}: ${c.title}…`);
           },
         });
+        const limitedCount = results.filter((r) => Boolean(r.context_limitation_note)).length;
         setReplayStatus(
-          `Uji ulang berurutan selesai untuk ${results.length}/${replayTargets.length} kasus di ruang terisolasi.`,
+          `Uji ulang berurutan selesai untuk ${results.length}/${replayTargets.length} kasus di ruang terisolasi.${limitedCount > 0 ? ` ${limitedCount} kasus memiliki keterbatasan konteks/state server.` : ""}`,
         );
         setSelectedReplayCaseIds([]);
       }
@@ -1444,6 +1447,7 @@ export default function ResponseQualityLab({
                     <h3>Pratinjau &amp; Konfirmasi Uji Ulang ({replayTargets.length} kasus)</h3>
                     <p className="q-muted">
                       Pengujian ulang akan dikirim berurutan melalui <code>/api/chat/stream</code> pada ruang terisolasi (<code>eval_replay_*</code>) dengan mode capture opt-in.
+                      Replay hanya mengulang pertanyaan target dengan konteks tersimpan dan <strong>tidak memulihkan cache/state server</strong> (seperti cache kalkulator room sebelumnya).
                       Kolom versi dikosongkan secara default (tidak menyalin versi putaran lama); biarkan kosong bila bukti versi tidak diketahui (<code>unknown</code>).
                     </p>
                     <div className="q-form-grid">
@@ -1470,17 +1474,26 @@ export default function ResponseQualityLab({
                       />
                     </div>
                     <ul className="q-findings-list">
-                      {replayTargets.map(({ caseItem: c, baselineRun: r }) => (
-                        <li key={c.id}>
-                          <strong>{c.title}</strong>: &ldquo;{r.exact_question || c.question}&rdquo;
-                          <div className="q-muted">
-                            Konteks tersertakan: {r.selected_context?.length ?? 0} pesan sebelumnya
-                            {r.selected_context?.length
-                              ? ` (${r.selected_context.map((m) => `${m.role}: ${m.content.slice(0, 60)}`).join(" | ")})`
-                              : ""}
-                          </div>
-                        </li>
-                      ))}
+                      {replayTargets.map(({ caseItem: c, baselineRun: r }) => {
+                        const inspection = inspectRunContextForReplay(c, r);
+                        return (
+                          <li key={c.id}>
+                            <strong>{c.title}</strong>: &ldquo;{r.exact_question || c.question}&rdquo;
+                            <div className="q-muted">
+                              Konteks tersertakan: {inspection.message_count} pesan · {inspection.reference_count} referensi · Status:{" "}
+                              <code>{inspection.completeness}</code>
+                              {r.selected_context?.length
+                                ? ` (${r.selected_context.map((m) => `${m.role}: ${m.content.slice(0, 60)}`).join(" | ")})`
+                                : ""}
+                            </div>
+                            {inspection.context_limitation_note && (
+                              <div className="q-notice-warn" style={{ marginTop: 4 }}>
+                                <strong>Keterbatasan replay:</strong> {inspection.context_limitation_note}
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
                     </ul>
                     <div className="q-toolbar-row">
                       <button
@@ -1489,7 +1502,13 @@ export default function ResponseQualityLab({
                         disabled={replaying}
                         onClick={() => void handleConfirmedReplay()}
                       >
-                        {replaying ? "Menjalankan…" : "Konfirmasi & Jalankan Uji Ulang"}
+                        {replaying
+                          ? "Menjalankan…"
+                          : replayTargets.some(({ caseItem: c, baselineRun: r }) =>
+                                inspectRunContextForReplay(c, r).is_legacy_missing_evidence,
+                              )
+                            ? "Konfirmasi & Jalankan Uji Ulang Terbatas"
+                            : "Konfirmasi & Jalankan Uji Ulang"}
                       </button>
                       <button
                         type="button"
@@ -1641,8 +1660,18 @@ export default function ResponseQualityLab({
                       <code>{activeRun.metadata.corpus_version.value}</code> (
                       {formatProvenanceBadge(activeRun.metadata.corpus_version.provenance)}) · Durasi:{" "}
                       <code>{activeRun.metadata.total_ms.value != null ? `${activeRun.metadata.total_ms.value} ms` : "—"}</code> · Sitasi:{" "}
-                      <code>{activeRun.sources?.length ?? 0}</code>
+                      <code>{activeRun.sources?.length ?? 0}</code> · Konteks:{" "}
+                      <code>
+                        {activeRun.selected_context?.length ?? 0} pesan (
+                        {activeRun.metadata.context_snapshot?.completeness ?? "unknown"})
+                      </code>
                       {activeRun.created_by_label ? ` · Dicatat oleh: ${activeRun.created_by_label}` : ""}
+                      {activeRun.metadata.context_snapshot?.limitations &&
+                        activeRun.metadata.context_snapshot.limitations.length > 0 && (
+                          <div className="q-muted" style={{ marginTop: 4 }}>
+                            Keterbatasan konteks: {activeRun.metadata.context_snapshot.limitations.join(" ")}
+                          </div>
+                        )}
                     </div>
                     {disagreement && (
                       <p className={disagreement.has_disagreement ? "q-notice-warn" : "q-muted"}>
