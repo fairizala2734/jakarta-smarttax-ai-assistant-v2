@@ -58,6 +58,7 @@ export interface ResponseQualityLabProps {
   workspaceKey?: string;
   initialStorageMode?: QualityStorageMode;
   serverClient?: QualityServerClient;
+  onOpenLegacyArchive?: () => void;
 }
 
 function formatProvenanceBadge(provenance?: string): string {
@@ -73,6 +74,7 @@ export default function ResponseQualityLab({
   workspaceKey = "default",
   initialStorageMode = "device",
   serverClient: providedServerClient,
+  onOpenLegacyArchive,
 }: ResponseQualityLabProps) {
   const repository = useMemo(
     () =>
@@ -959,26 +961,38 @@ export default function ResponseQualityLab({
             className={`q-subtab ${labView === "admin_test" ? "active" : ""}`}
             onClick={() => setLabView("admin_test")}
           >
-            Uji Chat &amp; Rekam Trace
+            Pengujian
           </button>
           <button
             type="button"
             className={`q-subtab ${labView === "exchange" ? "active" : ""}`}
             onClick={() => setLabView("exchange")}
           >
-            Ekspor, Impor & Cadangan
+            Ekspor, Impor &amp; Cadangan
           </button>
           <button
             type="button"
             className={`q-subtab ${labView === "insights" ? "active" : ""}`}
             onClick={() => setLabView("insights")}
           >
-            Pola Kegagalan & Kurasi ({failurePatterns.length})
+            Analisis &amp; Kurasi ({failurePatterns.length})
           </button>
         </div>
-        <button type="button" className="q-btn" onClick={() => void loadAll()}>
-          Segarkan Data
-        </button>
+        <div className="q-toolbar-row">
+          {onOpenLegacyArchive && (
+            <button
+              type="button"
+              className="q-btn"
+              onClick={onOpenLegacyArchive}
+              title="Buka arsip baca-saja riwayat benchmark lama"
+            >
+              Riwayat evaluasi lama
+            </button>
+          )}
+          <button type="button" className="q-btn" onClick={() => void loadAll()}>
+            Segarkan Data
+          </button>
+        </div>
       </div>
 
       {labView === "admin_test" ? (

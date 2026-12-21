@@ -587,3 +587,32 @@
   gap: 4px;
   font-size: 12.5px;
 }
+
+/* Plan JST-20261221-010 — Admin Panel Simplification (Sistem subtabs & Uji Retrieval results) */
+.jst-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.q-retrieval-hits {
+  margin: 10px 0 0;
+  padding-left: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.q-retrieval-hit-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--jst-border);
+  background: var(--jst-card);
+}
+.q-retrieval-hit-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
