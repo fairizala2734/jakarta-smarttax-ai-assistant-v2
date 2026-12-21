@@ -403,3 +403,50 @@ test('12F / AC08: replay-vs-baseline comparison detects mechanical regression fr
   assert.ok(analysis.regression_reasons.length >= 1);
   assert.equal(analysis.citation_number_diff.numbers_changed, true);
 });
+
+test('13E / AC7: replay never copies baseline app_version, build_id, or corpus_version when omitted and marks manual inputs as user_input', async () => {
+  const scenario = createSyntheticCaseScenario();
+  const baselineRun = {
+    ...scenario.runs[0],
+    metadata: {
+      ...scenario.runs[0].metadata,
+      app_version: { value: 'v2.0.0-baseline', provenance: 'user_input' },
+      build_id: { value: 'build-baseline-99', provenance: 'user_input' },
+      corpus_version: { value: 'corpus-baseline-99', provenance: 'user_input' },
+    },
+  };
+
+  const persisted = [];
+  const fakeFetch = async () =>
+    mockStreamResponse([
+      {
+        type: 'done',
+        answer: 'Jawaban uji ulang bersih.',
+        references: [],
+        model_used: 'gemma-4-e4b-local',
+        timings: { first_token_ms: 150, total_ms: 600 },
+      },
+    ]);
+
+  const resUnknown = await replay.replayCaseViaActualChat(scenario.caseItem, baselineRun, {
+    apiFetchImpl: fakeFetch,
+    persistRun: async (run) => {
+      persisted.push(run);
+      return run;
+    },
+  });
+  assert.equal(persisted.length, 1);
+  assert.deepEqual(resUnknown.run.metadata.app_version, { value: 'unknown', provenance: 'unknown' });
+  assert.deepEqual(resUnknown.run.metadata.build_id, { value: 'unknown', provenance: 'unknown' });
+  assert.deepEqual(resUnknown.run.metadata.corpus_version, { value: 'unknown', provenance: 'unknown' });
+
+  const resManual = await replay.replayCaseViaActualChat(scenario.caseItem, baselineRun, {
+    apiFetchImpl: fakeFetch,
+    appVersion: 'v2.1.0-rc.1',
+    buildId: 'build-manual-2',
+    corpusVersion: 'corpus-manual-2',
+  });
+  assert.deepEqual(resManual.run.metadata.app_version, { value: 'v2.1.0-rc.1', provenance: 'user_input' });
+  assert.deepEqual(resManual.run.metadata.build_id, { value: 'build-manual-2', provenance: 'user_input' });
+  assert.deepEqual(resManual.run.metadata.corpus_version, { value: 'corpus-manual-2', provenance: 'user_input' });
+});

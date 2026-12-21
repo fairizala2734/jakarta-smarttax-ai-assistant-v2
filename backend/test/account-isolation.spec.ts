@@ -31,7 +31,7 @@ vi.mock('../src/config/env', () => ({
   }),
 }));
 
-import { resolveRoutePolicy } from '../src/auth/access-policy';
+import { requiresCsrfProtection, resolveRoutePolicy } from '../src/auth/access-policy';
 import { ChatService } from '../src/chat/chat.service';
 import { ConversationsController } from '../src/conversations/conversations.controller';
 import { ConversationsService } from '../src/conversations/conversations.service';
@@ -493,5 +493,15 @@ describe('13B — Account Isolation, RBAC & Deny-by-Default (AC03–AC04)', () =
     const afterA = await convSvc.getRoom('user-a', sharedRoomId);
     expect(afterA.session.title).toBe('Rahasia User A');
     expect(afterA.session.messages.length).toBe(1);
+  });
+
+  it('13E / AC2: /api/admin/quality/* is strictly admin-only and CSRF-protected without exposing personal chat history', () => {
+    expect(resolveRoutePolicy('GET', '/api/admin/quality/status')).toBe('admin');
+    expect(resolveRoutePolicy('GET', '/api/admin/quality/cases')).toBe('admin');
+    expect(resolveRoutePolicy('POST', '/api/admin/quality/cases')).toBe('admin');
+    expect(resolveRoutePolicy('PATCH', '/api/admin/quality/cases/11111111-1111-4111-8111-111111111111')).toBe('admin');
+    expect(requiresCsrfProtection('POST', '/api/admin/quality/cases')).toBe(true);
+    expect(requiresCsrfProtection('PATCH', '/api/admin/quality/cases/11111111-1111-4111-8111-111111111111')).toBe(true);
+    expect(requiresCsrfProtection('GET', '/api/admin/quality/cases')).toBe(false);
   });
 });

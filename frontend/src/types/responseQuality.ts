@@ -57,6 +57,9 @@ export interface ProvenancedValue<T> {
 
 export type RuntimeProfile = 'original' | 'lite' | 'unknown';
 
+export type QualityStorageMode = 'device' | 'team_admin';
+export type QualityEntrySource = 'internal_admin';
+
 export type RubricDimensionKey =
   | 'intent_understanding'
   | 'answer_relevance'
@@ -182,6 +185,8 @@ export interface EvaluatorAssessment {
   summary: string;
   unmapped_notes?: string;
   import_source?: 'manual_form' | 'json_import' | 'markdown_import' | 'paste_import' | 'historical_import';
+  entry_source?: QualityEntrySource;
+  actor_label?: string;
   created_at: string;
 }
 
@@ -202,6 +207,8 @@ export interface HumanFeedback {
   run_id: string;
   author_role: HumanAuthorRole;
   author_label: string;
+  entry_source?: QualityEntrySource;
+  actor_label?: string;
   /** Immutable original user/supervisor narrative — never overwritten by AI. */
   original_narrative: string;
   /** Completely optional; never inferred from narrative. */
@@ -224,6 +231,8 @@ export interface VerifiedCorrection {
   description: string;
   approved_by: string;
   approved_at: string;
+  entry_source?: QualityEntrySource;
+  revoked_by_label?: string | null;
   revoked_at?: string | null;
   revoked_reason?: string | null;
   source_evidence_checked: boolean;
@@ -308,6 +317,8 @@ export interface EvaluationTrace {
 export interface RunMetadata {
   profile: ProvenancedValue<RuntimeProfile>;
   model: ProvenancedValue<string>;
+  /** Optional release version per run with explicit provenance; defaults to unknown when absent. */
+  app_version?: ProvenancedValue<string>;
   build_id: ProvenancedValue<string>;
   /** Explicit corpus version; hit_set_hash MUST NOT be substituted for this. */
   corpus_version: ProvenancedValue<string>;
@@ -359,6 +370,8 @@ export interface EvaluationRun {
   evidence_completeness: EvidenceCompleteness;
   metadata: RunMetadata;
   automated_checks?: AutomatedCheckSummary | null;
+  entry_source?: QualityEntrySource;
+  created_by_label?: string;
   created_at: string;
   schema_version: string;
   rubric_version: string;
@@ -415,9 +428,16 @@ export interface EvaluationCase {
   tags: string[];
   curation: CaseCurationState;
   revision: number;
+  entry_source?: QualityEntrySource;
+  archived_at?: string | null;
+  archive_reason?: string | null;
+  created_by_label?: string;
+  updated_by_label?: string;
+  archived_by_label?: string | null;
   created_at: string;
   updated_at: string;
   schema_version: string;
+  rubric_version?: string;
 }
 
 export interface RunComparisonRecord {
@@ -426,8 +446,83 @@ export interface RunComparisonRecord {
   baseline_run_id: string;
   candidate_run_id: string;
   notes?: string;
+  actor_label?: string;
   created_at: string;
   schema_version: string;
+}
+
+export interface QualityAuditEvent {
+  id: string;
+  case_id: string;
+  entity_type: string;
+  entity_id: string;
+  action: string;
+  actor_label: string;
+  case_revision: number;
+  entry_source: QualityEntrySource;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface QualityCaseSummary {
+  id: string;
+  title: string;
+  objective: string;
+  question: string;
+  theme: string;
+  task_type: TaskType;
+  origin: CaseOrigin;
+  entry_source: QualityEntrySource;
+  tags: string[];
+  curation: CaseCurationState;
+  revision: number;
+  schema_version: string;
+  rubric_version: string;
+  archived_at: string | null;
+  archive_reason: string | null;
+  created_by_label: string;
+  updated_by_label: string;
+  archived_by_label: string | null;
+  created_at: string;
+  updated_at: string;
+  run_count: number;
+  assessment_count: number;
+  feedback_count: number;
+  correction_count: number;
+  latest_profile: RuntimeProfile;
+  latest_model: string;
+  latest_build_id: string;
+  latest_app_version: string;
+  latest_verdict: string | null;
+  latest_run_at: string | null;
+}
+
+export interface QualityCaseListResponse {
+  items: QualityCaseSummary[];
+  page: number;
+  page_size: number;
+  total: number;
+  has_more: boolean;
+  profile: 'original' | 'lite';
+}
+
+export interface QualityCaseDetail {
+  case_item: EvaluationCase;
+  runs: EvaluationRun[];
+  assessments: EvaluatorAssessment[];
+  feedbacks: HumanFeedback[];
+  corrections: VerifiedCorrection[];
+  comparisons: RunComparisonRecord[];
+  audit_events: QualityAuditEvent[];
+}
+
+export interface QualityTeamStatus {
+  schema_ready: boolean;
+  profile: 'original' | 'lite';
+  learning_enabled: false;
+  simulation_enabled: false;
+  mode: 'team_admin';
+  message: string;
 }
 
 export interface QualityWorkspaceBundle {

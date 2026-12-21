@@ -433,4 +433,20 @@ describe('AC5–6 transaction interleaving', () => {
     expect((await write(admin)).every(r => r.status === 'fulfilled')).toBe(true);
     expect(writes.sort()).toEqual(['history', 'memory', 'preferences']);
   });
+
+  it('13E / AC2: 0015_quality_lab.sql user attribution FKs use ON DELETE SET NULL so permanent account purge never fails or deletes team cases', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const sql = fs.readFileSync(
+      path.join(__dirname, '..', 'src', 'db', 'migrations', '0015_quality_lab.sql'),
+      'utf8',
+    );
+    const userFkMatches = sql.match(/REFERENCES\s+users\(id\)[^,\n)]*/gi) || [];
+    expect(userFkMatches.length).toBeGreaterThanOrEqual(8);
+    for (const fk of userFkMatches) {
+      expect(fk.toUpperCase()).toContain('ON DELETE SET NULL');
+      expect(fk.toUpperCase()).not.toContain('ON DELETE CASCADE');
+      expect(fk.toUpperCase()).not.toContain('ON DELETE RESTRICT');
+    }
+  });
 });

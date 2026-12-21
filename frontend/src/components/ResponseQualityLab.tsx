@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AiCategoryProposal,
   CurationCollection,
@@ -12,6 +12,10 @@ import {
   HumanAuthorRole,
   HumanFeedback,
   QUALITY_SCHEMA_VERSION,
+  QualityAuditEvent,
+  QualityCaseSummary,
+  QualityStorageMode,
+  QualityTeamStatus,
   VerifiedCorrection,
 } from "../types/responseQuality";
 import { apiFetch } from "./../lib/api";
@@ -21,6 +25,12 @@ import {
   QUALITY_STORAGE_WARNING,
   QualityRepository,
 } from "../lib/qualityRepository";
+import {
+  QUALITY_SENSITIVE_DATA_WARNING,
+  QUALITY_TEAM_AUDIENCE_NOTICE,
+  QualityServerClient,
+  QualityServerError,
+} from "../lib/qualityServer";
 import {
   compareRuns,
   computeLatencySummary,
@@ -44,12 +54,25 @@ import AdminTestPanel from "./AdminTestPanel";
 
 export interface ResponseQualityLabProps {
   userKey?: string;
+  userRole?: string;
   workspaceKey?: string;
+  initialStorageMode?: QualityStorageMode;
+  serverClient?: QualityServerClient;
+}
+
+function formatProvenanceBadge(provenance?: string): string {
+  if (provenance === "user_input") return "input manual";
+  if (provenance === "imported") return "impor";
+  if (provenance === "runtime") return "runtime";
+  return "unknown";
 }
 
 export default function ResponseQualityLab({
   userKey = "local-user",
+  userRole = "admin",
   workspaceKey = "default",
+  initialStorageMode = "device",
+  serverClient: providedServerClient,
 }: ResponseQualityLabProps) {
   const repository = useMemo(
     () =>
@@ -60,6 +83,22 @@ export default function ResponseQualityLab({
       ),
     [userKey, workspaceKey],
   );
+  const defaultServerClient = useMemo(() => new QualityServerClient(), []);
+  const serverClient = providedServerClient ?? defaultServerClient;
+
+  const [storageMode, setStorageMode] = useState<QualityStorageMode>(initialStorageMode);
+  const [teamStatus, setTeamStatus] = useState<QualityTeamStatus | null>(null);
+  const [teamPage, setTeamPage] = useState<number>(1);
+  const [teamTotal, setTeamTotal] = useState<number>(0);
+  const [teamHasMore, setTeamHasMore] = useState<boolean>(false);
+  const [includeArchived, setIncludeArchived] = useState<boolean>(false);
+  const [teamSummaries, setTeamSummaries] = useState<QualityCaseSummary[]>([]);
+  const [auditEvents, setAuditEvents] = useState<QualityAuditEvent[]>([]);
+  const [saveStatusMsg, setSaveStatusMsg] = useState<string | null>(null);
+
+  const loadSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -77,6 +116,7 @@ export default function ResponseQualityLab({
   const [replaying, setReplaying] = useState(false);
   const [replayStatus, setReplayStatus] = useState<string | null>(null);
   const [replayPreviewOpen, setReplayPreviewOpen] = useState(false);
+  const [replayAppVersion, setReplayAppVersion] = useState("");
   const [replayBuildId, setReplayBuildId] = useState("");
   const [replayCorpusVersion, setReplayCorpusVersion] = useState("");
   const [selectedReplayCaseIds, setSelectedReplayCaseIds] = useState<string[]>([]);
@@ -109,34 +149,224 @@ export default function ResponseQualityLab({
   const [corrSourceChecked, setCorrSourceChecked] = useState(false);
   const [corrStatus, setCorrStatus] = useState<string | null>(null);
 
-  // Delete confirmation state
+  // Local delete confirmation OR Team Admin archive/restore confirmation + edit state
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmArchiveAction, setConfirmArchiveAction] = useState<"archive" | "restore" | null>(null);
+  const [archiveReason, setArchiveReason] = useState<string>("");
+  const [editingCase, setEditingCase] = useState<boolean>(false);
+  const [editTitle, setEditTitle] = useState<string>("");
+  const [editObjective, setEditObjective] = useState<string>("");
+
+  const applyTeamCaseDetail = useCallback((detail: {
+    case_item: EvaluationCase;
+    runs: EvaluationRun[];
+    assessments: EvaluatorAssessment[];
+    feedbacks: HumanFeedback[];
+    corrections: VerifiedCorrection[];
+    audit_events: QualityAuditEvent[];
+  }) => {
+    setCases((prev) => {
+      const idx = prev.findIndex((c) => c.id === detail.case_item.id);
+      if (idx === -1) return [detail.case_item, ...prev];
+      const next = [...prev];
+      next[idx] = detail.case_item;
+      return next;
+    });
+    setRuns(detail.runs);
+    setAssessments(detail.assessments);
+    setFeedbacks(detail.feedbacks);
+    setCorrections(detail.corrections);
+    setAuditEvents(detail.audit_events);
+  }, []);
+
+  // Reset visible state & abort stale requests whenever account, role, or storage mode changes
+  useEffect(() => {
+    loadSeqRef.current += 1;
+    detailSeqRef.current += 1;
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    setCases([]);
+    setTeamSummaries([]);
+    setRuns([]);
+    setAssessments([]);
+    setFeedbacks([]);
+    setCorrections([]);
+    setAuditEvents([]);
+    setSelectedCaseId(null);
+    setBaselineRunId("");
+    setCandidateRunId("");
+    setSelectedReplayCaseIds([]);
+    setConfirmDeleteId(null);
+    setConfirmArchiveAction(null);
+    setEditingCase(false);
+    setErrorMsg(null);
+    setSaveStatusMsg(null);
+    setReplayStatus(null);
+    setTeamPage(1);
+  }, [userKey, userRole, storageMode]);
+
+  const loadTeamCaseDetail = useCallback(
+    async (caseId: string) => {
+      const reqId = ++detailSeqRef.current;
+      try {
+        const detail = await serverClient.getCaseDetail(caseId);
+        if (detailSeqRef.current !== reqId) return;
+        applyTeamCaseDetail(detail);
+      } catch (err) {
+        if (detailSeqRef.current !== reqId) return;
+        if ((err as Error)?.name === "AbortError") return;
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : "Gagal memuat detail kasus Tim Admin.",
+        );
+      }
+    },
+    [serverClient, applyTeamCaseDetail],
+  );
 
   const loadAll = useCallback(async () => {
+    const reqId = ++loadSeqRef.current;
+    activeAbortRef.current?.abort();
+    const ac = new AbortController();
+    activeAbortRef.current = ac;
     setLoading(true);
     setErrorMsg(null);
+
     try {
+      if (storageMode === "team_admin") {
+        const status = await serverClient.getStatus(ac.signal);
+        if (loadSeqRef.current !== reqId) return;
+        setTeamStatus(status);
+        if (!status.schema_ready) {
+          setCases([]);
+          setTeamSummaries([]);
+          setRuns([]);
+          setAssessments([]);
+          setFeedbacks([]);
+          setCorrections([]);
+          setAuditEvents([]);
+          setSelectedCaseId(null);
+          setErrorMsg(status.message);
+          return;
+        }
+        const listRes = await serverClient.listCases(
+          {
+            page: teamPage,
+            pageSize: 20,
+            includeArchived,
+            search,
+            theme: themeFilter,
+            origin: originFilter,
+            profile: profileFilter,
+            model: modelFilter,
+            buildId: buildFilter,
+            verdict: verdictFilter,
+            fromDate: fromDateFilter || undefined,
+            toDate: toDateFilter || undefined,
+          },
+          ac.signal,
+        );
+        if (loadSeqRef.current !== reqId) return;
+        setTeamSummaries(listRes.items);
+        setTeamTotal(listRes.total);
+        setTeamHasMore(listRes.has_more);
+        const mappedCases: EvaluationCase[] = listRes.items.map((item) => ({
+          id: item.id,
+          title: item.title,
+          objective: item.objective,
+          question: item.question,
+          theme: item.theme,
+          task_type: item.task_type,
+          origin: item.origin,
+          entry_source: item.entry_source,
+          success_criteria: [],
+          expected_sources: [],
+          expected_calculator: null,
+          requires_partial_disclosure: false,
+          tags: item.tags,
+          curation: item.curation,
+          revision: item.revision,
+          archived_at: item.archived_at,
+          archive_reason: item.archive_reason,
+          created_by_label: item.created_by_label,
+          updated_by_label: item.updated_by_label,
+          archived_by_label: item.archived_by_label,
+          created_at: item.created_at,
+          updated_at: item.updated_at,
+          schema_version: item.schema_version,
+          rubric_version: item.rubric_version,
+        }));
+        setCases(mappedCases);
+        setSelectedCaseId((prev) =>
+          prev && mappedCases.some((c) => c.id === prev)
+            ? prev
+            : mappedCases[0]?.id ?? null,
+        );
+        return;
+      }
+
       const snap = await repository.syncVersion();
+      if (loadSeqRef.current !== reqId) return;
       setCases(snap.cases);
       setRuns(snap.runs);
       setAssessments(snap.assessments);
       setFeedbacks(snap.feedbacks);
       setCorrections(snap.corrections);
+      setAuditEvents([]);
       setSelectedCaseId((prev) =>
         prev && snap.cases.some((c) => c.id === prev) ? prev : snap.cases[0]?.id ?? null,
       );
     } catch (err) {
+      if (loadSeqRef.current !== reqId) return;
+      if ((err as Error)?.name === "AbortError") return;
+      if (err instanceof QualityServerError && (err.code === "unauthorized" || err.code === "forbidden")) {
+        setCases([]);
+        setTeamSummaries([]);
+        setRuns([]);
+        setAssessments([]);
+        setFeedbacks([]);
+        setCorrections([]);
+        setAuditEvents([]);
+        setSelectedCaseId(null);
+      }
       setErrorMsg(
-        err instanceof Error ? err.message : "Gagal memuat repositori Response Quality Lab.",
+        err instanceof Error
+          ? err.message
+          : storageMode === "team_admin"
+            ? "Gagal memuat ruang Quality Lab Tim Admin. Penyimpanan tidak dialihkan ke perangkat."
+            : "Gagal memuat repositori Response Quality Lab.",
       );
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === reqId) {
+        setLoading(false);
+      }
     }
-  }, [repository]);
+  }, [
+    storageMode,
+    serverClient,
+    repository,
+    teamPage,
+    includeArchived,
+    search,
+    themeFilter,
+    originFilter,
+    profileFilter,
+    modelFilter,
+    buildFilter,
+    verdictFilter,
+    fromDateFilter,
+    toDateFilter,
+  ]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (storageMode !== "team_admin" || !selectedCaseId) return;
+    void loadTeamCaseDetail(selectedCaseId);
+  }, [storageMode, selectedCaseId, loadTeamCaseDetail]);
 
   const distinctModels = useMemo(
     () =>
@@ -149,35 +379,35 @@ export default function ResponseQualityLab({
     [runs],
   );
 
-  const filteredCases = useMemo(
-    () =>
-      filterQualityCases(cases, runs, assessments, feedbacks, {
-        search,
-        profile: profileFilter,
-        model: modelFilter,
-        build_id: buildFilter,
-        theme: themeFilter,
-        origin: originFilter,
-        verdict: verdictFilter,
-        from_date: fromDateFilter || undefined,
-        to_date: toDateFilter || undefined,
-      }),
-    [
-      cases,
-      runs,
-      assessments,
-      feedbacks,
+  const filteredCases = useMemo(() => {
+    if (storageMode === "team_admin") return cases;
+    return filterQualityCases(cases, runs, assessments, feedbacks, {
       search,
-      profileFilter,
-      modelFilter,
-      buildFilter,
-      themeFilter,
-      originFilter,
-      verdictFilter,
-      fromDateFilter,
-      toDateFilter,
-    ],
-  );
+      profile: profileFilter,
+      model: modelFilter,
+      build_id: buildFilter,
+      theme: themeFilter,
+      origin: originFilter,
+      verdict: verdictFilter,
+      from_date: fromDateFilter || undefined,
+      to_date: toDateFilter || undefined,
+    });
+  }, [
+    storageMode,
+    cases,
+    runs,
+    assessments,
+    feedbacks,
+    search,
+    profileFilter,
+    modelFilter,
+    buildFilter,
+    themeFilter,
+    originFilter,
+    verdictFilter,
+    fromDateFilter,
+    toDateFilter,
+  ]);
 
   const selectedCase = useMemo(
     () => cases.find((c) => c.id === selectedCaseId) ?? null,
@@ -241,10 +471,16 @@ export default function ResponseQualityLab({
     () => (activeRun ? assessments.filter((a) => a.run_id === activeRun.id) : []),
     [assessments, activeRun],
   );
-  const activeRunFeedbacks = useMemo(
-    () => (activeRun ? feedbacks.filter((f) => f.run_id === activeRun.id) : []),
-    [feedbacks, activeRun],
-  );
+  const activeRunFeedbacks = useMemo(() => {
+    if (!activeRun) return [];
+    const runFbs = feedbacks.filter((f) => f.run_id === activeRun.id);
+    const supersededIds = new Set(
+      runFbs
+        .map((f) => f.supersedes_feedback_id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    );
+    return runFbs.filter((f) => !supersededIds.has(f.id));
+  }, [feedbacks, activeRun]);
   const caseCorrections = useMemo(
     () => (selectedCase ? corrections.filter((c) => c.case_id === selectedCase.id) : []),
     [corrections, selectedCase],
@@ -270,18 +506,11 @@ export default function ResponseQualityLab({
   const curatedGroups = useMemo(() => listCasesByCuratedCollection(cases), [cases]);
 
   const openReplayPreview = () => {
-    if (baselineRun) {
-      setReplayBuildId(
-        baselineRun.metadata.build_id.value !== "unknown"
-          ? baselineRun.metadata.build_id.value
-          : "",
-      );
-      setReplayCorpusVersion(
-        baselineRun.metadata.corpus_version.value !== "unknown"
-          ? baselineRun.metadata.corpus_version.value
-          : "",
-      );
-    }
+    // NEVER pre-fill app_version, build_id, or corpus_version from baselineRun.
+    // Leaving fields empty records explicit `unknown` provenance on the new replay run.
+    setReplayAppVersion("");
+    setReplayBuildId("");
+    setReplayCorpusVersion("");
     setReplayPreviewOpen(true);
   };
 
@@ -318,7 +547,16 @@ export default function ResponseQualityLab({
     try {
       const commonOpts = {
         apiFetchImpl: apiFetch,
-        repository,
+        ...(storageMode === "team_admin"
+          ? {
+              persistRun: async (run: EvaluationRun) => {
+                const detail = await serverClient.addRun(run.case_id, { run });
+                applyTeamCaseDetail(detail);
+                return detail.runs[detail.runs.length - 1];
+              },
+            }
+          : { repository }),
+        appVersion: replayAppVersion.trim() || undefined,
         buildId: replayBuildId.trim() || undefined,
         corpusVersion: replayCorpusVersion.trim() || undefined,
       };
@@ -361,17 +599,26 @@ export default function ResponseQualityLab({
       const updated = approveCaseForCollection({
         caseItem: selectedCase,
         collection,
-        actor: userKey,
+        actor: storageMode === "team_admin" ? "Tim Admin" : userKey,
         sourceVerified: curationSourceChecked,
         reason: curationReason || `Penandaan manual ke koleksi ${collection}`,
         run: activeRun,
         preferredRunId: baselineRun?.id ?? null,
         rejectedRunId: candidateRun?.id ?? null,
       });
-      await repository.saveCase(updated, {
-        allowUpdate: true,
-        expectedRevision: selectedCase.revision,
-      });
+      if (storageMode === "team_admin") {
+        const detail = await serverClient.updateCase(selectedCase.id, {
+          expected_revision: selectedCase.revision,
+          curation: updated.curation,
+        });
+        applyTeamCaseDetail(detail);
+        setSaveStatusMsg(`Tersimpan ke Tim Admin (revisi ${detail.case_item.revision}).`);
+      } else {
+        await repository.saveCase(updated, {
+          allowUpdate: true,
+          expectedRevision: selectedCase.revision,
+        });
+      }
       setCurationReason("");
       setCurationMsg(`Kasus ditandai ke koleksi "${collection}".`);
       await loadAll();
@@ -387,13 +634,22 @@ export default function ResponseQualityLab({
       const updated = revokeCaseFromCollection({
         caseItem: selectedCase,
         collection,
-        actor: userKey,
+        actor: storageMode === "team_admin" ? "Tim Admin" : userKey,
         reason: curationReason || "Dicabut secara manual oleh pengguna.",
       });
-      await repository.saveCase(updated, {
-        allowUpdate: true,
-        expectedRevision: selectedCase.revision,
-      });
+      if (storageMode === "team_admin") {
+        const detail = await serverClient.updateCase(selectedCase.id, {
+          expected_revision: selectedCase.revision,
+          curation: updated.curation,
+        });
+        applyTeamCaseDetail(detail);
+        setSaveStatusMsg(`Tersimpan ke Tim Admin (revisi ${detail.case_item.revision}).`);
+      } else {
+        await repository.saveCase(updated, {
+          allowUpdate: true,
+          expectedRevision: selectedCase.revision,
+        });
+      }
       setCurationMsg(`Penandaan "${collection}" dicabut dengan jejak riwayat.`);
       await loadAll();
     } catch (err) {
@@ -419,7 +675,13 @@ export default function ResponseQualityLab({
         created_at: new Date().toISOString(),
         schema_version: QUALITY_SCHEMA_VERSION,
       };
-      await repository.addFeedback(fb);
+      if (storageMode === "team_admin") {
+        const detail = await serverClient.addFeedback(selectedCase.id, activeRun.id, fb);
+        applyTeamCaseDetail(detail);
+        setSaveStatusMsg(`Narasi tersimpan di Tim Admin (revisi ${detail.case_item.revision}).`);
+      } else {
+        await repository.addFeedback(fb);
+      }
       setFbText("");
       setFbStatus("Narasi asli tersimpan (tanpa skor angka).");
       await loadAll();
@@ -438,11 +700,17 @@ export default function ResponseQualityLab({
       stage,
       status: "proposed",
     };
+    const nextCats = [...(fb.ai_interpreted_categories || []), nextProposal];
     try {
-      await repository.updateFeedbackCategories(fb.id, [
-        ...(fb.ai_interpreted_categories || []),
-        nextProposal,
-      ]);
+      if (storageMode === "team_admin" && selectedCase) {
+        const detail = await serverClient.updateFeedbackCategories(selectedCase.id, fb.id, {
+          expected_revision: selectedCase.revision,
+          ai_interpreted_categories: nextCats,
+        });
+        applyTeamCaseDetail(detail);
+      } else {
+        await repository.updateFeedbackCategories(fb.id, nextCats);
+      }
       setCatDraftByFb((prev) => ({ ...prev, [fb.id]: "" }));
       await loadAll();
     } catch (err) {
@@ -472,7 +740,15 @@ export default function ResponseQualityLab({
         : c,
     );
     try {
-      await repository.updateFeedbackCategories(fb.id, nextList);
+      if (storageMode === "team_admin" && selectedCase) {
+        const detail = await serverClient.updateFeedbackCategories(selectedCase.id, fb.id, {
+          expected_revision: selectedCase.revision,
+          ai_interpreted_categories: nextList,
+        });
+        applyTeamCaseDetail(detail);
+      } else {
+        await repository.updateFeedbackCategories(fb.id, nextList);
+      }
       setFbStatus(`Kategori interpretasi diperbarui (${status}); narasi asli tetap utuh.`);
       await loadAll();
     } catch (err) {
@@ -488,22 +764,32 @@ export default function ResponseQualityLab({
       return;
     }
     try {
-      const correction: VerifiedCorrection = {
-        id: createStableQualityId("corr"),
-        case_id: selectedCase.id,
-        run_id: activeRun.id,
-        title: corrTitle.trim(),
-        description: corrDesc.trim(),
-        approved_by: userKey,
-        approved_at: new Date().toISOString(),
-        source_evidence_checked: corrSourceChecked,
-        status: "approved",
-        version: caseCorrections.length + 1,
-        supersedes_correction_id: null,
-        created_at: new Date().toISOString(),
-        schema_version: QUALITY_SCHEMA_VERSION,
-      };
-      await repository.addCorrection(correction);
+      if (storageMode === "team_admin") {
+        const detail = await serverClient.addCorrection(selectedCase.id, activeRun.id, {
+          title: corrTitle.trim(),
+          description: corrDesc.trim(),
+          source_evidence_checked: corrSourceChecked,
+        });
+        applyTeamCaseDetail(detail);
+        setSaveStatusMsg(`Koreksi terverifikasi tersimpan di Tim Admin (revisi ${detail.case_item.revision}).`);
+      } else {
+        const correction: VerifiedCorrection = {
+          id: createStableQualityId("corr"),
+          case_id: selectedCase.id,
+          run_id: activeRun.id,
+          title: corrTitle.trim(),
+          description: corrDesc.trim(),
+          approved_by: userKey,
+          approved_at: new Date().toISOString(),
+          source_evidence_checked: corrSourceChecked,
+          status: "approved",
+          version: caseCorrections.length + 1,
+          supersedes_correction_id: null,
+          created_at: new Date().toISOString(),
+          schema_version: QUALITY_SCHEMA_VERSION,
+        };
+        await repository.addCorrection(correction);
+      }
       setCorrTitle("");
       setCorrDesc("");
       setCorrSourceChecked(false);
@@ -517,7 +803,19 @@ export default function ResponseQualityLab({
   const handleRevokeCorrection = async (correctionId: string) => {
     setCorrStatus(null);
     try {
-      await repository.revokeCorrection(correctionId, "Dicabut secara manual oleh pengguna.");
+      if (storageMode === "team_admin" && selectedCase) {
+        const detail = await serverClient.revokeCorrection(
+          selectedCase.id,
+          correctionId,
+          {
+            expected_revision: selectedCase.revision,
+            reason: "Dicabut secara manual oleh Admin.",
+          },
+        );
+        applyTeamCaseDetail(detail);
+      } else {
+        await repository.revokeCorrection(correctionId, "Dicabut secara manual oleh pengguna.");
+      }
       setCorrStatus("Status koreksi dicabut dengan jejak riwayat.");
       await loadAll();
     } catch (err) {
@@ -526,12 +824,58 @@ export default function ResponseQualityLab({
   };
 
   const handleDeleteCase = async (caseId: string) => {
+    if (storageMode === "team_admin") return; // No permanent delete in Team Admin mode
     try {
       await repository.deleteCase(caseId, { confirmed: true });
       setConfirmDeleteId(null);
       await loadAll();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Gagal menghapus kasus.");
+    }
+  };
+
+  const handleArchiveOrRestoreCase = async (mode: "archive" | "restore") => {
+    if (storageMode !== "team_admin" || !selectedCase) return;
+    setErrorMsg(null);
+    try {
+      const payload = {
+        expected_revision: selectedCase.revision,
+        confirmed: true,
+        reason: archiveReason.trim() || undefined,
+      };
+      const detail =
+        mode === "archive"
+          ? await serverClient.archiveCase(selectedCase.id, payload)
+          : await serverClient.restoreCase(selectedCase.id, payload);
+      applyTeamCaseDetail(detail);
+      setConfirmArchiveAction(null);
+      setArchiveReason("");
+      setSaveStatusMsg(
+        mode === "archive"
+          ? `Kasus diarsipkan bersama pada revisi ${detail.case_item.revision}.`
+          : `Kasus dipulihkan pada revisi ${detail.case_item.revision}.`,
+      );
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Gagal mengubah status arsip kasus.");
+    }
+  };
+
+  const handleSaveCaseEdit = async () => {
+    if (storageMode !== "team_admin" || !selectedCase) return;
+    setErrorMsg(null);
+    try {
+      const detail = await serverClient.updateCase(selectedCase.id, {
+        expected_revision: selectedCase.revision,
+        title: editTitle.trim(),
+        objective: editObjective.trim(),
+      });
+      applyTeamCaseDetail(detail);
+      setEditingCase(false);
+      setSaveStatusMsg(`Perubahan kasus tersimpan (revisi ${detail.case_item.revision}).`);
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Gagal memperbarui kasus.");
     }
   };
 
@@ -545,7 +889,53 @@ export default function ResponseQualityLab({
 
   return (
     <div className="q-lab-root">
-      <div className="q-notice-info">{QUALITY_STORAGE_WARNING}</div>
+      <div className="q-mode-bar" role="region" aria-label="Pemilih ruang penyimpanan Quality Lab">
+        <div className="q-mode-switcher" role="tablist" aria-label="Mode penyimpanan">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={storageMode === "device"}
+            className={`q-mode-btn ${storageMode === "device" ? "active" : ""}`}
+            onClick={() => setStorageMode("device")}
+          >
+            Perangkat ini (Lokal)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={storageMode === "team_admin"}
+            className={`q-mode-btn ${storageMode === "team_admin" ? "active" : ""}`}
+            onClick={() => setStorageMode("team_admin")}
+          >
+            Tim Admin (Server Bersama)
+          </button>
+        </div>
+        <div className="q-mode-meta">
+          {storageMode === "team_admin" ? (
+            <span>
+              Profil server: <strong>{teamStatus?.profile ?? "—"}</strong> · Pembelajaran: <strong>Nonaktif</strong>
+            </span>
+          ) : (
+            <span>Ruang terisolasi per akun pada browser ini</span>
+          )}
+        </div>
+      </div>
+
+      {storageMode === "team_admin" ? (
+        <div className="q-notice-warn" role="note">
+          <div>{QUALITY_TEAM_AUDIENCE_NOTICE}</div>
+          <div style={{ marginTop: 4 }}>{QUALITY_SENSITIVE_DATA_WARNING}</div>
+        </div>
+      ) : (
+        <div className="q-notice-info">{QUALITY_STORAGE_WARNING}</div>
+      )}
+
+      {saveStatusMsg && (
+        <div className="q-status-ok" role="status">
+          {saveStatusMsg}
+        </div>
+      )}
+
       {errorMsg && (
         <div className="q-status-err" role="alert">
           {errorMsg}{" "}
@@ -595,6 +985,9 @@ export default function ResponseQualityLab({
         <AdminTestPanel
           userKey={userKey}
           workspaceKey={workspaceKey}
+          storageMode={storageMode}
+          onStorageModeChange={setStorageMode}
+          serverClient={serverClient}
           onCaseSaved={() => {
             void loadAll();
             setLabView("cases");
@@ -603,6 +996,8 @@ export default function ResponseQualityLab({
       ) : labView === "exchange" ? (
         <EvaluationExchange
           repository={repository}
+          storageMode={storageMode}
+          serverClient={serverClient}
           selectedCase={selectedCase}
           selectedRun={activeRun}
           existingAssessments={activeRunAssessments}
@@ -769,6 +1164,19 @@ export default function ResponseQualityLab({
                   title="Sampai tanggal"
                 />
               </div>
+              {storageMode === "team_admin" && (
+                <label className="q-check-item">
+                  <input
+                    type="checkbox"
+                    checked={includeArchived}
+                    onChange={(e) => {
+                      setIncludeArchived(e.target.checked);
+                      setTeamPage(1);
+                    }}
+                  />
+                  <span>Tampilkan kasus yang diarsipkan</span>
+                </label>
+              )}
               {selectedReplayCaseIds.length > 0 && (
                 <button
                   type="button"
@@ -792,8 +1200,11 @@ export default function ResponseQualityLab({
             ) : (
               <div className="q-case-list">
                 {filteredCases.map((c) => {
-                  const rCount = runs.filter((r) => r.case_id === c.id).length;
-                  const aCount = assessments.filter((a) => a.case_id === c.id).length;
+                  const summary = storageMode === "team_admin"
+                    ? teamSummaries.find((s) => s.id === c.id)
+                    : undefined;
+                  const rCount = summary ? summary.run_count : runs.filter((r) => r.case_id === c.id).length;
+                  const aCount = summary ? summary.assessment_count : assessments.filter((a) => a.case_id === c.id).length;
                   const checked = selectedReplayCaseIds.includes(c.id);
                   return (
                     <div key={c.id} className={`q-case-item ${c.id === selectedCaseId ? "active" : ""}`}>
@@ -809,10 +1220,14 @@ export default function ResponseQualityLab({
                           style={{ flex: 1, textAlign: "left", background: "none", border: "none", padding: 0, cursor: "pointer", color: "inherit" }}
                           onClick={() => setSelectedCaseId(c.id)}
                         >
-                          <strong>{c.title}</strong>
+                          <strong>
+                            {c.title}
+                            {c.archived_at && <span className="q-archive-badge">Arsip</span>}
+                          </strong>
                           <div>
                             <small>
                               {c.theme} · {c.origin} · {rCount} putaran · {aCount} penilaian
+                              {c.updated_by_label ? ` · Oleh ${c.updated_by_label}` : ""}
                             </small>
                           </div>
                         </button>
@@ -820,6 +1235,29 @@ export default function ResponseQualityLab({
                     </div>
                   );
                 })}
+                {storageMode === "team_admin" && (teamPage > 1 || teamHasMore) && (
+                  <div className="q-pagination-row">
+                    <button
+                      type="button"
+                      className="q-btn"
+                      disabled={teamPage <= 1}
+                      onClick={() => setTeamPage((p) => Math.max(1, p - 1))}
+                    >
+                      Sebelumnya
+                    </button>
+                    <small className="q-muted">
+                      Hal. {teamPage} (total {teamTotal})
+                    </small>
+                    <button
+                      type="button"
+                      className="q-btn"
+                      disabled={!teamHasMore}
+                      onClick={() => setTeamPage((p) => p + 1)}
+                    >
+                      Berikutnya
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </aside>
@@ -831,14 +1269,19 @@ export default function ResponseQualityLab({
               <>
                 <div className="q-detail-header">
                   <div>
-                    <h2>{selectedCase.title}</h2>
+                    <h2>
+                      {selectedCase.title}
+                      {selectedCase.archived_at && <span className="q-archive-badge">Diarsipkan</span>}
+                    </h2>
                     <p className="q-muted">
-                      {selectedCase.theme} · {selectedCase.task_type} · Asal: {selectedCase.origin}
+                      {selectedCase.theme} · {selectedCase.task_type} · Asal: {selectedCase.origin} · Rev #{selectedCase.revision}
+                      {selectedCase.created_by_label && ` · Dibuat: ${selectedCase.created_by_label}`}
+                      {selectedCase.updated_by_label && ` · Diubah: ${selectedCase.updated_by_label}`}
                       {selectedCase.origin === "historical_import" && " · Data historis terbatas (UNVERIFIED)"}
                     </p>
                   </div>
                   <div className="q-toolbar-row">
-                    {baselineRun && (
+                    {baselineRun && !selectedCase.archived_at && (
                       <button
                         type="button"
                         className="q-btn primary"
@@ -849,7 +1292,40 @@ export default function ResponseQualityLab({
                         {replaying ? "Menjalankan Uji Ulang…" : "Pratinjau & Uji Ulang"}
                       </button>
                     )}
-                    {confirmDeleteId === selectedCase.id ? (
+                    {storageMode === "team_admin" ? (
+                      <>
+                        {!selectedCase.archived_at && (
+                          <button
+                            type="button"
+                            className="q-btn"
+                            onClick={() => {
+                              setEditTitle(selectedCase.title);
+                              setEditObjective(selectedCase.objective);
+                              setEditingCase((prev) => !prev);
+                            }}
+                          >
+                            Ubah Metadata
+                          </button>
+                        )}
+                        {selectedCase.archived_at ? (
+                          <button
+                            type="button"
+                            className="q-btn primary"
+                            onClick={() => setConfirmArchiveAction("restore")}
+                          >
+                            Pulihkan Kasus
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="q-btn"
+                            onClick={() => setConfirmArchiveAction("archive")}
+                          >
+                            Arsipkan Kasus
+                          </button>
+                        )}
+                      </>
+                    ) : confirmDeleteId === selectedCase.id ? (
                       <>
                         <button type="button" className="q-btn danger" onClick={() => void handleDeleteCase(selectedCase.id)}>
                           Konfirmasi Hapus Kasus
@@ -865,6 +1341,78 @@ export default function ResponseQualityLab({
                     )}
                   </div>
                 </div>
+
+                {storageMode === "team_admin" && editingCase && (
+                  <div className="q-section-card" role="region" aria-label="Ubah metadata kasus tim">
+                    <h3>Ubah Metadata Kasus (Rev #{selectedCase.revision})</h3>
+                    <p className="q-muted">
+                      Mengubah metadata kasus tidak mengubah jawaban asli atau bukti putaran historis.
+                    </p>
+                    <div className="q-form-grid">
+                      <input
+                        type="text"
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        aria-label="Judul kasus"
+                      />
+                      <input
+                        type="text"
+                        value={editObjective}
+                        onChange={(e) => setEditObjective(e.target.value)}
+                        aria-label="Tujuan kasus"
+                      />
+                    </div>
+                    <div className="q-toolbar-row" style={{ marginTop: 8 }}>
+                      <button type="button" className="q-btn primary" onClick={() => void handleSaveCaseEdit()}>
+                        Simpan Perubahan
+                      </button>
+                      <button type="button" className="q-btn" onClick={() => setEditingCase(false)}>
+                        Batal
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {storageMode === "team_admin" && confirmArchiveAction && (
+                  <div className="q-notice-warn" role="alert">
+                    <div>
+                      <strong>
+                        {confirmArchiveAction === "archive"
+                          ? "Konfirmasi Arsipkan Kasus Tim:"
+                          : "Konfirmasi Pulihkan Kasus Tim:"}
+                      </strong>{" "}
+                      {confirmArchiveAction === "archive"
+                        ? "Kasus disembunyikan dari daftar aktif seluruh Admin dan tetap dapat dipulihkan (tanpa hapus permanen)."
+                        : "Kasus akan kembali aktif dan terlihat bersama oleh seluruh Admin."}
+                    </div>
+                    <div className="q-toolbar-row" style={{ marginTop: 8 }}>
+                      <input
+                        type="text"
+                        value={archiveReason}
+                        onChange={(e) => setArchiveReason(e.target.value)}
+                        placeholder="Alasan arsip/pemulihan (opsional)…"
+                        style={{ flex: 1 }}
+                      />
+                      <button
+                        type="button"
+                        className="q-btn primary"
+                        onClick={() => void handleArchiveOrRestoreCase(confirmArchiveAction)}
+                      >
+                        {confirmArchiveAction === "archive" ? "Konfirmasi Arsipkan" : "Konfirmasi Pulihkan"}
+                      </button>
+                      <button
+                        type="button"
+                        className="q-btn"
+                        onClick={() => {
+                          setConfirmArchiveAction(null);
+                          setArchiveReason("");
+                        }}
+                      >
+                        Batal
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="q-section-card">
                   <strong>Pertanyaan:</strong>
@@ -882,20 +1430,28 @@ export default function ResponseQualityLab({
                     <h3>Pratinjau &amp; Konfirmasi Uji Ulang ({replayTargets.length} kasus)</h3>
                     <p className="q-muted">
                       Pengujian ulang akan dikirim berurutan melalui <code>/api/chat/stream</code> pada ruang terisolasi (<code>eval_replay_*</code>) dengan mode capture opt-in.
+                      Kolom versi dikosongkan secara default (tidak menyalin versi putaran lama); biarkan kosong bila bukti versi tidak diketahui (<code>unknown</code>).
                     </p>
                     <div className="q-form-grid">
                       <input
                         type="text"
+                        value={replayAppVersion}
+                        onChange={(e) => setReplayAppVersion(e.target.value)}
+                        placeholder="Versi Aplikasi (opsional, manual; kosong = unknown)"
+                        aria-label="Versi aplikasi untuk uji ulang"
+                      />
+                      <input
+                        type="text"
                         value={replayBuildId}
                         onChange={(e) => setReplayBuildId(e.target.value)}
-                        placeholder="Label Build (opsional, mis. build-v2.1)"
+                        placeholder="Label Build (opsional, manual; kosong = unknown)"
                         aria-label="Label build untuk uji ulang"
                       />
                       <input
                         type="text"
                         value={replayCorpusVersion}
                         onChange={(e) => setReplayCorpusVersion(e.target.value)}
-                        placeholder="Versi Korpus (opsional, samakan dgn acuan agar sebanding)"
+                        placeholder="Versi Korpus (opsional, manual; kosong = unknown)"
                         aria-label="Versi korpus untuk uji ulang"
                       />
                     </div>
@@ -1060,6 +1616,20 @@ export default function ResponseQualityLab({
                     <h3>
                       Penilaian Independen — Putaran #{activeRun.run_number} ({activeRun.evidence_completeness})
                     </h3>
+                    <div className="q-redaction-summary" style={{ marginBottom: 8 }}>
+                      <strong>Metadata Putaran #{activeRun.run_number}:</strong>{" "}
+                      Profil: <code>{activeRun.metadata.profile.value}</code> · Model:{" "}
+                      <code>{activeRun.metadata.model.value}</code> · Versi Aplikasi:{" "}
+                      <code>{activeRun.metadata.app_version?.value ?? "unknown"}</code> (
+                      {formatProvenanceBadge(activeRun.metadata.app_version?.provenance)}) · Build:{" "}
+                      <code>{activeRun.metadata.build_id.value}</code> (
+                      {formatProvenanceBadge(activeRun.metadata.build_id.provenance)}) · Korpus:{" "}
+                      <code>{activeRun.metadata.corpus_version.value}</code> (
+                      {formatProvenanceBadge(activeRun.metadata.corpus_version.provenance)}) · Durasi:{" "}
+                      <code>{activeRun.metadata.total_ms.value != null ? `${activeRun.metadata.total_ms.value} ms` : "—"}</code> · Sitasi:{" "}
+                      <code>{activeRun.sources?.length ?? 0}</code>
+                      {activeRun.created_by_label ? ` · Dicatat oleh: ${activeRun.created_by_label}` : ""}
+                    </div>
                     {disagreement && (
                       <p className={disagreement.has_disagreement ? "q-notice-warn" : "q-muted"}>
                         {disagreement.note}
@@ -1076,6 +1646,8 @@ export default function ResponseQualityLab({
                               <div className="q-eval-card-head">
                                 <strong>
                                   {a.evaluator_label} (v{a.version} · {a.evaluator_role})
+                                  {a.actor_label ? ` · Sesi: ${a.actor_label}` : ""}
+                                  {a.entry_source ? ` · Asal: ${a.entry_source}` : ""}
                                 </strong>
                                 <span className={`q-verdict is-${guard.effective_verdict.toLowerCase().replace(/\s+/g, "-")}`}>
                                   {guard.effective_verdict}
@@ -1150,7 +1722,10 @@ export default function ResponseQualityLab({
                         {activeRunFeedbacks.map((fb) => (
                           <div key={fb.id} className="q-feedback-item">
                             <div className="q-muted">
-                              <strong>{fb.author_label}</strong> ({fb.author_role}) ·{" "}
+                              <strong>{fb.author_label}</strong> ({fb.author_role}
+                              {fb.version > 1 ? ` · v${fb.version}` : ""})
+                              {fb.actor_label ? ` · Pelaku: ${fb.actor_label}` : ""}
+                              {fb.entry_source ? ` · Asal: ${fb.entry_source}` : ""} ·{" "}
                               {fb.optional_score != null ? `Skor opsional: ${fb.optional_score}/10` : "Tanpa skor numerik"}
                             </div>
                             <p>{fb.original_narrative}</p>
@@ -1327,6 +1902,25 @@ export default function ResponseQualityLab({
                       </button>
                     </div>
                     {corrStatus && <p className="q-status-ok">{corrStatus}</p>}
+                  </div>
+                )}
+
+                {storageMode === "team_admin" && (
+                  <div className="q-section-card" role="region" aria-label="Riwayat perubahan kasus tim">
+                    <h3>Riwayat Perubahan Tim ({auditEvents.length})</h3>
+                    {auditEvents.length === 0 ? (
+                      <p className="q-muted">Belum ada catatan riwayat perubahan.</p>
+                    ) : (
+                      <ul className="q-history-list">
+                        {auditEvents.map((evt) => (
+                          <li key={evt.id}>
+                            <strong>{evt.action}</strong> ({evt.entity_type} · Rev #{evt.case_revision}) · Oleh{" "}
+                            <strong>{evt.actor_label}</strong> ·{" "}
+                            <time>{new Date(evt.created_at).toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })} WIB</time>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
                 )}
               </>

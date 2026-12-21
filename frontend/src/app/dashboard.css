@@ -520,3 +520,70 @@
   border-color: var(--border-subtle);
   cursor: not-allowed;
 }
+
+/* Batch 13E — Centralized Team Quality Lab controls (Jakarta SmartTax theme-aligned) */
+.q-mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--jst-border);
+  background: var(--jst-card);
+}
+.q-mode-switcher {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.q-mode-btn {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--jst-border);
+  background: transparent;
+  color: var(--jst-ink);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.q-mode-btn:hover:not(.active) {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-interactive);
+}
+.q-mode-btn.active {
+  background: var(--brand-primary);
+  border-color: var(--brand-primary);
+  color: var(--on-primary);
+}
+.q-mode-meta {
+  font-size: 12px;
+  color: var(--jst-muted);
+}
+.q-archive-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--jst-border);
+  color: var(--jst-muted);
+  vertical-align: middle;
+}
+.q-pagination-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+}
+.q-history-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}

@@ -222,9 +222,17 @@ export type ReplayApiFetch = (path: string, options?: RequestInit) => Promise<Re
 export interface ReplayCaseOptions {
   apiFetchImpl: ReplayApiFetch;
   repository?: QualityRepository;
+  /** Optional custom persistence hook (e.g. Team Admin server API) instead of local IndexedDB. */
+  persistRun?: (run: EvaluationRun) => Promise<EvaluationRun | void>;
+  /** Optional explicit next run number when repository is not used. */
+  nextRunNumber?: number;
   signal?: AbortSignal;
   idleTimeoutMs?: number;
+  /** Optional manual release version for the replay run (NEVER copied from baseline). */
+  appVersion?: string;
+  /** Optional manual build label for the replay run (NEVER copied from baseline). */
   buildId?: string;
+  /** Optional manual corpus version for the replay run (NEVER copied from baseline). */
   corpusVersion?: string;
   model?: string;
 }
@@ -249,7 +257,9 @@ export async function replayCaseViaActualChat(
   const isolatedRoomId = createIsolatedReplayRoomId(caseItem.id);
   const existingRuns = options.repository ? await options.repository.listRuns(caseItem.id) : [baselineRun];
   const nextRunNumber =
-    existingRuns.reduce((max, r) => Math.max(max, r.run_number), 0) + 1;
+    typeof options.nextRunNumber === 'number' && options.nextRunNumber > 0
+      ? options.nextRunNumber
+      : existingRuns.reduce((max, r) => Math.max(max, r.run_number), 0) + 1;
 
   const selectedContext = baselineRun.selected_context || [];
   const contextLimitationNote =
@@ -293,12 +303,27 @@ export async function replayCaseViaActualChat(
       terminalError: `HTTP ${response.status}`,
       donePayload: null,
       startedAtIso,
+      metadataOverrides: {
+        app_version: options.appVersion?.trim()
+          ? { value: options.appVersion.trim(), provenance: 'user_input' }
+          : { value: 'unknown', provenance: 'unknown' },
+        build_id: options.buildId?.trim()
+          ? { value: options.buildId.trim(), provenance: 'user_input' }
+          : { value: 'unknown', provenance: 'unknown' },
+        corpus_version: options.corpusVersion?.trim()
+          ? { value: options.corpusVersion.trim(), provenance: 'user_input' }
+          : { value: 'unknown', provenance: 'unknown' },
+      },
     });
-    if (options.repository) {
+    let savedFailedRun = failedRun;
+    if (options.persistRun) {
+      const persisted = await options.persistRun(failedRun);
+      if (persisted) savedFailedRun = persisted;
+    } else if (options.repository) {
       await options.repository.saveRun(failedRun);
     }
     return {
-      run: failedRun,
+      run: savedFailedRun,
       isolated_room_id: isolatedRoomId,
       endpoint_called: '/api/chat/stream',
       context_limitation_note: contextLimitationNote,
@@ -350,12 +375,16 @@ export async function replayCaseViaActualChat(
     donePayload,
     startedAtIso,
     metadataOverrides: {
-      ...(options.buildId
-        ? { build_id: { value: options.buildId, provenance: 'user_input' } }
-        : {}),
-      ...(options.corpusVersion
-        ? { corpus_version: { value: options.corpusVersion, provenance: 'user_input' } }
-        : {}),
+      // NEVER copy app_version, build_id, or corpus_version from baselineRun.
+      app_version: options.appVersion?.trim()
+        ? { value: options.appVersion.trim(), provenance: 'user_input' }
+        : { value: 'unknown', provenance: 'unknown' },
+      build_id: options.buildId?.trim()
+        ? { value: options.buildId.trim(), provenance: 'user_input' }
+        : { value: 'unknown', provenance: 'unknown' },
+      corpus_version: options.corpusVersion?.trim()
+        ? { value: options.corpusVersion.trim(), provenance: 'user_input' }
+        : { value: 'unknown', provenance: 'unknown' },
     },
   });
 
@@ -363,12 +392,16 @@ export async function replayCaseViaActualChat(
     run.automated_checks = runAutomatedMechanicalChecks(caseItem, run);
   }
 
-  if (options.repository) {
+  let savedRun = run;
+  if (options.persistRun) {
+    const persisted = await options.persistRun(run);
+    if (persisted) savedRun = persisted;
+  } else if (options.repository) {
     await options.repository.saveRun(run);
   }
 
   return {
-    run,
+    run: savedRun,
     isolated_room_id: isolatedRoomId,
     endpoint_called: '/api/chat/stream',
     context_limitation_note: contextLimitationNote,

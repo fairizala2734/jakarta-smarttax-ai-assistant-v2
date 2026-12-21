@@ -3,12 +3,16 @@
 import React, { useRef, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { readChatNdjsonStream } from "@/lib/chatStreamReader";
-import type { EvaluationTrace } from "@/types/responseQuality";
+import type { EvaluationTrace, QualityStorageMode } from "@/types/responseQuality";
+import type { QualityServerClient } from "@/lib/qualityServer";
 import EvaluationDialog from "./EvaluationDialog";
 
 export interface AdminTestPanelProps {
   userKey: string;
   workspaceKey?: string;
+  storageMode?: QualityStorageMode;
+  onStorageModeChange?: (mode: QualityStorageMode) => void;
+  serverClient?: QualityServerClient;
   onCaseSaved: () => void;
 }
 
@@ -20,6 +24,9 @@ export interface AdminTestPanelProps {
 export default function AdminTestPanel({
   userKey,
   workspaceKey = "default",
+  storageMode = "device",
+  onStorageModeChange,
+  serverClient,
   onCaseSaved,
 }: AdminTestPanelProps) {
   const [question, setQuestion] = useState("");
@@ -177,6 +184,9 @@ export default function AdminTestPanel({
           onClose={() => setDialogOpen(false)}
           userKey={userKey}
           workspaceKey={workspaceKey}
+          storageMode={storageMode}
+          onStorageModeChange={onStorageModeChange}
+          serverClient={serverClient}
           roomId={meta.room_id || null}
           theme={theme}
           assistantMessage={{

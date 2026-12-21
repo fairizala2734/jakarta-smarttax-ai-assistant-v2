@@ -357,6 +357,7 @@ export default function IntelligenceAuditDashboard({
         {page === "quality_lab" && (
           <ResponseQualityLab
             userKey={memoryUser?.id || "local-user"}
+            userRole={memoryUser?.role}
             workspaceKey="default"
           />
         )}

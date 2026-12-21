@@ -204,3 +204,43 @@ node dist/auth/account-setup.cli.js --help
    - Bersihkan `$env:JST_OPERATOR_DATABASE_URL` dari sesi shell setelah selesai.
    - Uji login Admin di `http://localhost:3002`, cek sidebar, room lama & baru, `pinned`/`saved`, sitasi, dan pastikan akun User tidak dapat melihat atau mengubah riwayat Admin.
    - **Rollback:** Kegagalan sebelum `COMMIT` otomatis di-`ROLLBACK`. Jika terjadi kegagalan setelah `COMMIT`, pulihkan hanya melalui operator berizin dari backup teruji di target terisolasi; jangan pernah membuka kembali bypass login sebagai pemulihan.
+
+## Quality Lab Terpusat Tim Admin (Batch 13E — Opsi B)
+
+Batch 13E menyediakan wadah PostgreSQL terpusat per instance JST agar seluruh **Admin aktif** dapat bekerja bersama pada ruang evaluasi tim tanpa mengaktifkan fitur pembelajaran.
+
+- **Status Fitur Aktif (13E):**
+  - Penyimpanan PostgreSQL bersama untuk kasus uji tim, putaran uji (`runs`), penilaian multi-evaluator (`assessments`), narasi manusia (`feedbacks`), koreksi terverifikasi (`corrections`), perbandingan (`comparisons`), riwayat perubahan (`audit_events`), dan kunci idempoten (`idempotency_keys`).
+  - Pemisahan tegas mode **Perangkat ini (IndexedDB lokal)** dan **Tim Admin (PostgreSQL bersama)**. Kegagalan server tidak pernah mengalihkan penyimpanan secara diam-diam ke perangkat.
+  - Tidak ada penghapusan permanen kasus tim melalui UI maupun API; kasus tim dikelola melalui **Arsipkan** dan **Pulihkan** dengan konfirmasi eksplisit serta proteksi konflik versi (`409 Conflict`).
+  - Seluruh catatan tim pada 13E ditetapkan server dengan `entry_source = "internal_admin"`. Klaim `simulated_user` atau `real_user` (termasuk pada payload bersarang) ditolak oleh server tanpa mutasi.
+- **Status Fitur Belum Aktif (Roadmap 13F–13K & Gelombang 3):**
+  - **Simulasi evaluator otomatis, impor history chat ke ruang tim, Experience Memory, Continual Learning, fine-tuning, dan Reinforcement Learning BELUM AKTIF pada 13E.**
+  - Tidak ada tugas latar pembelajaran, tidak ada penyisipan materi evaluasi ke prompt chat, dan tidak ada pengiriman otomatis percakapan pribadi atau reaksi lokal ke `/api/admin/quality`.
+- **Pemasangan Manual & Rollback Aman:**
+  - Migrasi `backend/src/db/migrations/0015_quality_lab.sql` bersifat aditif, idempoten, tidak pernah dijalankan otomatis saat startup, dan tidak menyentuh `documents`, `document_chunks`, maupun kolom/indeks `pgvector`.
+  - Sebelum menerapkan `0015_quality_lab.sql`, buat backup penuh (`pg_dump`) dan uji terlebih dahulu pada salinan database terisolasi dengan profil `AI_PROFILE` yang sama.
+  - Jika migrasi `0015_quality_lab.sql` belum diterapkan, API Tim Admin mengembalikan `503 Service Unavailable` dan pengguna tetap dapat memakai mode **Perangkat ini**. Untuk rollback, jangan menghapus data evaluasi tim secara destruktif; gunakan backup terverifikasi atau nonaktifkan akses mode Tim Admin.
+- **Batas Data, Peran, Trash & Privasi:**
+  - Hanya Admin aktif (`role = admin`, `status = active`, tidak dinonaktifkan/Trash) yang dapat mengakses `/api/admin/quality/*`, dengan pemeriksaan sesi, `Origin`, dan `X-CSRF-Token`.
+  - Seluruh Admin aktif saat ini dan mendatang pada instance yang sama dapat membaca kasus, bukti, dan catatan tim. Jangan menyimpan data pribadi/sensitif atau tautan chat pribadi ke ruang tim.
+  - Jika Admin pembuat dihapus permanen melalui **Trash (purge)**, seluruh kasus, putaran, bukti, dan riwayat tim tetap utuh (`ON DELETE SET NULL`), sementara atribusi aktor yang hilang ditampilkan sebagai **`Admin terhapus`**. Chat pribadi tetap terisolasi dan tidak pernah dibagikan lintas Admin.
+  - Impor historis dan cadangan/pemulihan berkas lokal tetap dibatasi pada mode **Perangkat ini** sampai Batch 13F.
+- **Metadata Versi per Putaran & Batas Verifikasi:**
+  - Setiap putaran menyimpan `app_version`, `build_id`, dan `corpus_version` beserta asal buktinya (`provenance`).
+  - Data lama atau putaran tanpa bukti versi tetap tercatat `unknown`. Input manual oleh Admin dicatat sebagai `user_input` (tidak pernah disahkan sebagai bukti server), dan uji ulang (`replay`) membuat putaran baru tanpa menyalin versi/build/korpus dari putaran acuan.
+- **Rancangan Kontrak Pertukaran Batch 13F (Dokumentasi — Belum Aktif):**
+  - Pada tahap 13F mendatang, satu target putaran (`run_id`) dapat menerima dua suara evaluator independen (`antigravity` dan `codex`) pada penugasan terpisah, tanpa masuk ke statistik kepuasan pengguna nyata (`real_user`). Contoh struktur sintetis:
+    ```json
+    {
+      "contract_status": "planned_13f_inactive_in_13e",
+      "target_run_id": "00000000-0000-4000-8000-000000000101",
+      "independent_votes": [
+        { "evaluator_id": "antigravity", "source_channel": "simulated_user", "verdict": "PASS WITH NOTES" },
+        { "evaluator_id": "codex", "source_channel": "simulated_user", "verdict": "FAIL" }
+      ],
+      "excluded_from_real_user_metrics": true
+    }
+    ```
+- **Uji Terisolasi Sebelum Deployment:**
+  - Uji pada salinan database terisolasi: backup & restore, penerapan `0015_quality_lab.sql`, `ON DELETE SET NULL` saat purge akun Admin, rollback transaksi, konkurensi PostgreSQL dua sesi Admin, uji browser dua akun & dua perangkat, serta uji live `original`/`lite`.

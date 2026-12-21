@@ -12,6 +12,7 @@ import { CalculatorModule } from './calculator/calculator.module';
 import { InferenceModule } from './inference/inference.module';
 import { ConversationsModule } from './conversations/conversations.module';
 import { ChatModule } from './chat/chat.module';
+import { QualityModule } from './quality/quality.module';
 
 @Module({
   imports: [
@@ -25,6 +26,7 @@ import { ChatModule } from './chat/chat.module';
     InferenceModule,
     ConversationsModule,
     ChatModule,
+    QualityModule,
   ],
   providers: [
     {

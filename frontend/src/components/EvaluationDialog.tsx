@@ -10,6 +10,7 @@ import {
   HumanAuthorRole,
   HumanFeedback,
   QUALITY_SCHEMA_VERSION,
+  QualityStorageMode,
   TaskType,
 } from "../types/responseQuality";
 import { createStableQualityId } from "../lib/qualityRubric";
@@ -23,6 +24,11 @@ import {
   createIndexedDbQualityStorageAdapter,
   QualityRepository,
 } from "../lib/qualityRepository";
+import {
+  QUALITY_SENSITIVE_DATA_WARNING,
+  QUALITY_TEAM_AUDIENCE_NOTICE,
+  QualityServerClient,
+} from "../lib/qualityServer";
 import { runAutomatedMechanicalChecks } from "../lib/qualityReplay";
 
 export interface EvaluationDialogProps {
@@ -30,6 +36,9 @@ export interface EvaluationDialogProps {
   onClose: () => void;
   userKey?: string;
   workspaceKey?: string;
+  storageMode?: QualityStorageMode;
+  onStorageModeChange?: (mode: QualityStorageMode) => void;
+  serverClient?: QualityServerClient;
   roomId: string | null;
   theme: string;
   assistantMessage: ChatTurnMessageLike;
@@ -60,6 +69,9 @@ export default function EvaluationDialog({
   onClose,
   userKey = "local-user",
   workspaceKey = "default",
+  storageMode: controlledStorageMode = "device",
+  onStorageModeChange,
+  serverClient: providedServerClient,
   roomId,
   theme,
   assistantMessage,
@@ -72,8 +84,13 @@ export default function EvaluationDialog({
 }: EvaluationDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const defaultServerClientRef = useRef<QualityServerClient | null>(null);
+  const serverClient =
+    providedServerClient ??
+    (defaultServerClientRef.current ??= new QualityServerClient());
 
-  const [existingCases, setExistingCases] = useState<EvaluationCase[]>([]);
+  const [storageMode, setStorageMode] = useState<QualityStorageMode>(controlledStorageMode);
+  const [existingCases, setExistingCases] = useState<Array<{ id: string; title: string; theme: string }>>([]);
   const [targetMode, setTargetMode] = useState<"new" | "existing">("new");
   const [selectedCaseId, setSelectedCaseId] = useState<string>("");
   const [selectedQuestionId, setSelectedQuestionId] = useState<string>(
@@ -88,6 +105,7 @@ export default function EvaluationDialog({
   const [authorLabel, setAuthorLabel] = useState<string>("Pengembang");
   const [narrative, setNarrative] = useState<string>("");
   const [optionalScoreRaw, setOptionalScoreRaw] = useState<string>("");
+  const [appVersion, setAppVersion] = useState<string>("");
   const [buildId, setBuildId] = useState<string>("");
   const [corpusVersion, setCorpusVersion] = useState<string>("");
   const [expectedSourcesRaw, setExpectedSourcesRaw] = useState<string>("");
@@ -96,7 +114,21 @@ export default function EvaluationDialog({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    setStorageMode(controlledStorageMode);
+  }, [controlledStorageMode]);
+
+  const handleModeSelect = (nextMode: QualityStorageMode) => {
+    setStorageMode(nextMode);
+    onStorageModeChange?.(nextMode);
+    setExistingCases([]);
+    setSelectedCaseId("");
+    setErrorMsg(null);
+  };
+
+  useEffect(() => {
     if (!open) return;
+    let cancelled = false;
+    const ac = new AbortController();
     const defaultQuestion =
       pairedUserMessage?.content ||
       candidateUserMessages[candidateUserMessages.length - 1]?.content ||
@@ -109,30 +141,61 @@ export default function EvaluationDialog({
     setErrorMsg(null);
     setNarrative("");
     setOptionalScoreRaw("");
+    setAppVersion("");
+    setBuildId("");
+    setCorpusVersion("");
 
-    const repo = new QualityRepository(
-      createIndexedDbQualityStorageAdapter(userKey, workspaceKey),
-      userKey,
-      workspaceKey,
-    );
-    repo
-      .listCases()
-      .then((cases) => {
-        setExistingCases(cases);
-        if (cases.length > 0 && !selectedCaseId) {
-          setSelectedCaseId(cases[0].id);
-        }
-      })
-      .catch(() => setExistingCases([]));
+    if (storageMode === "team_admin") {
+      serverClient
+        .listCases({ page: 1, pageSize: 50, includeArchived: false }, ac.signal)
+        .then((res) => {
+          if (cancelled) return;
+          const items = res.items.map((c) => ({ id: c.id, title: c.title, theme: c.theme }));
+          setExistingCases(items);
+          setSelectedCaseId((prev) =>
+            prev && items.some((i) => i.id === prev) ? prev : items[0]?.id ?? "",
+          );
+        })
+        .catch((err) => {
+          if (cancelled || (err as Error)?.name === "AbortError") return;
+          setExistingCases([]);
+          setErrorMsg(
+            err instanceof Error
+              ? err.message
+              : "Gagal memuat daftar kasus Tim Admin. Mode penyimpanan tidak dialihkan ke perangkat.",
+          );
+        });
+    } else {
+      const repo = new QualityRepository(
+        createIndexedDbQualityStorageAdapter(userKey, workspaceKey),
+        userKey,
+        workspaceKey,
+      );
+      repo
+        .listCases()
+        .then((cases) => {
+          if (cancelled) return;
+          const items = cases.map((c) => ({ id: c.id, title: c.title, theme: c.theme }));
+          setExistingCases(items);
+          setSelectedCaseId((prev) =>
+            prev && items.some((i) => i.id === prev) ? prev : items[0]?.id ?? "",
+          );
+        })
+        .catch(() => {
+          if (!cancelled) setExistingCases([]);
+        });
+    }
 
     const focusTimer = setTimeout(() => {
       titleInputRef.current?.focus();
     }, 30);
 
     return () => {
+      cancelled = true;
+      ac.abort();
       clearTimeout(focusTimer);
     };
-  }, [open, pairedUserMessage, candidateUserMessages, capturedTrace, userKey, workspaceKey]);
+  }, [open, pairedUserMessage, candidateUserMessages, capturedTrace, userKey, workspaceKey, storageMode, serverClient]);
 
   useEffect(() => {
     if (!open) return;
@@ -185,65 +248,15 @@ export default function EvaluationDialog({
 
     setSaving(true);
     try {
-      const repo = new QualityRepository(
-        createIndexedDbQualityStorageAdapter(userKey, workspaceKey),
-        userKey,
-        workspaceKey,
-      );
-      await repo.syncVersion();
-
       const nowIso = new Date().toISOString();
-      let caseItem: EvaluationCase;
-      let isNewCase = false;
-
-      if (targetMode === "existing" && selectedCaseId) {
-        const found = await repo.getCase(selectedCaseId);
-        if (!found) {
-          throw new Error("Kasus yang dipilih tidak ditemukan. Coba muat ulang.");
-        }
-        caseItem = found;
-      } else {
-        isNewCase = true;
-        const parsedExpectedSources = expectedSourcesRaw
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const expectedCalc = expectedCalcTotal.trim()
-          ? { total: expectedCalcTotal.trim() }
-          : null;
-        caseItem = {
-          id: createStableQualityId("case"),
-          title: caseTitle.trim() || activeUserMessage.content.slice(0, 72),
-          objective: caseObjective.trim() || "Evaluasi kualitas jawaban aktual JST.",
-          question: activeUserMessage.content.trim(),
-          theme: theme || "PBB-P2",
-          task_type: taskType,
-          origin,
-          success_criteria: [],
-          expected_sources: parsedExpectedSources,
-          expected_calculator: expectedCalc,
-          requires_partial_disclosure: taskType === "partial_source",
-          tags: [theme || "PBB-P2", taskType],
-          curation: {
-            collections: [],
-            reference_run_id: null,
-            preference_pair: null,
-            approval_history: [],
-          },
-          revision: 1,
-          created_at: nowIso,
-          updated_at: nowIso,
-          schema_version: QUALITY_SCHEMA_VERSION,
-        };
-      }
-
-      const existingRuns = isNewCase ? [] : await repo.listRuns(caseItem.id);
-      const nextRunNumber = existingRuns.length + 1;
       const chosenContext = selectedContextIdx
         .map((i) => priorMessages[i])
         .filter(Boolean);
 
       const metaOverrides = {
+        app_version: appVersion.trim()
+          ? { value: appVersion.trim(), provenance: "user_input" as const }
+          : { value: "unknown", provenance: "unknown" as const },
         ...(buildId.trim()
           ? { build_id: { value: buildId.trim(), provenance: "user_input" as const } }
           : {}),
@@ -252,57 +265,92 @@ export default function EvaluationDialog({
           : {}),
       };
 
-      let run: EvaluationRun;
-      if (capturedTrace) {
-        run = buildRunFromCapturedStream({
-          caseId: caseItem.id,
-          runNumber: nextRunNumber,
-          origin: "explicit_capture",
-          roomId,
-          question: activeUserMessage.content.trim(),
-          selectedContext: chosenContext,
-          terminalStatus: "done",
-          donePayload: {
-            answer: assistantMessage.content,
-            references: assistantMessage.references,
-            model_used: assistantMessage.model_used,
-            mode_kapabilitas: assistantMessage.mode_kapabilitas,
-            request_id: assistantMessage.request_id,
-            turn_id: assistantMessage.turn_id,
-            timings: assistantMessage.timings,
-            evaluation_trace: capturedTrace,
-          },
-          startedAtIso: nowIso,
-          completedAtIso: nowIso,
-          metadataOverrides: metaOverrides,
-        });
-      } else {
-        const marked = buildRunFromMarkedTurn({
-          caseId: caseItem.id,
-          runNumber: nextRunNumber,
-          roomId,
-          assistantMessage,
-          pairedUserMessage: activeUserMessage,
-          candidateUserMessages,
-          selectedContext: chosenContext,
-          metadataOverrides: metaOverrides,
-        });
-        if (!marked.ok) {
-          throw new Error("Pertanyaan tidak dapat dipasangkan. Pilih pertanyaan dari daftar.");
+      const parsedExpectedSources = expectedSourcesRaw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const expectedCalc = expectedCalcTotal.trim()
+        ? { total: expectedCalcTotal.trim() }
+        : null;
+
+      const buildDraftCase = (): EvaluationCase => ({
+        id: createStableQualityId("case"),
+        title: caseTitle.trim() || activeUserMessage.content.slice(0, 72),
+        objective: caseObjective.trim() || "Evaluasi kualitas jawaban aktual JST.",
+        question: activeUserMessage.content.trim(),
+        theme: theme || "PBB-P2",
+        task_type: taskType,
+        origin,
+        success_criteria: [],
+        expected_sources: parsedExpectedSources,
+        expected_calculator: expectedCalc,
+        requires_partial_disclosure: taskType === "partial_source",
+        tags: [theme || "PBB-P2", taskType],
+        curation: {
+          collections: [],
+          reference_run_id: null,
+          preference_pair: null,
+          approval_history: [],
+        },
+        revision: 1,
+        created_at: nowIso,
+        updated_at: nowIso,
+        schema_version: QUALITY_SCHEMA_VERSION,
+      });
+
+      const buildDraftRun = (caseItem: EvaluationCase, nextRunNumber: number): EvaluationRun => {
+        let built: EvaluationRun;
+        if (capturedTrace) {
+          built = buildRunFromCapturedStream({
+            caseId: caseItem.id,
+            runNumber: nextRunNumber,
+            origin: "explicit_capture",
+            roomId: storageMode === "team_admin" ? null : roomId,
+            question: activeUserMessage.content.trim(),
+            selectedContext: chosenContext,
+            terminalStatus: "done",
+            donePayload: {
+              answer: assistantMessage.content,
+              references: assistantMessage.references,
+              model_used: assistantMessage.model_used,
+              mode_kapabilitas: assistantMessage.mode_kapabilitas,
+              request_id: assistantMessage.request_id,
+              turn_id: assistantMessage.turn_id,
+              timings: assistantMessage.timings,
+              evaluation_trace: capturedTrace,
+            },
+            startedAtIso: nowIso,
+            completedAtIso: nowIso,
+            metadataOverrides: metaOverrides,
+          });
+        } else {
+          const marked = buildRunFromMarkedTurn({
+            caseId: caseItem.id,
+            runNumber: nextRunNumber,
+            roomId: storageMode === "team_admin" ? null : roomId,
+            assistantMessage,
+            pairedUserMessage: activeUserMessage,
+            candidateUserMessages,
+            selectedContext: chosenContext,
+            metadataOverrides: metaOverrides,
+          });
+          if (!marked.ok) {
+            throw new Error("Pertanyaan tidak dapat dipasangkan. Pilih pertanyaan dari daftar.");
+          }
+          built = marked.run;
         }
-        run = marked.run;
-      }
+        if (built.terminal_status === "done") {
+          built.automated_checks = runAutomatedMechanicalChecks(caseItem, built);
+        }
+        return built;
+      };
 
-      if (run.terminal_status === "done") {
-        run.automated_checks = runAutomatedMechanicalChecks(caseItem, run);
-      }
-
-      let pendingFeedback: HumanFeedback | undefined;
-      if (narrative.trim()) {
-        pendingFeedback = {
+      const buildDraftFeedback = (caseId: string, runId: string): HumanFeedback | undefined => {
+        if (!narrative.trim()) return undefined;
+        return {
           id: createStableQualityId("fb"),
-          case_id: caseItem.id,
-          run_id: run.id,
+          case_id: caseId,
+          run_id: runId,
           author_role: authorRole,
           author_label:
             authorLabel.trim() ||
@@ -319,7 +367,74 @@ export default function EvaluationDialog({
           created_at: nowIso,
           schema_version: QUALITY_SCHEMA_VERSION,
         };
+      };
+
+      if (storageMode === "team_admin") {
+        // Explicit server persistence — NEVER silently falls back to local IndexedDB on error
+        if (targetMode === "existing" && selectedCaseId) {
+          const existingDetail = await serverClient.getCaseDetail(selectedCaseId);
+          const draftRun = buildDraftRun(
+            existingDetail.case_item,
+            existingDetail.runs.length + 1,
+          );
+          const draftFb = buildDraftFeedback(existingDetail.case_item.id, draftRun.id);
+          const updated = await serverClient.addRun(existingDetail.case_item.id, {
+            run: draftRun,
+            initialFeedback: draftFb ?? null,
+          });
+          const latestRun = updated.runs[updated.runs.length - 1];
+          const latestFb = updated.feedbacks[updated.feedbacks.length - 1];
+          onSaved?.({
+            caseItem: updated.case_item,
+            run: latestRun,
+            feedback: draftFb ? latestFb : undefined,
+          });
+        } else {
+          const draftCase = buildDraftCase();
+          const draftRun = buildDraftRun(draftCase, 1);
+          const draftFb = buildDraftFeedback(draftCase.id, draftRun.id);
+          const created = await serverClient.createCase({
+            caseItem: draftCase,
+            initialRun: draftRun,
+            initialFeedback: draftFb ?? null,
+          });
+          const latestRun = created.runs[created.runs.length - 1];
+          const latestFb = created.feedbacks[created.feedbacks.length - 1];
+          onSaved?.({
+            caseItem: created.case_item,
+            run: latestRun,
+            feedback: draftFb ? latestFb : undefined,
+          });
+        }
+        handleClose();
+        return;
       }
+
+      // Local device (IndexedDB) mode
+      const repo = new QualityRepository(
+        createIndexedDbQualityStorageAdapter(userKey, workspaceKey),
+        userKey,
+        workspaceKey,
+      );
+      await repo.syncVersion();
+
+      let caseItem: EvaluationCase;
+      let isNewCase = false;
+
+      if (targetMode === "existing" && selectedCaseId) {
+        const found = await repo.getCase(selectedCaseId);
+        if (!found) {
+          throw new Error("Kasus yang dipilih tidak ditemukan. Coba muat ulang.");
+        }
+        caseItem = found;
+      } else {
+        isNewCase = true;
+        caseItem = buildDraftCase();
+      }
+
+      const existingRuns = isNewCase ? [] : await repo.listRuns(caseItem.id);
+      const run = buildDraftRun(caseItem, existingRuns.length + 1);
+      const pendingFeedback = buildDraftFeedback(caseItem.id, run.id);
 
       const atomicSaved = await repo.saveMarkedEvaluationAtomic({
         ...(isNewCase ? { newCase: caseItem } : { existingCaseId: caseItem.id }),
@@ -335,7 +450,11 @@ export default function EvaluationDialog({
       handleClose();
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : "Gagal menyimpan data evaluasi lokal. Silakan coba lagi.",
+        err instanceof Error
+          ? err.message
+          : storageMode === "team_admin"
+            ? "Gagal menyimpan ke Quality Lab Tim Admin. Data tidak dialihkan ke perangkat secara diam-diam."
+            : "Gagal menyimpan data evaluasi lokal. Silakan coba lagi.",
       );
     } finally {
       setSaving(false);
@@ -359,7 +478,9 @@ export default function EvaluationDialog({
               Tandai untuk Evaluasi Kualitas
             </h2>
             <p className="jst-eval-subtitle">
-              Disimpan lokal pada browser (IndexedDB). Tidak mengirim data ke pihak luar.
+              {storageMode === "team_admin"
+                ? "Disimpan ke ruang Tim Admin (PostgreSQL bersama pada instance JST ini)."
+                : "Disimpan lokal pada browser (IndexedDB). Tidak mengirim data ke pihak luar."}
             </p>
           </div>
           <button
@@ -374,6 +495,39 @@ export default function EvaluationDialog({
         </div>
 
         <div className="jst-eval-body">
+          <div className="jst-eval-field">
+            <label>Tujuan Penyimpanan</label>
+            <div className="jst-eval-row">
+              <label className="jst-eval-radio">
+                <input
+                  type="radio"
+                  name="eval-storage-mode"
+                  checked={storageMode === "device"}
+                  onChange={() => handleModeSelect("device")}
+                  disabled={saving}
+                />
+                <span>Perangkat ini (IndexedDB lokal)</span>
+              </label>
+              <label className="jst-eval-radio">
+                <input
+                  type="radio"
+                  name="eval-storage-mode"
+                  checked={storageMode === "team_admin"}
+                  onChange={() => handleModeSelect("team_admin")}
+                  disabled={saving}
+                />
+                <span>Tim Admin (Server bersama)</span>
+              </label>
+            </div>
+          </div>
+
+          {storageMode === "team_admin" && (
+            <div className="q-notice-warn" role="note">
+              <div><strong>Audiens Tim Admin:</strong> {QUALITY_TEAM_AUDIENCE_NOTICE}</div>
+              <div style={{ marginTop: 4 }}>{QUALITY_SENSITIVE_DATA_WARNING}</div>
+            </div>
+          )}
+
           <div className="jst-eval-summary-box">
             <div className="jst-eval-badge-row">
               <span className={`jst-eval-badge ${capturedTrace ? "ok" : "warn"}`}>
@@ -561,7 +715,17 @@ export default function EvaluationDialog({
 
           <div className="jst-eval-grid-2">
             <div className="jst-eval-field">
-              <label htmlFor="eval-build-id">Label Build (opsional)</label>
+              <label htmlFor="eval-app-ver">Label Versi Aplikasi (opsional, manual)</label>
+              <input
+                id="eval-app-ver"
+                type="text"
+                value={appVersion}
+                onChange={(e) => setAppVersion(e.target.value)}
+                placeholder="Kosongkan jika unknown"
+              />
+            </div>
+            <div className="jst-eval-field">
+              <label htmlFor="eval-build-id">Label Build (opsional, manual)</label>
               <input
                 id="eval-build-id"
                 type="text"
@@ -571,7 +735,7 @@ export default function EvaluationDialog({
               />
             </div>
             <div className="jst-eval-field">
-              <label htmlFor="eval-corpus-ver">Versi Korpus (opsional)</label>
+              <label htmlFor="eval-corpus-ver">Versi Korpus (opsional, manual)</label>
               <input
                 id="eval-corpus-ver"
                 type="text"
@@ -653,7 +817,11 @@ export default function EvaluationDialog({
             onClick={handleSave}
             disabled={saving}
           >
-            {saving ? "Menyimpan…" : "Simpan ke Lab Evaluasi"}
+            {saving
+              ? "Menyimpan…"
+              : storageMode === "team_admin"
+                ? "Simpan ke Tim Admin"
+                : "Simpan ke Perangkat Ini"}
           </button>
         </div>
       </div>

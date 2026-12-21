@@ -6,6 +6,7 @@ import {
   EvaluationRun,
   EvaluatorAssessment,
   EvaluatorId,
+  QualityStorageMode,
 } from "../types/responseQuality";
 import {
   buildEvaluatorPacketPreview,
@@ -15,9 +16,12 @@ import {
   parseEvaluatorImport,
 } from "../lib/qualityExchange";
 import { QualityRepository, RestorePreviewResult } from "../lib/qualityRepository";
+import type { QualityServerClient } from "../lib/qualityServer";
 
 export interface EvaluationExchangeProps {
   repository: QualityRepository;
+  storageMode?: QualityStorageMode;
+  serverClient?: QualityServerClient;
   selectedCase: EvaluationCase | null;
   selectedRun: EvaluationRun | null;
   existingAssessments: EvaluatorAssessment[];
@@ -26,6 +30,8 @@ export interface EvaluationExchangeProps {
 
 export default function EvaluationExchange({
   repository,
+  storageMode = "device",
+  serverClient,
   selectedCase,
   selectedRun,
   existingAssessments,
@@ -110,11 +116,18 @@ export default function EvaluationExchange({
       return;
     }
     try {
-      await repository.addAssessment(parsed.assessment);
+      if (storageMode === "team_admin") {
+        if (!serverClient) {
+          throw new Error("Klien server Tim Admin belum siap.");
+        }
+        await serverClient.addAssessment(selectedCase.id, selectedRun.id, parsed.assessment);
+      } else {
+        await repository.addAssessment(parsed.assessment);
+      }
       setImportText("");
       setImportMsg({
         kind: "ok",
-        text: `Penilaian dari ${parsed.assessment.evaluator_label} (v${parsed.assessment.version}) berhasil diimpor.${
+        text: `Penilaian dari ${parsed.assessment.evaluator_label} (v${parsed.assessment.version}) berhasil diimpor${storageMode === "team_admin" ? " ke ruang Tim Admin" : ""}.${
           parsed.warnings.length ? ` Catatan: ${parsed.warnings.join(" ")}` : ""
         }`,
       });
@@ -337,31 +350,47 @@ export default function EvaluationExchange({
 
       {subTab === "historical" && (
         <div className="q-section-card">
-          <p className="q-notice-warn">
-            Impor historis disimpan terpisah sebagai <strong>UNVERIFIED</strong> dan tidak dijadikan baseline otomatis.
-          </p>
-          <div className="q-form-grid">
-            <input type="text" value={histTitle} onChange={(e) => setHistTitle(e.target.value)} placeholder="Judul kasus historis" />
-            <input type="text" value={histSource} onChange={(e) => setHistSource(e.target.value)} placeholder="Asal laporan (mis. catatan audit lama)" />
-          </div>
-          <textarea rows={2} value={histQuestion} onChange={(e) => setHistQuestion(e.target.value)} placeholder="Pertanyaan historis (wajib)" />
-          <textarea rows={2} value={histAnswer} onChange={(e) => setHistAnswer(e.target.value)} placeholder="Potongan jawaban (boleh kosong jika tidak lengkap)" />
-          <input type="text" value={histScoreText} onChange={(e) => setHistScoreText(e.target.value)} placeholder="Catatan skor historis opsional (mis. 6/10 — tetap ditandai UNVERIFIED)" />
-          <textarea rows={2} value={histNotes} onChange={(e) => setHistNotes(e.target.value)} placeholder="Catatan / temuan historis" />
-          <button type="button" className="q-btn primary" onClick={handleHistoricalImport}>
-            Simpan Kasus Historis
-          </button>
-          {importMsg && (
-            <div className={importMsg.kind === "ok" ? "q-status-ok" : "q-status-err"} role="alert">
-              {importMsg.text}
-            </div>
+          {storageMode === "team_admin" ? (
+            <p className="q-notice-warn">
+              Impor kasus historis hanya tersedia pada mode <strong>Perangkat ini</strong> sampai Batch 13F.
+              Pindahkan mode penyimpanan ke <strong>Perangkat ini</strong> bila ingin mencatat arsip historis lokal.
+            </p>
+          ) : (
+            <>
+              <p className="q-notice-warn">
+                Impor historis disimpan terpisah sebagai <strong>UNVERIFIED</strong> dan tidak dijadikan baseline otomatis.
+              </p>
+              <div className="q-form-grid">
+                <input type="text" value={histTitle} onChange={(e) => setHistTitle(e.target.value)} placeholder="Judul kasus historis" />
+                <input type="text" value={histSource} onChange={(e) => setHistSource(e.target.value)} placeholder="Asal laporan (mis. catatan audit lama)" />
+              </div>
+              <textarea rows={2} value={histQuestion} onChange={(e) => setHistQuestion(e.target.value)} placeholder="Pertanyaan historis (wajib)" />
+              <textarea rows={2} value={histAnswer} onChange={(e) => setHistAnswer(e.target.value)} placeholder="Potongan jawaban (boleh kosong jika tidak lengkap)" />
+              <input type="text" value={histScoreText} onChange={(e) => setHistScoreText(e.target.value)} placeholder="Catatan skor historis opsional (mis. 6/10 — tetap ditandai UNVERIFIED)" />
+              <textarea rows={2} value={histNotes} onChange={(e) => setHistNotes(e.target.value)} placeholder="Catatan / temuan historis" />
+              <button type="button" className="q-btn primary" onClick={handleHistoricalImport}>
+                Simpan Kasus Historis
+              </button>
+              {importMsg && (
+                <div className={importMsg.kind === "ok" ? "q-status-ok" : "q-status-err"} role="alert">
+                  {importMsg.text}
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
 
       {subTab === "backup" && (
         <div className="q-section-card">
-          <p className="q-notice-warn">{FULL_BACKUP_WARNING}</p>
+          {storageMode === "team_admin" ? (
+            <p className="q-notice-warn">
+              Cadangan dan pemulihan berkas lokal (IndexedDB) hanya tersedia pada mode <strong>Perangkat ini</strong> sampai Batch 13F.
+              Data mode <strong>Tim Admin</strong> dikelola melalui cadangan PostgreSQL instance JST.
+            </p>
+          ) : (
+            <>
+              <p className="q-notice-warn">{FULL_BACKUP_WARNING}</p>
           <div className="q-toolbar-row">
             <button type="button" className="q-btn primary" onClick={handleDownloadBackup}>
               Unduh Cadangan Penuh (.json)
@@ -452,6 +481,8 @@ export default function EvaluationExchange({
             </div>
           )}
           {backupMsg && <div className="q-status-ok">{backupMsg}</div>}
+            </>
+          )}
         </div>
       )}
     </div>
