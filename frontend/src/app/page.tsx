@@ -19,6 +19,7 @@ import { useServerHistory } from "@/lib/useServerHistory";
 import { BookmarkSimpleIcon } from "@phosphor-icons/react/dist/csr/BookmarkSimple";
 import { PushPinIcon } from "@phosphor-icons/react/dist/csr/PushPin";
 import { hasStartedConversation, orderSidebarConversations, isSessionGenerating, canStartSessionGeneration } from "@/lib/chatHistoryState";
+import { executeMainChatTurn } from "@/lib/chatStreamState";
 import { ShareNetworkIcon } from "@phosphor-icons/react/dist/csr/ShareNetwork";
 import { SunIcon } from "@phosphor-icons/react/dist/csr/Sun";
 import { MoonIcon } from "@phosphor-icons/react/dist/csr/Moon";
@@ -965,30 +966,14 @@ export default function TaxAssistantView() {
 
     // Per-session controller for up to 2 parallel rooms.
     sessionsRef.current = sessionsRef.current.map((s) => s.id === targetSessionId ? { ...s, theme: effectiveTheme, title: resolveChatTitle(s, [...s.messages.filter(m => m.role === "user").map(m => m.content), query]), updatedAt: Date.now(), messages: [...s.messages, userMsg, placeholderAssistant] } : s);
-    let completed = false;
     const controller = new AbortController();
     abortControllersRef.current.set(targetSessionId, controller);
     const runTurn = async () => {
-
-    try {
-      // Parallel execution across up to 2 sessions simultaneously
-      if (controller.signal.aborted) return;
-      const cooldownMs = getChatWaitMs();
-      if (cooldownMs > 0) {
-        setSessions((prev) => prev.map((s) => s.id === targetSessionId ? { ...s, messages: s.messages.map((m) => m.id === assistantMsgId && m.isStreaming ? { ...m, statusText: "Menelaah pertanyaan…" } : m) } : s));
-        await new Promise<void>((resolve, reject) => {
-          if (controller.signal.aborted) { reject(new DOMException("Dibatalkan", "AbortError")); return; }
-          const onAbort = () => { clearTimeout(timer); reject(new DOMException("Dibatalkan", "AbortError")); };
-          const timer = setTimeout(() => { controller.signal.removeEventListener("abort", onAbort); resolve(); }, cooldownMs);
-          controller.signal.addEventListener("abort", onAbort, { once: true });
-        });
-      }
-      if (controller.signal.aborted) return;
-      setSessions((prev) => prev.map((s) => s.id === targetSessionId ? { ...s, messages: s.messages.map((m) => m.id === assistantMsgId && m.isStreaming ? { ...m, statusText: "Menghubungi model lokal…" } : m) } : s));
-      const response = await apiFetch(`/api/chat/stream`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      await executeMainChatTurn({
+        targetSessionId,
+        assistantMsgId,
+        effectiveTheme,
+        requestBody: {
           message: query,
           room_id: targetSessionId,
           model: selectedModel,
@@ -1003,243 +988,24 @@ export default function TaxAssistantView() {
           }),
           client_timezone:
             Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Jakarta",
-        }),
-        signal: controller.signal,
+        },
+        controller,
+        cooldownMs: getChatWaitMs(),
+        idleTimeoutMs: 120_000,
+        apiFetchImpl: apiFetch,
+        isRequestLimitError: (err) => err instanceof ApiRequestLimitError,
+        updateSessions: setSessions,
+        onSyncSessionsRef: (next) => { sessionsRef.current = next; },
+        onReleaseController: () => { abortControllersRef.current.delete(targetSessionId); },
+        onContextPolicy: setContextPolicy,
+        onContextLimitReached: (budget) => {
+          setSessions(previous => previous.map(room => room.id === targetSessionId ? {...room, contextLimitReached: budget ?? contextPolicy?.roomBudget} : room));
+        },
+        isRoomUnreadOnDone: (s) =>
+          activeViewRef.current.id !== s.id ||
+          activeViewRef.current.history ||
+          document.visibilityState !== "visible",
       });
-
-      if (response.status === 409) {
-        const body = await response.json().catch(() => ({}));
-        if (body.detail?.code === "room_context_limit") {
-          const policy = body.detail.context_policy as ContextPolicy;
-          if (policy) setContextPolicy(policy);
-          setSessions(previous => previous.map(room => room.id === targetSessionId ? {...room, contextLimitReached: policy?.roomBudget ?? contextPolicy?.roomBudget} : room));
-          throw new Error(body.detail.message);
-        }
-      }
-      if (!response.ok || !response.body) {
-        throw new Error(response.status >= 500 ? "Layanan sedang sibuk. Coba lagi sebentar." : `Permintaan belum berhasil (HTTP ${response.status}).`);
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let pendingToken = "";
-      let pendingThinking = "";
-      let rafId: number | null = null;
-
-      const flushPendingDeltas = () => {
-        if (rafId !== null) {
-          cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        if (!pendingToken && !pendingThinking) return;
-        const tok = pendingToken;
-        const thk = pendingThinking;
-        pendingToken = "";
-        pendingThinking = "";
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id !== targetSessionId) return s;
-            return {
-              ...s,
-              messages: s.messages.map((m) => {
-                if (m.id !== assistantMsgId) return m;
-                return {
-                  ...m,
-                  ...(thk && !tok ? { statusText: "Model sedang memproses jawaban…" } : {}),
-                  ...(tok ? { statusText: undefined } : {}),
-                  ...(thk ? { thinking: (m.thinking || "") + thk } : {}),
-                  ...(tok ? { content: m.content + tok } : {}),
-                };
-              }),
-            };
-          })
-        );
-      };
-
-      const scheduleDeltaFlush = () => {
-        if (rafId !== null) return;
-        rafId = requestAnimationFrame(() => {
-          rafId = null;
-          flushPendingDeltas();
-        });
-      };
-
-      const STREAM_IDLE_TIMEOUT_MS = 120_000;
-      let idleTimer: ReturnType<typeof setTimeout> | null = null;
-      const resetIdleTimer = () => {
-        if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
-          controller.abort();
-        }, STREAM_IDLE_TIMEOUT_MS);
-      };
-      resetIdleTimer();
-
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          resetIdleTimer();
-          buffer += decoder.decode(value, { stream: true });
-
-          const lines = buffer.split("\n");
-          buffer = lines.pop() || "";
-
-          for (const rawLine of lines) {
-            if (!rawLine.trim()) continue;
-            let evt: {
-              type?: string;
-              policy?: Parameters<typeof setContextPolicy>[0];
-              text?: string;
-              delta?: string;
-              suggested_theme?: TaxThemeCode;
-              suggested_themes?: string[];
-              model_used?: string;
-              references?: AnswerReference[];
-              answer?: string;
-              duration_ms?: number;
-              evidence_pool_ids?: string[];
-              conversation_scope?: ChatMessage["conversationScope"];
-              request_id?: string;
-              turn_id?: string;
-              timings?: ChatMessage["timings"];
-              routing?: { request_kind?: string | null; status?: string | null; evidence_action?: string | null; router_called?: boolean };
-              llm_calls?: number;
-              evidence_reused?: boolean;
-              retrieval_skipped?: boolean;
-              follow_ups?: string[];
-            };
-            try {
-              evt = JSON.parse(rawLine) as typeof evt;
-            } catch {
-              continue;
-            }
-
-            if (evt.type === "heartbeat") continue; // Transport keep-alive; no UI update.
-            if (evt.type === "context" && evt.policy) {setContextPolicy(evt.policy);continue;}
-            if (evt.type === "error") {
-              flushPendingDeltas();
-              throw new Error(evt.text || "Model lokal tidak dapat dihubungi.");
-            }
-            if (evt.type === "thinking") {
-              pendingThinking += evt.delta || "";
-              scheduleDeltaFlush();
-              continue;
-            }
-            if (evt.type === "token") {
-              pendingToken += evt.delta || "";
-              scheduleDeltaFlush();
-              continue;
-            }
-            flushPendingDeltas();
-            if (evt.type === "done") {
-              completed = true;
-            }
-            setSessions((prev) =>
-              prev.map((s) => {
-                if (s.id !== targetSessionId) return s;
-                return {
-                  ...s,
-                  ...(evt.type === "done" ? {updatedAt: Date.now(), unread: activeViewRef.current.id !== s.id || activeViewRef.current.history || document.visibilityState !== "visible"} : {}),
-                  messages: s.messages.map((m) => {
-                    if (m.id !== assistantMsgId) return m;
-                    if (evt.type === "status") {
-                      return { ...m, statusText: evt.text };
-                    }
-                    if (evt.type === "sources" && evt.suggested_theme) {
-                      return {
-                        ...m,
-                        suggestedTheme: evt.suggested_theme as TaxThemeCode,
-                      };
-                    }
-                    if (evt.type === "done") {
-                      return {
-                        ...m,
-                        isStreaming: false,
-                        statusText: undefined,
-                        modelUsed: evt.model_used,
-                        references: evt.references || [],
-                        content: typeof evt.answer === "string" ? evt.answer : m.content,
-                        durationMs: evt.duration_ms,
-                        evidencePoolIds: evt.evidence_pool_ids,
-                        conversationScope: evt.conversation_scope,
-                        requestId: evt.request_id,
-                        turnId: evt.turn_id,
-                        timings: evt.timings,
-                        routing: evt.routing ? {
-                          request_kind: evt.routing.request_kind ?? null,
-                          status: evt.routing.status ?? null,
-                          evidence_action: evt.routing.evidence_action ?? null,
-                          router_called: evt.routing.router_called ?? false,
-                        } : undefined,
-                        llmCalls: evt.llm_calls,
-                        evidenceReused: evt.evidence_reused,
-                        retrievalSkipped: evt.retrieval_skipped,
-                        suggestedTheme: evt.suggested_theme || undefined,
-                        suggestedThemes: suggestedTaxTargets(evt.suggested_themes || evt.suggested_theme, m.theme || effectiveTheme),
-                        followUps: evt.follow_ups || [],
-                      };
-                    }
-                    return m;
-                  }),
-                };
-              })
-            );
-          }
-        }
-      } finally {
-        if (idleTimer) clearTimeout(idleTimer);
-        flushPendingDeltas();
-      }
-      if (!completed) throw new Error("Jawaban terhenti sebelum selesai. Silakan coba lagi.");
-    } catch (err: unknown) {
-      const errName = err instanceof Error ? err.name : "";
-      const errMsg = err instanceof Error ? err.message : "";
-      if (errName !== "AbortError") {
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === targetSessionId
-              ? {
-                  ...s,
-                  messages: s.messages.map((m) =>
-                    m.id === assistantMsgId
-                      ? {
-                          ...m,
-                          failed: true,
-                          isStreaming: false,
-                          statusText: undefined,
-                          content: m.content.trim()
-                            ? `${m.content.trim()}\n\n*[Respons belum lengkap — koneksi terputus sebelum selesai. Silakan coba lagi.]*`
-                            : (err instanceof ApiRequestLimitError ? err.message : err instanceof TypeError ? "Belum dapat terhubung ke server. Periksa koneksi lalu coba lagi." : errMsg || "Jawaban belum dapat diselesaikan. Coba lagi."),
-                        }
-                      : m
-                  ),
-                }
-              : s
-          )
-        );
-      }
-    } finally {
-      abortControllersRef.current.delete(targetSessionId);
-      setSessions(previous => {
-        const next = previous.map(room => room.id === targetSessionId
-        ? {...room, messages: room.messages.map(message => message.id === assistantMsgId ? {
-            ...message,
-            failed: !completed ? true : message.failed,
-            content: message.content.trim()
-              ? (!completed && controller.signal.aborted && !message.content.includes("dihentikan sebelum selesai")
-                  ? `${message.content.trim()}\n\n*[Respons dihentikan sebelum selesai.]*`
-                  : message.content)
-              : controller.signal.aborted
-                ? "Respons dihentikan oleh pengguna."
-                : "Jawaban belum tersedia. Silakan coba lagi.",
-            isStreaming: false,
-            statusText: undefined,
-          } : message)} : room);
-        sessionsRef.current = next;
-        return next;
-      });
-    }
     };
     await runTurn();
   }

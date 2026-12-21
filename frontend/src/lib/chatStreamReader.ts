@@ -2,12 +2,24 @@ import { EvaluationTrace, TerminalStatus } from '../types/responseQuality';
 
 export interface NdjsonChatEvent {
   type?: string;
+  policy?: {
+    limit: number;
+    systemReserve: number;
+    sourceReserve: number;
+    replyReserve: number;
+    roomBudget: number;
+    estimated: boolean;
+  };
   text?: string;
   delta?: string;
   answer?: string;
   references?: Array<Record<string, unknown>>;
   model_used?: string;
   mode_kapabilitas?: string;
+  suggested_theme?: string | null;
+  suggested_themes?: string[];
+  evidence_pool_ids?: string[];
+  conversation_scope?: Record<string, unknown>;
   request_id?: string;
   turn_id?: string;
   duration_ms?: number;
@@ -16,8 +28,33 @@ export interface NdjsonChatEvent {
     total_ms?: number | null;
     [key: string]: unknown;
   };
+  routing?: {
+    request_kind?: string | null;
+    status?: string | null;
+    evidence_action?: string | null;
+    router_called?: boolean;
+  };
+  llm_calls?: number;
+  evidence_reused?: boolean;
+  retrieval_skipped?: boolean;
+  follow_ups?: string[];
   evaluation_trace?: EvaluationTrace;
   [key: string]: unknown;
+}
+
+/**
+ * Resolves the canonical final answer text across all stream consumers:
+ * - Preserves `done.answer` whenever it is a string (including an intentional empty string `""`).
+ * - Falls back to accumulated streamed tokens only when `done.answer` is omitted.
+ */
+export function resolveFinalStreamAnswer(
+  doneEvent: NdjsonChatEvent | null | undefined,
+  accumulatedTokens: string,
+): string {
+  if (doneEvent && typeof doneEvent.answer === 'string') {
+    return doneEvent.answer;
+  }
+  return accumulatedTokens;
 }
 
 export interface ChatStreamReaderOptions {
@@ -160,6 +197,21 @@ export async function readChatNdjsonStream(
     });
   };
 
+  const tryProcessCompleteTrailingTerminal = () => {
+    const trimmed = buffer.trim();
+    if (!trimmed || !trimmed.startsWith('{') || !trimmed.endsWith('}')) return;
+    try {
+      const parsed = JSON.parse(trimmed) as NdjsonChatEvent;
+      if (parsed && (parsed.type === 'done' || parsed.type === 'error')) {
+        const line = buffer;
+        buffer = '';
+        processLine(line);
+      }
+    } catch {
+      // Incomplete JSON object across chunks; keep in buffer.
+    }
+  };
+
   try {
     while (true) {
       const { value, done } = await readNextWithGuard();
@@ -171,15 +223,34 @@ export async function readChatNdjsonStream(
         for (const line of lines) {
           processLine(line);
         }
+        if (terminalStatus === null) {
+          tryProcessCompleteTrailingTerminal();
+        }
+        if (terminalStatus !== null) {
+          // Account for any trailing late event already buffered in the same chunk without waiting for more data.
+          const trailing = (buffer + decoder.decode()).trim();
+          buffer = '';
+          if (trailing) {
+            for (const line of trailing.split('\n')) {
+              processLine(line);
+            }
+          }
+          clearTimer();
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
       }
     }
 
-    // Flush remaining decoder bytes and trailing line without newline
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const line of buffer.split('\n')) {
-        processLine(line);
+    // Flush remaining decoder bytes and trailing line without newline on normal EOF
+    if (terminalStatus === null) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split('\n')) {
+          processLine(line);
+        }
       }
+      buffer = '';
     }
   } catch (err) {
     if (terminalStatus === null) {
@@ -193,6 +264,7 @@ export async function readChatNdjsonStream(
       ) {
         terminalStatus = 'aborted';
         terminalError = 'Pengujian dibatalkan oleh pengguna.';
+        await reader.cancel().catch(() => undefined);
       } else {
         terminalStatus = 'error';
         terminalError = err instanceof Error ? err.message : String(err);

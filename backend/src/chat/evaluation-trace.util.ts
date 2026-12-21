@@ -147,20 +147,18 @@ function hitToTraceItem(hit: SearchHit, rank: number, maxSnippetChars: number): 
     anyHit.scores && typeof anyHit.scores === 'object'
       ? (anyHit.scores as Record<string, unknown>)
       : null;
+  const finiteNumber = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) ? v : null;
+
   const rawScore =
-    typeof anyHit.score === 'number'
-      ? anyHit.score
-      : typeof scoresObj?.final === 'number'
-        ? scoresObj.final
-        : typeof scoresObj?.rrf === 'number'
-          ? scoresObj.rrf
-          : null;
+    finiteNumber(anyHit.score) ??
+    finiteNumber(scoresObj?.final) ??
+    finiteNumber(scoresObj?.rrf);
   const rawRerank =
-    typeof anyHit.rerank_score === 'number'
-      ? anyHit.rerank_score
-      : typeof scoresObj?.rerank === 'number'
-        ? scoresObj.rerank
-        : null;
+    finiteNumber(scoresObj?.rerank_logit) ??
+    finiteNumber(anyHit.rerank_logit) ??
+    finiteNumber(anyHit.rerank_score) ??
+    finiteNumber(scoresObj?.rerank);
   const sourceFormat = typeof anyHit.source_format === 'string' ? anyHit.source_format : undefined;
   const isInternal = sourceFormat === 'direct_pdf' || sourceFormat === 'direct_excel';
   return {
@@ -231,58 +229,130 @@ export function buildEvaluationTrace(input: BuildEvaluationTraceInput): Evaluati
       .slice(0, hitCap)
       .map((h, idx) => hitToTraceItem(h, idx + 1, snippetChars));
 
-    const finalCitations = rawRefs.slice(0, hitCap).map((ref, idx) => {
+    const citationEntries = rawRefs.slice(0, hitCap).map((ref, idx) => {
       const anyRef = ref as unknown as Record<string, unknown>;
       const title =
         sanitizeTraceText(
           String(anyRef.document_name || anyRef.doc_name || anyRef.title || `Sumber ${idx + 1}`),
           200,
         ) || `Sumber ${idx + 1}`;
-      return {
-        citation_number:
-          typeof anyRef.citation_number === 'number'
-            ? anyRef.citation_number
+      const rawSnippetSource =
+        typeof anyRef.excerpt === 'string' && anyRef.excerpt.trim()
+          ? anyRef.excerpt
+          : typeof anyRef.snippet === 'string' && anyRef.snippet.trim()
+            ? anyRef.snippet
+            : typeof anyRef.text === 'string' && anyRef.text.trim()
+              ? anyRef.text
+              : null;
+      const chunkId =
+        typeof anyRef.chunk_id === 'string' && anyRef.chunk_id.trim()
+          ? anyRef.chunk_id.trim()
+          : undefined;
+      const documentId =
+        typeof anyRef.document_id === 'string' && anyRef.document_id.trim()
+          ? anyRef.document_id.trim()
+          : undefined;
+      const citationNumber =
+        typeof anyRef.citation_number === 'number'
+          ? anyRef.citation_number
+          : typeof anyRef.number === 'number'
+            ? anyRef.number
             : typeof anyRef.index === 'number'
               ? anyRef.index
-              : idx + 1,
-        document_id: typeof anyRef.document_id === 'string' ? anyRef.document_id : undefined,
-        title,
-        article: sanitizeTraceText(typeof anyRef.legal_path === 'string' ? anyRef.legal_path : '', 160) || undefined,
-        page:
-          typeof anyRef.page === 'number' || typeof anyRef.page === 'string'
-            ? anyRef.page
-            : typeof anyRef.page_number === 'number'
-              ? anyRef.page_number
-              : null,
-        source_format: typeof anyRef.source_format === 'string' ? anyRef.source_format : undefined,
-        portal_label:
-          typeof anyRef.portal_label === 'string' ? sanitizeTraceText(anyRef.portal_label, 120) : undefined,
-        source_url: sanitizeOptionalUrl(typeof anyRef.source_url === 'string' ? anyRef.source_url : undefined),
-        pdf_url: sanitizeOptionalUrl(typeof anyRef.pdf_url === 'string' ? anyRef.pdf_url : undefined),
-        legal_path:
-          typeof anyRef.legal_path === 'string' ? sanitizeTraceText(anyRef.legal_path, 160) : undefined,
-        snippet:
-          typeof anyRef.snippet === 'string' && snippetChars > 0
-            ? sanitizeTraceText(anyRef.snippet, snippetChars)
-            : undefined,
+              : idx + 1;
+      const page =
+        typeof anyRef.page === 'number' || typeof anyRef.page === 'string'
+          ? anyRef.page
+          : typeof anyRef.page_number === 'number'
+            ? anyRef.page_number
+            : null;
+      const legalPath =
+        typeof anyRef.legal_path === 'string'
+          ? sanitizeTraceText(anyRef.legal_path, 160) || undefined
+          : undefined;
+      return {
+        internalChunkId: chunkId,
+        citation: {
+          citation_number: citationNumber,
+          document_id: documentId,
+          title,
+          article: legalPath,
+          page,
+          source_format: typeof anyRef.source_format === 'string' ? anyRef.source_format : undefined,
+          portal_label:
+            typeof anyRef.portal_label === 'string' ? sanitizeTraceText(anyRef.portal_label, 120) : undefined,
+          source_url: sanitizeOptionalUrl(typeof anyRef.source_url === 'string' ? anyRef.source_url : undefined),
+          pdf_url: sanitizeOptionalUrl(typeof anyRef.pdf_url === 'string' ? anyRef.pdf_url : undefined),
+          legal_path: legalPath,
+          snippet:
+            rawSnippetSource && snippetChars > 0
+              ? sanitizeTraceText(rawSnippetSource, snippetChars) || undefined
+              : undefined,
+        },
       };
     });
 
-    // Map prompt markers (1-based index in modelContextHits) to final answer citation markers
-    const markerMapping: MarkerEvidenceMappingPayload[] = [];
-    let incompleteMapping = false;
+    const finalCitations = citationEntries.map((entry) => entry.citation);
 
-    for (const cit of finalCitations) {
-      const citKey = normalizeMatchKey(cit.title, cit.legal_path || cit.article, cit.page);
-      const matchedIdx = ctxItems.findIndex((c) => {
-        if (cit.document_id && c.document_id && cit.document_id === c.document_id) {
-          if (cit.page != null && c.page != null && String(cit.page) !== String(c.page)) {
-            return false;
+    // Map prompt markers (1-based index in modelContextHits) to final answer citation markers.
+    // Strictly prefer chunk_id + document_id identity; reject ID conflicts, ambiguous duplicates,
+    // or truncated/missing context evidence rather than producing false-complete mappings.
+    const markerMapping: MarkerEvidenceMappingPayload[] = [];
+    let incompleteMapping = rawRefs.length > hitCap;
+
+    for (const { internalChunkId, citation: cit } of citationEntries) {
+      let matchedIdx = -1;
+
+      if (internalChunkId) {
+        const chunkMatches: number[] = [];
+        for (let i = 0; i < ctxItems.length; i++) {
+          if (ctxItems[i].chunk_id === internalChunkId) {
+            chunkMatches.push(i);
           }
-          return true;
         }
-        return normalizeMatchKey(c.title, c.article, c.page) === citKey;
-      });
+        if (chunkMatches.length === 1) {
+          const candidate = ctxItems[chunkMatches[0]];
+          const docConflict =
+            Boolean(cit.document_id && candidate.document_id) &&
+            cit.document_id !== candidate.document_id;
+          if (!docConflict) {
+            matchedIdx = chunkMatches[0];
+          }
+        }
+      } else {
+        // Legacy metadata fallback ONLY when chunk_id is absent AND match is unique without ID conflict
+        const citLegal = (cit.legal_path || cit.article || '').trim().toLowerCase();
+        const citKey = normalizeMatchKey(cit.title, cit.legal_path || cit.article, cit.page);
+        const legacyMatches: number[] = [];
+
+        for (let i = 0; i < ctxItems.length; i++) {
+          const c = ctxItems[i];
+          if (cit.document_id && c.document_id && cit.document_id !== c.document_id) {
+            continue;
+          }
+          if (cit.document_id && !c.document_id) {
+            continue;
+          }
+          if (cit.page != null && c.page != null && String(cit.page) !== String(c.page)) {
+            continue;
+          }
+          const cLegal = (c.article || '').trim().toLowerCase();
+          if (citLegal && cLegal && citLegal !== cLegal) {
+            continue;
+          }
+          if (cit.document_id && c.document_id === cit.document_id) {
+            if (!citLegal || cLegal === citLegal) {
+              legacyMatches.push(i);
+            }
+          } else if (normalizeMatchKey(c.title, c.article, c.page) === citKey) {
+            legacyMatches.push(i);
+          }
+        }
+
+        if (legacyMatches.length === 1) {
+          matchedIdx = legacyMatches[0];
+        }
+      }
 
       if (matchedIdx >= 0) {
         markerMapping.push({
