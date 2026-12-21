@@ -1,16 +1,15 @@
 /* Pre-login shell: adaptive height, vertical scroll, zero horizontal overflow, light & dark themes */
-:root,
-html[data-theme="dark"] {
-  --auth-bg: #18181b;
-  --auth-surface: #222226;
-  --auth-surface-subtle: #1b1b1f;
-  --auth-border: rgba(255, 255, 255, 0.14);
-  --auth-text: #f4f4f5;
-  --auth-text-muted: #a1a1aa;
-  --auth-input-bg: #18181b;
-  --auth-accent: #2563eb;
-  --auth-accent-hover: #1d4ed8;
-  --auth-link: #93c5fd;
+:root {
+  --auth-bg: var(--bg-main);
+  --auth-surface: var(--bg-surface);
+  --auth-surface-subtle: var(--bg-surface-hover);
+  --auth-border: var(--border-hover);
+  --auth-text: var(--text-primary);
+  --auth-text-muted: var(--text-muted);
+  --auth-input-bg: var(--bg-main);
+  --auth-accent: var(--brand-primary);
+  --auth-accent-hover: var(--primary-hover);
+  --auth-link: var(--chat-accent);
   --auth-err-bg: rgba(127, 29, 29, 0.35);
   --auth-err-border: rgba(239, 68, 68, 0.48);
   --auth-err-text: #fecaca;
@@ -21,16 +20,6 @@ html[data-theme="dark"] {
 }
 
 html[data-theme="light"] {
-  --auth-bg: #f4f5f7;
-  --auth-surface: #ffffff;
-  --auth-surface-subtle: #f8fafc;
-  --auth-border: rgba(15, 23, 42, 0.14);
-  --auth-text: #0f172a;
-  --auth-text-muted: #475569;
-  --auth-input-bg: #ffffff;
-  --auth-accent: #1d4ed8;
-  --auth-accent-hover: #1e40af;
-  --auth-link: #1d4ed8;
   --auth-err-bg: #fef2f2;
   --auth-err-border: #fca5a5;
   --auth-err-text: #991b1b;
@@ -143,7 +132,7 @@ html[data-theme="light"] {
 .auth-inline-link:focus-visible,
 .auth-strong-link:focus-visible,
 .auth-primary-btn:focus-visible {
-  outline: 2px solid var(--auth-accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -210,7 +199,7 @@ html[data-theme="light"] {
   min-height: 40px;
   padding: 8px 11px;
   border-radius: 9px;
-  border: 1px solid var(--auth-border);
+  border: 1px solid var(--control-line);
   background: var(--auth-input-bg);
   color: var(--auth-text);
   font-size: 14px;
@@ -218,9 +207,9 @@ html[data-theme="light"] {
 }
 
 .auth-field input:focus {
-  outline: 2px solid var(--auth-accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
-  border-color: var(--auth-accent);
+  border-color: var(--focus-ring);
 }
 
 .auth-field-err {
@@ -272,7 +261,7 @@ html[data-theme="light"] {
   border: 0;
   border-radius: 10px;
   background: var(--auth-accent);
-  color: #ffffff;
+  color: var(--on-primary);
   font-size: 14px;
   font-weight: 600;
   text-decoration: none;
@@ -284,8 +273,17 @@ html[data-theme="light"] {
   background: var(--auth-accent-hover);
 }
 
+.auth-primary-btn:active:not(:disabled) {
+  background: var(--primary-pressed);
+}
+
+.auth-field input:hover:not(:disabled):not(:focus), .auth-theme-btn:hover:not(:disabled) {
+  border-color: var(--border-interactive);
+}
+
 .auth-primary-btn:disabled {
-  opacity: 0.55;
+  background: var(--bg-disabled);
+  color: var(--text-muted);
   cursor: not-allowed;
 }
 

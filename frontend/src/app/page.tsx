@@ -111,7 +111,7 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
     shortLabel: "PBB-P2",
     label: "PBB-P2 (Bumi & Bangunan)",
     desc: "SPPT, NOP, NJOP, Insentif & Tunggakan DKI Jakarta",
-    iconColor: "#4da3ff",
+    iconColor: "var(--icon-blue)",
     greeting: "Bahas apa seputar PBB\u2011P2?",
     subtitle: "Tanyakan seputar aturan & ketentuan PBB\u2011P2.",
     placeholder: "Tanyakan apa saja seputar PBB-P2 DKI Jakarta...",
@@ -125,7 +125,7 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
     shortLabel: "Pajak Reklame",
     label: "Pajak Reklame",
     desc: "SKPD Videotron LED, Billboard, NSR & Kawasan Kendali Ketat",
-    iconColor: "#ff63b5",
+    iconColor: "var(--icon-sky)",
     greeting: "Bahas apa seputar Pajak Reklame?",
     subtitle: "Tanyakan seputar aturan & ketentuan Pajak Reklame.",
     placeholder: "Tanyakan apa saja seputar Pajak Reklame DKI Jakarta...",
@@ -139,7 +139,7 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
     shortLabel: "BPHTB",
     label: "BPHTB (Perolehan Hak Tanah/Bangunan)",
     desc: "SSPD Jual Beli (AJB), Waris/Hibah & NPOPTKP DKI Jakarta",
-    iconColor: "#b18aff",
+    iconColor: "var(--icon-indigo)",
     greeting: "Bahas apa seputar BPHTB?",
     subtitle: "Tanyakan seputar aturan & ketentuan BPHTB.",
     placeholder: "Tanyakan apa saja seputar BPHTB DKI Jakarta...",
@@ -153,7 +153,7 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
     shortLabel: "PBJT",
     label: "PBJT (Restoran, Hotel, Parkir, Hiburan)",
     desc: "Makanan & Minuman, Perhotelan, Parkir, Hiburan & Listrik",
-    iconColor: "#ffb224",
+    iconColor: "var(--chat-accent)",
     greeting: "Bahas apa seputar PBJT?",
     subtitle: "Tanyakan seputar aturan & ketentuan PBJT.",
     placeholder: "Tanyakan apa saja seputar PBJT DKI Jakarta...",
@@ -167,7 +167,7 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
     shortLabel: "PAT",
     label: "Pajak Air Tanah (PAT)",
     desc: "Pajak Air Tanah dan dokumen terkait",
-    iconColor: "#19d4f4",
+    iconColor: "var(--icon-cyan)",
     greeting: "Bahas apa seputar PAT?",
     subtitle: "Tanyakan seputar aturan & ketentuan Pajak Air Tanah (PAT).",
     placeholder: "Tanyakan apa saja seputar Pajak Air Tanah (PAT) DKI Jakarta...",
@@ -1616,10 +1616,8 @@ export default function TaxAssistantView() {
                           <button
                             type="button"
                             onClick={() => submitEditedMessage(idx)}
+                            className="chat-resend"
                             style={{
-                              background: "#1d63ed",
-                              color: "#ffffff",
-
                               border: "none",
                               borderRadius: "999px",
                               padding: "6px 14px",
@@ -1649,11 +1647,8 @@ export default function TaxAssistantView() {
                         <div
                           style={{
                             maxWidth: "82%",
-                            background: "#1d63ed",
-
-
-
-                            color: "var(--text-primary)",
+                            background: "var(--brand-primary)",
+                            color: "var(--on-primary)",
                             padding: "11px 16px",
                             borderRadius: "20px",
                             fontSize: "15px",
