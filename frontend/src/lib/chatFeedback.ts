@@ -1,6 +1,6 @@
 import { apiFetch, ApiRequestLimitError } from '@/lib/api';
 
-export const FEEDBACK_NOTICE_VERSION = '1.2';
+export const FEEDBACK_NOTICE_VERSION = '1.3';
 export const FEEDBACK_RETENTION_DAYS = 90;
 export const FEEDBACK_MAX_COMMENT_CHARS = 500;
 export const FEEDBACK_MAX_QUESTION_CHARS = 4000;

@@ -102,8 +102,9 @@ export default function PrivacyChoices({
         ) : (
           <p>
             Saat Anda mengklik 👍 atau 👎 pada jawaban chat, penilaian beserta pasangan
-            pertanyaan–jawaban yang lolos penyaringan privasi dikirim ke tim admin untuk pemantauan
-            mutu (retensi maksimal 90 hari). Anda dapat menarik masukan kapan saja tanpa memengaruhi
+            pertanyaan–jawaban yang telah disamarkan/disaring privasinya dikirim ke tim admin untuk
+            pemantauan mutu (retensi maksimal 90 hari). Anda dapat menarik masukan kapan saja
+            melalui Cancel pada pop-up atau tombol Tarik masukan di bawah ini tanpa memengaruhi
             akses chat. Reaksi lokal lama tidak diunggah otomatis.
           </p>
         )}
