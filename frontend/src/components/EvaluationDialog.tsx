@@ -30,7 +30,6 @@ import {
   QualityServerClient,
 } from "../lib/qualityServer";
 import { runAutomatedMechanicalChecks } from "../lib/qualityReplay";
-import { buildPreTargetContextSnapshot } from "../lib/qualityContext";
 
 export interface EvaluationDialogProps {
   open: boolean;
@@ -42,7 +41,6 @@ export interface EvaluationDialogProps {
   serverClient?: QualityServerClient;
   roomId: string | null;
   theme: string;
-  requestMode?: string;
   assistantMessage: ChatTurnMessageLike;
   pairedUserMessage: ChatTurnMessageLike | null;
   candidateUserMessages: ChatTurnMessageLike[];
@@ -76,7 +74,6 @@ export default function EvaluationDialog({
   serverClient: providedServerClient,
   roomId,
   theme,
-  requestMode = "konsultasi",
   assistantMessage,
   pairedUserMessage,
   candidateUserMessages,
@@ -101,14 +98,9 @@ export default function EvaluationDialog({
   );
   const [caseTitle, setCaseTitle] = useState<string>("");
   const [caseObjective, setCaseObjective] = useState<string>("");
-  const [taskType, setTaskType] = useState<TaskType>(() =>
-    priorMessages.length > 0 ? "multi_turn" : "factual_lookup",
-  );
+  const [taskType, setTaskType] = useState<TaskType>("factual_lookup");
   const [origin, setOrigin] = useState<CaseOrigin>(capturedTrace ? "planned_test" : "normal_chat");
-  const [selectedContextIdx, setSelectedContextIdx] = useState<number[]>(() =>
-    priorMessages.map((_, idx) => idx),
-  );
-  const [allowInternalSnippets, setAllowInternalSnippets] = useState<boolean>(false);
+  const [selectedContextIdx, setSelectedContextIdx] = useState<number[]>([]);
   const [authorRole, setAuthorRole] = useState<HumanAuthorRole>("developer");
   const [authorLabel, setAuthorLabel] = useState<string>("Pengembang");
   const [narrative, setNarrative] = useState<string>("");
@@ -146,13 +138,6 @@ export default function EvaluationDialog({
       pairedUserMessage?.id || candidateUserMessages[candidateUserMessages.length - 1]?.id || "",
     );
     setOrigin(capturedTrace ? "planned_test" : "normal_chat");
-    setSelectedContextIdx(priorMessages.map((_, idx) => idx));
-    setAllowInternalSnippets(false);
-    if (priorMessages.length > 0) {
-      setTaskType("multi_turn");
-    } else {
-      setTaskType("factual_lookup");
-    }
     setErrorMsg(null);
     setNarrative("");
     setOptionalScoreRaw("");
@@ -210,7 +195,7 @@ export default function EvaluationDialog({
       ac.abort();
       clearTimeout(focusTimer);
     };
-  }, [open, pairedUserMessage, candidateUserMessages, priorMessages, capturedTrace, userKey, workspaceKey, storageMode, serverClient]);
+  }, [open, pairedUserMessage, candidateUserMessages, capturedTrace, userKey, workspaceKey, storageMode, serverClient]);
 
   useEffect(() => {
     if (!open) return;
@@ -244,43 +229,10 @@ export default function EvaluationDialog({
     );
   };
 
-  const selectedExistingCase =
-    targetMode === "existing" && selectedCaseId
-      ? existingCases.find((c) => c.id === selectedCaseId) ?? null
-      : null;
-
-  const themeMismatchWarning =
-    selectedExistingCase &&
-    theme &&
-    selectedExistingCase.theme.trim().toLowerCase() !== theme.trim().toLowerCase()
-      ? `Tema kasus terpilih (${selectedExistingCase.theme}) berbeda dengan tema pengujian saat ini (${theme}). Pilih kasus dengan tema yang sama atau buat kasus baru untuk mencegah salah atribusi.`
-      : null;
-
-  const contextPreview = buildPreTargetContextSnapshot({
-    priorMessages,
-    selectedIndices: selectedContextIdx,
-    requestTheme: theme || "PBB-P2",
-    requestMode: assistantMessage.mode_kapabilitas || requestMode || "konsultasi",
-    taskType: targetMode === "new" ? taskType : undefined,
-    route: capturedTrace?.route ?? null,
-    allowInternalSnippets,
-    stripMessageIds: storageMode === "team_admin",
-  });
-
   const handleSave = async () => {
     setErrorMsg(null);
     if (!activeUserMessage || !activeUserMessage.content.trim()) {
       setErrorMsg("Pilih pertanyaan pengguna yang berpasangan dengan jawaban ini terlebih dahulu.");
-      return;
-    }
-
-    if (themeMismatchWarning) {
-      setErrorMsg(themeMismatchWarning);
-      return;
-    }
-
-    if (contextPreview.validation_errors.length > 0) {
-      setErrorMsg(contextPreview.validation_errors[0]);
       return;
     }
 
@@ -297,7 +249,9 @@ export default function EvaluationDialog({
     setSaving(true);
     try {
       const nowIso = new Date().toISOString();
-      const chosenContext = contextPreview.selected_context;
+      const chosenContext = selectedContextIdx
+        .map((i) => priorMessages[i])
+        .filter(Boolean);
 
       const metaOverrides = {
         app_version: appVersion.trim()
@@ -309,7 +263,6 @@ export default function EvaluationDialog({
         ...(corpusVersion.trim()
           ? { corpus_version: { value: corpusVersion.trim(), provenance: "user_input" as const } }
           : {}),
-        context_snapshot: contextPreview.context_snapshot,
       };
 
       const parsedExpectedSources = expectedSourcesRaw
@@ -737,91 +690,28 @@ export default function EvaluationDialog({
 
           {priorMessages.length > 0 && (
             <div className="jst-eval-field">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <label>
-                  Konteks Percakapan Sebelum Pertanyaan Target ({selectedContextIdx.length}/{priorMessages.length} pesan dipilih, urutan kronologis)
-                </label>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button
-                    type="button"
-                    className="jst-eval-btn secondary"
-                    onClick={() => setSelectedContextIdx(priorMessages.map((_, idx) => idx))}
-                  >
-                    Pilih semua
-                  </button>
-                  <button
-                    type="button"
-                    className="jst-eval-btn secondary"
-                    onClick={() => setSelectedContextIdx([])}
-                  >
-                    Kosongkan konteks
-                  </button>
-                </div>
-              </div>
+              <label>Pilih Konteks Percakapan Sebelumnya (opsional)</label>
               <div className="jst-eval-context-list">
-                {priorMessages.map((msg, realIdx) => {
-                  const refCount = Array.isArray(msg.references) ? msg.references.length : 0;
+                {priorMessages.slice(-6).map((msg, idx) => {
+                  const realIdx = Math.max(0, priorMessages.length - 6) + idx;
                   return (
-                    <label key={msg.message_id || `ctx-${realIdx}`} className="jst-eval-context-item">
+                    <label key={msg.message_id || realIdx} className="jst-eval-context-item">
                       <input
                         type="checkbox"
                         checked={selectedContextIdx.includes(realIdx)}
                         onChange={() => toggleContext(realIdx)}
                       />
                       <span>
-                        <strong>
-                          #{realIdx + 1} {msg.role === "user" ? "Pengguna" : "Asisten"}:
-                        </strong>{" "}
-                        {msg.content.slice(0, 120)}
-                        {msg.content.length > 120 ? "…" : ""}
-                        {refCount > 0 && (
-                          <small className="jst-eval-muted"> ({refCount} referensi)</small>
-                        )}
+                        <strong>{msg.role === "user" ? "Pengguna" : "Asisten"}:</strong>{" "}
+                        {msg.content.slice(0, 110)}
+                        {msg.content.length > 110 ? "…" : ""}
                       </span>
                     </label>
                   );
                 })}
               </div>
-              {contextPreview.has_internal_sources && (
-                <label className="jst-eval-context-item" style={{ marginTop: 6 }}>
-                  <input
-                    type="checkbox"
-                    checked={allowInternalSnippets}
-                    onChange={(e) => setAllowInternalSnippets(e.target.checked)}
-                  />
-                  <span>
-                    Sertakan cuplikan sumber internal (direct PDF/Excel) — persetujuan khusus Admin
-                  </span>
-                </label>
-              )}
             </div>
           )}
-
-          <div className="jst-eval-notice" role="region" aria-label="Pratinjau penyimpanan evaluasi">
-            <strong>Pratinjau Simpan:</strong> Tujuan:{" "}
-            <strong>{storageMode === "team_admin" ? "Tim Admin (Server Bersama)" : "Perangkat Ini (Lokal)"}</strong> ·
-            Tema: <strong>{theme || "PBB-P2"}</strong> · Konteks:{" "}
-            <strong>
-              {contextPreview.selected_context.length}/{priorMessages.length} pesan
-            </strong>{" "}
-            · Referensi bukti: <strong>{contextPreview.total_reference_count}</strong> · Status konteks:{" "}
-            <code>{contextPreview.context_snapshot.completeness}</code>
-            {contextPreview.warnings.length > 0 && (
-              <div style={{ marginTop: 6 }}>
-                <strong>Peringatan konteks:</strong> {contextPreview.warnings.join(" ")}
-              </div>
-            )}
-            {themeMismatchWarning && (
-              <div style={{ marginTop: 6 }}>
-                <strong>Peringatan tema:</strong> {themeMismatchWarning}
-              </div>
-            )}
-            {contextPreview.validation_errors.length > 0 && (
-              <div style={{ marginTop: 6 }}>
-                <strong>Batas validasi:</strong> {contextPreview.validation_errors.join(" ")}
-              </div>
-            )}
-          </div>
 
           <div className="jst-eval-grid-2">
             <div className="jst-eval-field">
@@ -925,11 +815,7 @@ export default function EvaluationDialog({
             type="button"
             className="jst-eval-btn primary"
             onClick={handleSave}
-            disabled={
-              saving ||
-              Boolean(themeMismatchWarning) ||
-              contextPreview.validation_errors.length > 0
-            }
+            disabled={saving}
           >
             {saving
               ? "Menyimpan…"
