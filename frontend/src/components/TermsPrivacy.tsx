@@ -78,9 +78,10 @@ export default function TermsPrivacy({
 
         <section className="auth-policy-summary" aria-label="Ringkasan utama">
           <p>
-            <strong>Ringkasan singkat:</strong> Dengan membuat akun, Anda ikut membantu
-            mengembangkan Jakarta SmartTax AI. Saat ini, masukan Anda tersimpan di perangkat ini.
-            JST belum mengumpulkan percakapan untuk evaluasi bersama. Jangan tulis NIK, NOP, NPWP,
+            <strong>Ringkasan singkat:</strong> Saat Anda mengklik 👍 atau 👎 pada jawaban chat,
+            penilaian beserta satu pasangan pertanyaan dan jawaban terkait langsung dikirim ke tim
+            admin untuk pemantauan mutu (disimpan maksimal 90 hari dan dapat ditarik kapan saja).
+            Teks yang mengandung data sensitif dikecualikan otomatis. Jangan tulis NIK, NOP, NPWP,
             atau identitas wajib pajak di chat.
           </p>
           <dl className="auth-policy-qa">
@@ -140,51 +141,59 @@ export default function TermsPrivacy({
               catatan penerimaan versi kebijakan, serta riwayat percakapan akun Anda.
             </p>
             <p>
-              Di browser perangkat Anda, tersimpan salinan sementara pemulihan draf, preferensi tema
-              pengunjung, dan reaksi masukan sederhana (👍/👎) yang terpisah per akun. Jangan
-              memasukkan NIK, NOP, NPWP, nomor telepon, alamat pribadi wajib pajak, atau dokumen
-              rahasia ke dalam kolom chat.
+              Di browser perangkat Anda, tersimpan salinan sementara pemulihan draf dan preferensi
+              tema pengunjung. Saat Anda memberi reaksi 👍/👎 pada jawaban chat, penilaian dan
+              pasangan pertanyaan–jawaban yang lolos penyaringan disimpan di server JST untuk
+              pemantauan tim admin. Jangan memasukkan NIK, NOP, NPWP, nomor telepon, alamat pribadi
+              wajib pajak, atau dokumen rahasia ke dalam kolom chat maupun komentar masukan.
             </p>
           </section>
 
           <section id="bagian-kontribusi">
             <h2>3. Kontribusi untuk Pengembangan AI</h2>
             <p>
-              <strong>Yang aktif saat ini:</strong> Pengumpulan percakapan secara terpusat untuk
-              evaluasi belum aktif. Reaksi masukan (👍/👎) hanya tersimpan lokal di browser
-              perangkat Anda dan tidak dikirim otomatis ke server maupun pihak luar.
+              <strong>Yang aktif saat ini (Versi 1.2):</strong> Hanya klik 👍 atau 👎 baru yang
+              mengirim penilaian beserta satu pasangan pertanyaan–jawaban terkait ke tim admin
+              internal untuk pemantauan mutu. Kategori dan komentar boleh dikosongkan. Riwayat
+              percakapan lain dan reaksi lokal lama tidak diunggah otomatis. Tidak ada pelatihan
+              model otomatis dan tidak ada pengiriman data ke layanan AI eksternal.
             </p>
             <p>
-              <strong>Rencana tahap pengembangan berikutnya:</strong> Evaluasi mutu internal dapat
-              menggunakan statistik agregat anonim serta contoh pertanyaan, jawaban, dan masukan baru
-              yang telah benar-benar dianonimkan untuk ditinjau oleh tim pengelola manusia. Materi
-              sensitif dikecualikan, tidak ada pelatihan model otomatis, dan tidak ada pengiriman
-              percakapan ke layanan AI eksternal.
+              <strong>Catatan pembaruan versi kebijakan:</strong> Akun yang mendaftar pada versi
+              sebelumnya (mis. Versi 1.1) tetap mempertahankan catatan persetujuan awalnya tanpa
+              diubah; pemberitahuan singkat selalu ditampilkan sebelum Anda mengklik 👍/👎.
             </p>
           </section>
 
           <section id="bagian-anonimisasi">
-            <h2>4. Anonimisasi, Pembatasan Akses &amp; Pihak Penerima</h2>
+            <h2>4. Penyaringan Data, Pembatasan Akses &amp; Pihak Penerima</h2>
             <p>
-              Sebelum teks dapat dipakai untuk evaluasi bersama di tahap berikutnya, identitas akun
-              dipisahkan dari statistik dan seluruh pengenal langsung maupun tidak langsung—termasuk
-              NIK, NOP, NPWP, kontak, alamat, dan gabungan ciri kasus yang unik—wajib dihapus.
+              Relasi privat pemilik akun dan identitas ruang chat dipisahkan dari tampilan
+              pemantauan Evaluasi AI. Sebelum pasangan teks disimpan, sistem menyaring pengenal
+              sensitif (NIK, NOP, NPWP, kontak, alamat, identitas pribadi, token) dan batas panjang;
+              bila salah satu sisi berisiko atau terlalu panjang, reaksi tetap dicatat tanpa kedua
+              teks tersebut.
             </p>
             <p>
-              Menyamarkan nama, hash, atau ID akun saja tidak cukup untuk menganggap teks anonim.
-              Jika suatu contoh masih memungkinkan pengenalan seseorang, contoh tersebut tidak boleh
-              diteruskan dan evaluasi dibatasi pada statistik agregat anonim.
+              Penyaringan pola tidak menjamin anonimitas permanen atas teks bebas. Karena itu akses
+              pemantauan dibatasi hanya bagi Administrator aktif pada server JST, tanpa tautan ke
+              ruang chat pribadi Anda dan tanpa penyerahan ke pihak eksternal.
             </p>
           </section>
 
           <section id="bagian-simpan">
-            <h2>5. Penyimpanan, Keamanan, Penghapusan &amp; Hak Pengguna</h2>
+            <h2>5. Penyimpanan, Retensi 90 Hari, Penghapusan &amp; Hak Pengguna</h2>
             <p>
-              Data akun dan riwayat pribadi disimpan pada server lokal selama akun aktif atau hingga
-              dihapus sesuai ketentuan pengelola. Masukan lokal di browser dapat dibatalkan kapan
-              saja dari pesan terkait. Jika di masa mendatang hasil evaluasi telah dianonimkan secara
-              permanen sehingga tidak lagi terhubung ke akun Anda, data agregat tersebut tidak dapat
-              ditarik kembali secara individual.
+              Data masukan disimpan di server lokal maksimal <strong>90 hari</strong> sejak waktu
+              klik. Item berusia 90 hari atau lebih dikecualikan dari setiap akses dan dibersihkan
+              secara fisik pada akses fitur berikutnya (dapat terdapat jeda hingga akses berikutnya;
+              salinan cadangan basis data mengikuti jadwal retensi backup operator).
+            </p>
+            <p>
+              Anda berhak menarik masukan kapan saja melalui tombol <strong>Tarik masukan</strong>{" "}
+              pada pesan terkait maupun melalui menu <strong>Pengaturan → Privasi &amp; Data</strong>{" "}
+              (termasuk setelah ruang chat dihapus). Penghapusan akun permanen juga menghapus
+              seluruh masukan terkait.
             </p>
             <p>
               Anda dapat mengubah profil, memperbarui kata sandi, dan mencabut sesi perangkat kapan

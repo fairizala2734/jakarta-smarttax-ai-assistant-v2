@@ -63,8 +63,14 @@ export function resolveRoutePolicy(method: string, rawPath: string): RouteAccess
     return 'authenticated';
   }
 
-  // Chat and personal history for active authenticated accounts
-  if (path === '/api/chat/stream' || path === '/api/history' || path.startsWith('/api/history/')) {
+  // Chat, personal history, and own chat feedback for active authenticated accounts
+  if (
+    path === '/api/chat/stream' ||
+    path === '/api/history' ||
+    path.startsWith('/api/history/') ||
+    path === '/api/feedback' ||
+    path.startsWith('/api/feedback/')
+  ) {
     return 'authenticated';
   }
 

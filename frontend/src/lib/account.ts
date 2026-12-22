@@ -47,17 +47,19 @@ export interface LocalFeedbackReaction {
 }
 
 export const NEGATIVE_FEEDBACK_REASONS = [
-  'Jawaban kurang tepat',
-  'Sumber atau pasal kurang jelas',
-  'Perhitungan atau angka tidak sesuai',
-  'Penjelasan terlalu panjang atau membingungkan',
+  'Jawaban tidak akurat',
+  'Dasar hukum salah',
+  'Perhitungan salah',
+  'Jawaban tidak lengkap',
+  'Tidak relevan',
+  'Sumber tidak sesuai',
   'Lainnya',
 ] as const;
 
 export const PASSWORD_MIN_LENGTH = 8;
 export const PASSWORD_MAX_LENGTH = 128;
-export const CURRENT_POLICY_VERSION = '1.1';
-export const CURRENT_POLICY_EFFECTIVE_LABEL = '18 Desember 2026 (Draf Uji Lokal)';
+export const CURRENT_POLICY_VERSION = '1.2';
+export const CURRENT_POLICY_EFFECTIVE_LABEL = '22 Desember 2026 (Draf Uji Lokal)';
 
 /** Counts Unicode code points consistently with backend password.ts (no trimming). */
 export function countUnicodeChars(raw: string): number {

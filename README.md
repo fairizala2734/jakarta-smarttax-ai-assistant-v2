@@ -244,3 +244,18 @@ Batch 13E menyediakan wadah PostgreSQL terpusat per instance JST agar seluruh **
     ```
 - **Uji Terisolasi Sebelum Deployment:**
   - Uji pada salinan database terisolasi: backup & restore, penerapan `0015_quality_lab.sql`, `ON DELETE SET NULL` saat purge akun Admin, rollback transaksi, konkurensi PostgreSQL dua sesi Admin, uji browser dua akun & dua perangkat, serta uji live `original`/`lite`.
+
+### Masukan Roomchat & Pemantauan Evaluasi AI (Tahap 2 — Kebijakan Privasi v1.2)
+
+- **Perilaku Masukan Roomchat:**
+  - Klik `👍` atau `👎` pada jawaban chat langsung menyimpan reaksi dan menyertakan satu pasangan pertanyaan–jawaban yang lolos penyaringan privasi ke server (`/api/feedback`), sekaligus membuka pop-up detail (`Apa yang membantu?` / `Apa yang bisa kami perbaiki?`). Kategori dan komentar boleh dikosongkan; menutup pop-up tidak membatalkan penyimpanan maupun mengirim draf.
+  - Pasangan teks diverifikasi dari riwayat tersimpan pemilik di server (`account_history_state`) dengan sidik isi jawaban. Jika salah satu sisi mengandung pengenal sensitif (NIK, NOP, NPWP, kontak, alamat, identitas pribadi, token, markup berbahaya) atau melebihi batas panjang (`4000` pertanyaan / `16000` jawaban), reaksi tetap dicatat tanpa kedua teks tersebut. Komentar berisiko atau `>500` karakter ditolak tanpa membatalkan reaksi awal.
+  - Reaksi lokal lama di browser tidak diunggah otomatis. Akun lama mempertahankan catatan persetujuan kebijakan sebelumnya tanpa ditimpa.
+- **Retensi 90 Hari, Hak Tarik & Batas Akses:**
+  - Data masukan disimpan maksimal **90 hari** sejak waktu klik; item berusia `>=90` hari dikecualikan pada setiap akses dan dibersihkan secara fisik pada akses fitur berikutnya (tanpa worker baru; dapat terdapat jeda hingga akses berikutnya, dan salinan cadangan mengikuti retensi backup operator).
+  - Pemilik dapat menarik masukan kapan saja (`DELETE /api/feedback/:id`) dari pesan terkait maupun menu **Pengaturan → Privasi & Data** (termasuk setelah ruang chat dihapus). Penghapusan akun permanen menghapus seluruh masukan terkait secara berantai.
+  - Tab **Evaluasi AI** pada Panel Admin berfokus hanya pada pemantauan baca-saja (`GET /api/admin/feedback`, `GET /api/admin/feedback/:id`) untuk Administrator aktif, membedakan asal `Pengguna` dan `Internal Admin`, tanpa identitas pemilik, ID/tautan room, atau mutasi admin. Alat Lanjutan / Quality Lab lama disembunyikan sementara dari tab ini tanpa menghapus kode, API, maupun datanya.
+- **Pemasangan Manual Migrasi `0016_chat_feedback.sql`:**
+  - Migrasi `backend/src/db/migrations/0016_chat_feedback.sql` bersifat aditif, transaksional, idempoten, berdiri sendiri (tidak bergantung `0015_quality_lab.sql`), tidak pernah dijalankan otomatis saat startup, dan tidak menyentuh `documents`, `document_chunks`, maupun indeks `pgvector`.
+  - Sebelum menerapkan `0016_chat_feedback.sql`, buat backup penuh (`pg_dump`) dan simulasikan penerapan dua kali (uji idempoten) beserta uji penarikan, konsistensi dua admin, purge akun, dan kedaluwarsa 90 hari pada salinan database terisolasi.
+  - Sebelum migrasi diterapkan, endpoint feedback mengembalikan `503 Service Unavailable` sementara layanan chat tetap berjalan normal. Saat rollback aplikasi, pertahankan tabel dan prosedur hak tarik/retensi (jangan menjalankan `DROP` destruktif otomatis).

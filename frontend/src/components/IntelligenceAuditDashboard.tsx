@@ -32,6 +32,7 @@ import KmUploadPanel from "@/components/KmUploadPanel";
 import SourceReviewPanel from "@/components/SourceReviewPanel";
 import ChunkDetailPanel from "@/components/ChunkDetailPanel";
 import { UsersThreeIcon } from "@phosphor-icons/react/dist/csr/UsersThree";
+import FeedbackInbox from "@/components/FeedbackInbox";
 import ResponseQualityLab from "@/components/ResponseQualityLab";
 import UserManagement from "@/components/UserManagement";
 import { useAuth } from "@/components/AuthProvider";
@@ -116,8 +117,10 @@ function formatModeLabel(mode?: string): string {
 
 export default function IntelligenceAuditDashboard({
   onBackToChat,
+  legacyEvaluationEnabled = false,
 }: {
   onBackToChat?: () => void;
+  legacyEvaluationEnabled?: boolean;
 }) {
   const { user: memoryUser } = useAuth();
   const [navOpen, setNavOpen] = useState(false);
@@ -215,9 +218,10 @@ export default function IntelligenceAuditDashboard({
   }, []);
 
   useEffect(() => {
-    const needDetails = page === "evaluation" && showLegacyArchive;
+    if (page === "evaluation" && !legacyEvaluationEnabled) return;
+    const needDetails = page === "evaluation" && legacyEvaluationEnabled && showLegacyArchive;
     void fetchTelemetry(needDetails);
-  }, [fetchTelemetry, page, showLegacyArchive, memoryUser?.id]);
+  }, [fetchTelemetry, page, legacyEvaluationEnabled, showLegacyArchive, memoryUser?.id]);
 
   useEffect(() => {
     return () => {
@@ -361,7 +365,7 @@ export default function IntelligenceAuditDashboard({
   const titles: Record<AdminMenuKey, string> = {
     overview: "Ringkasan",
     sources: "Dokumen",
-    evaluation: showLegacyArchive ? "Riwayat Evaluasi Lama" : "Evaluasi AI",
+    evaluation: legacyEvaluationEnabled && showLegacyArchive ? "Riwayat Evaluasi Lama" : "Evaluasi AI",
     users: "Pengguna",
     system: "Sistem",
     logs: "Log Sistem",
@@ -369,9 +373,11 @@ export default function IntelligenceAuditDashboard({
   const descriptions: Record<AdminMenuKey, string> = {
     overview: "Pantau layanan, aktivitas, dan kesiapan pengetahuan chatbot.",
     sources: "Kelola dokumen, tabel, dan sumber resmi yang menjadi rujukan chatbot.",
-    evaluation: showLegacyArchive
-      ? "Arsip baca-saja skor benchmark heuristik lama (terpisah dari pengujian chat aktual di Quality Lab)."
-      : "Pusat Quality Lab untuk uji retrieval, uji live LLM terisolasi, penyimpanan kasus, replay, perbandingan, koreksi, dan kurasi.",
+    evaluation: !legacyEvaluationEnabled
+      ? "Pantau reaksi 👍/👎, sebaran kategori masukan negatif, dan detail baca-saja dari roomchat."
+      : showLegacyArchive
+        ? "Arsip baca-saja skor benchmark heuristik lama (terpisah dari pengujian chat aktual di Quality Lab)."
+        : "Pusat Quality Lab untuk uji retrieval, uji live LLM terisolasi, penyimpanan kasus, replay, perbandingan, koreksi, dan kurasi.",
     users: "Kelola akun lokal, persetujuan pendaftaran, kode undangan, peran Admin/User, dan Trash akun.",
     system: "Pantau kesehatan layanan/perangkat server dan tinjau konfigurasi model (hanya baca).",
     logs: "Telusuri aktivitas dan kegagalan tanpa membuka isi percakapan.",
@@ -553,7 +559,7 @@ export default function IntelligenceAuditDashboard({
               <h1 tabIndex={-1}>{titles[page]}</h1>
               <p>{descriptions[page]}</p>
             </div>
-            {page === "evaluation" && showLegacyArchive && (
+            {page === "evaluation" && legacyEvaluationEnabled && showLegacyArchive && (
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <button
                   type="button"
@@ -644,7 +650,11 @@ export default function IntelligenceAuditDashboard({
             />
           )}
 
-          {page === "evaluation" && !showLegacyArchive && (
+          {page === "evaluation" && !legacyEvaluationEnabled && (
+            <FeedbackInbox userKey={memoryUser?.id || ""} />
+          )}
+
+          {page === "evaluation" && legacyEvaluationEnabled && !showLegacyArchive && (
             <ResponseQualityLab
               userKey={memoryUser?.id || "local-user"}
               userRole={memoryUser?.role}
@@ -653,7 +663,7 @@ export default function IntelligenceAuditDashboard({
             />
           )}
 
-          {page === "evaluation" && showLegacyArchive && (
+          {page === "evaluation" && legacyEvaluationEnabled && showLegacyArchive && (
             <>
               <div className="q-notice-info" role="note">
                 <strong>Arsip Hanya Baca:</strong> Data di bawah ini berasal dari benchmark dataset

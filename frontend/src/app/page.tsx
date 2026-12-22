@@ -25,7 +25,12 @@ import { MoonIcon } from "@phosphor-icons/react/dist/csr/Moon";
 import RenameChatDialog from "@/components/RenameChatDialog";
 import SourcePanel, { type AnswerReference } from "@/components/SourcePanel";
 import FeedbackPopover from "@/components/FeedbackPopover";
-import { loadLocalFeedbackMap, type LocalFeedbackReaction } from "@/lib/account";
+import {
+  type ChatFeedbackRecord,
+  extractAppVersionFromHealth,
+  feedbackKey,
+  listMyFeedback,
+} from "@/lib/chatFeedback";
 import {useVirtualizer, defaultRangeExtractor} from "@tanstack/react-virtual";
 import {CHAT_RENDERING, shouldVirtualizeChat, selectVirtualMessages} from "@/lib/chatRendering";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -203,6 +208,7 @@ interface ChatMessage {
   suggestedThemes?: TaxThemeCode[];
   followUps?: string[];
   originalQuestion?: string;
+  appVersion?: string;
 }
 
 interface ChatSession {
@@ -455,6 +461,7 @@ export default function TaxAssistantView() {
   const [contextVisible, setContextVisible] = useState(false);
   const [contextPolicy, setContextPolicy] = useState<ContextPolicy | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>("");
+  const [serverAppVersion, setServerAppVersion] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -464,6 +471,8 @@ export default function TaxAssistantView() {
         if (!response.ok) return;
         const health = await response.json();
         if (!controller.signal.aborted && health.context_policy) setContextPolicy(health.context_policy);
+        const appVersion = extractAppVersionFromHealth(health);
+        if (!controller.signal.aborted && appVersion) setServerAppVersion(appVersion);
         const installed: string[] = health.ollama?.installed_local_models || [];
         if (controller.signal.aborted || !installed.length) return;
         const configured = health.ollama?.default_model;
@@ -584,10 +593,28 @@ export default function TaxAssistantView() {
   },[]);
   // Per-session generation state is derived from activeSession below.
   const [copiedId, setCopiedId] = useState<string>("");
-  const [localFeedbackMap, setLocalFeedbackMap] = useState<Record<string, LocalFeedbackReaction>>({});
+  const [feedbackMap, setFeedbackMap] = useState<Record<string, ChatFeedbackRecord>>({});
+
   useEffect(() => {
-    setLocalFeedbackMap(loadLocalFeedbackMap(memoryUser.id));
-  }, [memoryUser.id]);
+    let active = true;
+    setFeedbackMap({});
+    if (!memoryUser?.id || memoryUser.local) return;
+    void listMyFeedback()
+      .then((res) => {
+        if (!active) return;
+        const next: Record<string, ChatFeedbackRecord> = {};
+        for (const item of res.items || []) {
+          next[feedbackKey(item.room_id, item.message_id)] = item;
+        }
+        setFeedbackMap(next);
+      })
+      .catch(() => {
+        // Non-blocking (e.g. before migration 0016 is applied): chat remains usable
+      });
+    return () => {
+      active = false;
+    };
+  }, [memoryUser?.id, memoryUser?.local]);
 
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>("");
@@ -1178,6 +1205,7 @@ export default function TaxAssistantView() {
                         suggestedTheme: evt.suggested_theme || undefined,
                         suggestedThemes: suggestedTaxTargets(evt.suggested_themes || evt.suggested_theme, m.theme || effectiveTheme),
                         followUps: evt.follow_ups || [],
+                        ...(serverAppVersion ? { appVersion: serverAppVersion } : {}),
                       };
                     }
                     return m;
@@ -1781,14 +1809,21 @@ export default function TaxAssistantView() {
                             </button>
 
                             <FeedbackPopover
-                              userId={memoryUser?.id || "local-developer"}
+                              userId={memoryUser?.id || ""}
+                              roomId={activeSession.id}
                               messageId={m.id}
-                              initialReaction={localFeedbackMap[m.id] ?? null}
-                              onReactionChange={(next) => {
-                                setLocalFeedbackMap((prev) => {
+                              answerContent={m.content}
+                              disabled={Boolean(m.isStreaming || m.failed || !memoryUser?.id || memoryUser.local)}
+                              initialFeedback={feedbackMap[feedbackKey(activeSession.id, m.id)] ?? null}
+                              onEnsureHistorySynced={async () => {
+                                await flush();
+                              }}
+                              onFeedbackChange={(next) => {
+                                const key = feedbackKey(activeSession.id, m.id);
+                                setFeedbackMap((prev) => {
                                   const copy = { ...prev };
-                                  if (next) copy[m.id] = next;
-                                  else delete copy[m.id];
+                                  if (next) copy[key] = next;
+                                  else delete copy[key];
                                   return copy;
                                 });
                               }}

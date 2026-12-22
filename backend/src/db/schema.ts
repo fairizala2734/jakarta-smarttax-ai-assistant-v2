@@ -554,3 +554,63 @@ export const qualityIdempotencyKeys = pgTable(
   },
   (table) => [index('idx_quality_idempotency_created').on(table.createdAt)],
 );
+
+export const chatFeedbackItems = pgTable(
+  'chat_feedback_items',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    vote: text('vote').notNull(),
+    category: text('category'),
+    comment: text('comment'),
+    questionText: text('question_text'),
+    answerText: text('answer_text'),
+    textExcluded: boolean('text_excluded').notNull().default(false),
+    textExclusionReason: text('text_exclusion_reason'),
+    theme: text('theme').notNull().default('PBB-P2'),
+    origin: text('origin').notNull(),
+    answerVersion: text('answer_version').notNull().default('unknown'),
+    answerVersionSource: text('answer_version_source').notNull().default('unknown'),
+    submitAppVersion: text('submit_app_version').notNull().default('unknown'),
+    buildId: text('build_id').notNull().default('unknown'),
+    corpusVersion: text('corpus_version').notNull().default('unknown'),
+    noticeVersion: text('notice_version').notNull().default('1.2'),
+    revision: integer('revision').notNull().default(1),
+    clickedAt: timestamp('clicked_at', { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_chat_feedback_items_clicked_at').on(table.clickedAt),
+    index('idx_chat_feedback_items_filters').on(
+      table.theme,
+      table.vote,
+      table.answerVersion,
+      table.origin,
+      table.clickedAt,
+    ),
+  ],
+);
+
+export const chatFeedbackLinks = pgTable(
+  'chat_feedback_links',
+  {
+    feedbackId: uuid('feedback_id')
+      .primaryKey()
+      .references(() => chatFeedbackItems.id, { onDelete: 'cascade' }),
+    ownerUserId: uuid('owner_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    roomId: text('room_id').notNull(),
+    messageId: text('message_id').notNull(),
+    messageContentHash: text('message_content_hash').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_chat_feedback_links_owner_room_msg').on(
+      table.ownerUserId,
+      table.roomId,
+      table.messageId,
+    ),
+    index('idx_chat_feedback_links_owner_created').on(table.ownerUserId, table.createdAt),
+  ],
+);

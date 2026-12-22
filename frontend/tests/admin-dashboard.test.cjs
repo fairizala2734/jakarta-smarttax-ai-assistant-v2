@@ -258,6 +258,7 @@ test('AC1 & AC2: Dashboard renders 6 menus in order with aria-current, mobile me
         useAuth: () => ({ user: { id: 'admin-1', role: 'admin', name: 'Admin 1' } }),
       },
       '@/components/OperationsPanel': { __esModule: true, default: StubComp('OperationsPanel') },
+      '@/components/FeedbackInbox': { __esModule: true, default: StubComp('FeedbackInbox') },
       '@/components/ResponseQualityLab': { __esModule: true, default: StubComp('ResponseQualityLab') },
       '@/components/UserManagement': { __esModule: true, default: StubComp('UserManagement') },
       '@/components/SourceProcessingNotice': { __esModule: true, default: StubComp('SourceProcessingNotice') },
@@ -688,6 +689,7 @@ test('AC5: Legacy archive omits invalid/missing scores from chart (no fabricated
       useAuth: () => ({ user: { id: 'admin-1', role: 'admin', name: 'Admin 1' } }),
     },
     '@/components/OperationsPanel': { __esModule: true, default: StubComp('OperationsPanel') },
+    '@/components/FeedbackInbox': { __esModule: true, default: StubComp('FeedbackInbox') },
     '@/components/ResponseQualityLab': { __esModule: true, default: StubComp('ResponseQualityLab') },
     '@/components/UserManagement': { __esModule: true, default: StubComp('UserManagement') },
     '@/components/SourceProcessingNotice': { __esModule: true, default: StubComp('SourceProcessingNotice') },
@@ -699,7 +701,7 @@ test('AC5: Legacy archive omits invalid/missing scores from chart (no fabricated
 
   const renderDash = () => {
     harness.resetCursors();
-    return Dashboard({});
+    return Dashboard({ legacyEvaluationEnabled: true });
   };
 
   let tree = renderDash();
@@ -743,4 +745,60 @@ test('AC5: Legacy archive omits invalid/missing scores from chart (no fabricated
   findElements(tree, (n) => n.type === 'button' && renderToStaticMarkup(n).includes('Kembali ke Evaluasi AI'))[0].props.onClick();
   tree = renderDash();
   assert.match(renderToStaticMarkup(tree), /data-stub="ResponseQualityLab"/);
+});
+
+test('Tahap 2 AC4: Evaluasi AI tab renders FeedbackInbox (monitoring only), hides Quality Lab and legacy archive by default, and never fetches include_details=true telemetry', async () => {
+  const harness = createHookHarness();
+  const requestedUrls = [];
+
+  const StubComp = (name) => function StubRenderer() {
+    return React.createElement('div', { 'data-stub': name });
+  };
+
+  const { default: Dashboard } = loadFrontendModule('components/IntelligenceAuditDashboard.tsx', {
+    react: harness.mockReact,
+    '@/lib/api': {
+      ApiRequestLimitError: class extends Error {},
+      apiFetch: async (url) => {
+        requestedUrls.push(String(url));
+        return new Response(JSON.stringify(makeTelemetry('original')), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    },
+    '@/components/AuthProvider': {
+      useAuth: () => ({ user: { id: 'admin-1', role: 'admin', name: 'Admin 1' } }),
+    },
+    '@/components/OperationsPanel': { __esModule: true, default: StubComp('OperationsPanel') },
+    '@/components/FeedbackInbox': { __esModule: true, default: StubComp('FeedbackInbox') },
+    '@/components/ResponseQualityLab': { __esModule: true, default: StubComp('ResponseQualityLab') },
+    '@/components/UserManagement': { __esModule: true, default: StubComp('UserManagement') },
+    '@/components/SourceProcessingNotice': { __esModule: true, default: StubComp('SourceProcessingNotice') },
+    '@/components/MarkdownImport': { __esModule: true, default: StubComp('MarkdownImport') },
+    '@/components/KmUploadPanel': { __esModule: true, default: StubComp('KmUploadPanel') },
+    '@/components/SourceReviewPanel': { __esModule: true, default: StubComp('SourceReviewPanel') },
+    '@/components/ChunkDetailPanel': { __esModule: true, default: StubComp('ChunkDetailPanel') },
+  });
+
+  const renderDash = () => {
+    harness.resetCursors();
+    return Dashboard({});
+  };
+
+  let tree = renderDash();
+  findElements(tree, (n) => n.type === 'button' && renderToStaticMarkup(n).includes('Evaluasi AI'))[0].props.onClick();
+  tree = renderDash();
+  harness.flushChangedEffects();
+  await new Promise((r) => setTimeout(r, 15));
+  tree = renderDash();
+
+  const html = renderToStaticMarkup(tree);
+  assert.match(html, /data-stub="FeedbackInbox"/);
+  assert.doesNotMatch(html, /data-stub="ResponseQualityLab"/);
+  assert.doesNotMatch(html, /Riwayat Evaluasi Lama/);
+  assert.ok(
+    !requestedUrls.some((u) => u.includes('include_details=true')),
+    'Evaluasi AI tab must not fetch legacy archive telemetry details',
+  );
 });
