@@ -708,6 +708,96 @@ describe('13A â€” Local Auth, Argon2id, Activation Paths, Sessions & CSRF (AC01â
     expect(history.some((c) => c.consent_type === 'terms' || c.consent_type === 'development_program')).toBe(false);
   });
 
+  it('Tahap 2 AC5: PRIVACY_POLICY_VERSION is 1.2 for new registration and activation, while existing v1.1 accounts log in without overwriting historical acceptance', async () => {
+    expect(PRIVACY_POLICY_VERSION).toBe('1.2');
+
+    const admin = (
+      await bootstrapInitialAdmin(repo, {
+        name: 'Admin Kebijakan',
+        username: 'admin.policy12',
+        email: 'admin.policy12@example.local',
+        password: VALID_PASS_1,
+      })
+    ).admin;
+
+    // 1. Self-registration records policy_version 1.2
+    const reg = await auth.register({
+      name: 'Pendaftar v12',
+      username: 'pendaftar.v12',
+      email: 'pendaftar.v12@example.local',
+      unit_kerja: 'Unit Pelayanan',
+      password: VALID_PASS_1,
+      password_confirm: VALID_PASS_1,
+      terms_accepted: true,
+      policy_version: '1.2',
+    });
+    const regPrefs = await repo.getPreferences(reg.user.id);
+    expect(regPrefs.privacy_version).toBe('1.2');
+    const regConsents = await repo.listConsentHistory(reg.user.id);
+    expect(regConsents.some((c) => c.consent_type === 'terms' && c.policy_version === '1.2')).toBe(true);
+
+    // 2. Admin-created account activation records policy_version 1.2
+    const created = await auth.adminCreateUserAccount(admin.id, {
+      name: 'Aktivasi v12',
+      username: 'aktivasi.v12',
+      email: 'aktivasi.v12@example.local',
+      role: 'user',
+    });
+    const activated = await auth.activateAccountWithToken({
+      token: created.activation_token,
+      password: VALID_PASS_1,
+      password_confirm: VALID_PASS_1,
+      terms_accepted: true,
+      policy_version: '1.2',
+    });
+    expect(activated.user.status).toBe('active');
+    const actPrefs = await repo.getPreferences(activated.user.id);
+    expect(actPrefs.privacy_version).toBe('1.2');
+    const actConsents = await repo.listConsentHistory(activated.user.id);
+    expect(actConsents.some((c) => c.consent_type === 'terms' && c.policy_version === '1.2')).toBe(true);
+
+    // 3. Existing v1.1 account logs in without being blocked and without overwriting historical acceptance
+    const legacyV11 = await repo.createUser({
+      email: 'legacy11@example.local',
+      email_normalized: 'legacy11@example.local',
+      username: 'legacy.v11',
+      username_normalized: 'legacy.v11',
+      name: 'Pengguna v11',
+      unit_kerja: 'Unit Pajak',
+      password_hash: await hashPassword(VALID_PASS_1),
+      role: 'user',
+      status: 'active',
+      approved_at: '2026-06-01T00:00:00.000Z',
+    });
+    await repo.upsertPreferences(legacyV11.id, {
+      theme: 'dark',
+      font_size: 'normal',
+      privacy_contribution: 'none',
+      privacy_version: '1.1',
+      terms_accepted_at: '2026-06-01T00:00:00.000Z',
+    });
+    await repo.recordConsent({
+      user_id: legacyV11.id,
+      consent_type: 'terms',
+      choice: 'accepted',
+      policy_version: '1.1',
+      actor_user_id: legacyV11.id,
+    });
+
+    const loginRes = await auth.login({ identifier: 'legacy.v11', password: VALID_PASS_1 }, {});
+    expect(loginRes.user.id).toBe(legacyV11.id);
+    const ctx = await auth.authenticateRequest(loginRes.rawSessionToken);
+    expect(ctx?.user.id).toBe(legacyV11.id);
+
+    const preservedPrefs = await repo.getPreferences(legacyV11.id);
+    expect(preservedPrefs.privacy_version).toBe('1.1');
+    expect(preservedPrefs.terms_accepted_at).toBe('2026-06-01T00:00:00.000Z');
+    const preservedConsents = await repo.listConsentHistory(legacyV11.id);
+    expect(preservedConsents).toHaveLength(1);
+    expect(preservedConsents[0].policy_version).toBe('1.1');
+    expect(preservedConsents.some((c) => c.policy_version === '1.2')).toBe(false);
+  });
+
   it('13A-4: shared LAN/rewrite IP allows >5 legitimate registrations and ignores validation errors, while locking out repeated invalid invite tokens', async () => {
     const sharedIp = '127.0.0.1';
 

@@ -1,29 +1,41 @@
 "use client";
 
-import React from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { ArrowSquareOutIcon } from "@phosphor-icons/react/dist/csr/ArrowSquareOut";
 import { CURRENT_POLICY_VERSION, type UserPreferences } from "@/lib/account";
+import {
+  type ChatFeedbackRecord,
+  listMyFeedback,
+  withdrawChatFeedback,
+} from "@/lib/chatFeedback";
 
 export interface PrivacyChoicesProps {
   preferences: UserPreferences;
   isLocalDev?: boolean;
   disabled?: boolean;
   onWithdrawLegacyContribution?: () => Promise<void> | void;
+  initialMyFeedback?: ChatFeedbackRecord[];
 }
 
 /**
- * Simplified Settings -> Privasi & Data panel (13C-7 & AC05):
- * - Displays accurate program status, policy version, acceptance date (if recorded),
- *   and opens /ketentuan-privasi in a separate tab (noopener, noreferrer) without losing drafts.
+ * Settings -> Privasi & Data panel (v1.2):
+ * - Displays accurate program status, recorded policy version (never overwriting historical v1.0/v1.1),
+ *   feedback notice (90-day retention & withdrawal right), and opens /ketentuan-privasi in a new tab.
  * - Preserves withdrawal path ONLY for legacy v1.0 accounts that opted into full/selective.
- * - Never displays fake consent status for local-developer or legacy accounts.
+ * - Lists user's own submitted feedback (including after room deletion) with a "Tarik masukan" action.
  */
 export default function PrivacyChoices({
   preferences,
   isLocalDev = false,
   disabled = false,
   onWithdrawLegacyContribution,
+  initialMyFeedback,
 }: PrivacyChoicesProps) {
+  const [myFeedback, setMyFeedback] = useState<ChatFeedbackRecord[]>(initialMyFeedback ?? []);
+  const [fbLoading, setFbLoading] = useState<boolean>(false);
+  const [fbError, setFbError] = useState<string | null>(null);
+  const [withdrawingId, setWithdrawingId] = useState<string | null>(null);
+
   const hasLegacyOptIn =
     !isLocalDev &&
     (preferences.privacy_contribution === "full" || preferences.privacy_contribution === "selective");
@@ -46,26 +58,60 @@ export default function PrivacyChoices({
       ? "Belum tercatat"
       : `v${preferences.privacy_version}`;
 
+  const loadMine = useCallback(async () => {
+    if (isLocalDev || initialMyFeedback !== undefined) return;
+    setFbLoading(true);
+    setFbError(null);
+    try {
+      const res = await listMyFeedback();
+      setMyFeedback(res.items || []);
+    } catch (err) {
+      setFbError(err instanceof Error ? err.message : "Gagal memuat daftar masukan.");
+    } finally {
+      setFbLoading(false);
+    }
+  }, [isLocalDev, initialMyFeedback]);
+
+  useEffect(() => {
+    void loadMine();
+  }, [loadMine]);
+
+  const handleWithdrawItem = async (feedbackId: string) => {
+    if (disabled || withdrawingId) return;
+    setWithdrawingId(feedbackId);
+    setFbError(null);
+    try {
+      await withdrawChatFeedback(feedbackId);
+      setMyFeedback((prev) => prev.filter((item) => item.id !== feedbackId));
+    } catch (err) {
+      setFbError(err instanceof Error ? err.message : "Gagal menarik masukan.");
+    } finally {
+      setWithdrawingId(null);
+    }
+  };
+
   return (
     <div className="jst-privacy-panel">
       <div className="jst-privacy-status-box">
-        <strong>Status Program Pengembangan AI</strong>
+        <strong>Pemantauan Masukan Chat (Kebijakan v{CURRENT_POLICY_VERSION})</strong>
         {isLocalDev ? (
           <p>
             Mode pengembangan lokal aktif. Tidak ada pencatatan persetujuan akun atau pengumpulan
-            percakapan terpusat. Masukan sederhana tetap tersimpan di perangkat ini.
+            percakapan terpusat.
           </p>
         ) : (
           <p>
-            Akun ini mengikuti program pengembangan Jakarta SmartTax AI. Pengumpulan evaluasi
-            terpusat belum aktif. Masukan Anda masih tersimpan di perangkat ini.
+            Saat Anda mengklik 👍 atau 👎 pada jawaban chat, penilaian beserta pasangan
+            pertanyaan–jawaban yang lolos penyaringan privasi dikirim ke tim admin untuk pemantauan
+            mutu (retensi maksimal 90 hari). Anda dapat menarik masukan kapan saja tanpa memengaruhi
+            akses chat. Reaksi lokal lama tidak diunggah otomatis.
           </p>
         )}
       </div>
 
       <dl className="jst-privacy-meta">
         <div>
-          <dt>Versi Ketentuan</dt>
+          <dt>Versi Ketentuan Tercatat</dt>
           <dd>{policyVersionLabel}</dd>
         </div>
         <div>
@@ -90,6 +136,41 @@ export default function PrivacyChoices({
             >
               Tarik Persetujuan Lama
             </button>
+          )}
+        </div>
+      )}
+
+      {!isLocalDev && (
+        <div className="jst-privacy-feedback-box">
+          <strong>Masukan Anda ({myFeedback.length})</strong>
+          {fbLoading && <p className="jst-note">Memuat masukan Anda…</p>}
+          {fbError && (
+            <p className="jst-note" role="alert">
+              {fbError}
+            </p>
+          )}
+          {!fbLoading && myFeedback.length === 0 && !fbError && (
+            <p className="jst-note">Belum ada masukan aktif yang tersimpan di server.</p>
+          )}
+          {myFeedback.length > 0 && (
+            <ul className="jst-privacy-feedback-list">
+              {myFeedback.map((item) => (
+                <li key={item.id} className="jst-privacy-feedback-item">
+                  <span>
+                    {item.vote === "up" ? "👍" : "👎"} · {item.theme}
+                    {item.category ? ` · ${item.category}` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    className="jst-float-btn"
+                    disabled={disabled || withdrawingId === item.id}
+                    onClick={() => void handleWithdrawItem(item.id)}
+                  >
+                    {withdrawingId === item.id ? "Menarik…" : "Tarik masukan"}
+                  </button>
+                </li>
+              ))}
+            </ul>
           )}
         </div>
       )}

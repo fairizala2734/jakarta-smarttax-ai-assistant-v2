@@ -386,7 +386,7 @@ test('AC09 / AC05: TermsPrivacyPage handles Daftar -> Ketentuan -> Kembali, dire
   assert.equal(apiCalls.length, 1, 'Double-click while in-flight must NOT send duplicate POST');
   assert.equal(apiCalls[0].url, '/api/auth/register');
   assert.equal(apiCalls[0].body.terms_accepted, true);
-  assert.equal(apiCalls[0].body.policy_version, '1.1');
+  assert.equal(apiCalls[0].body.policy_version, '1.2');
 
   // Complete in-flight POST -> clears draft, sets notice, redirects to /login
   resolvePost();
@@ -429,7 +429,11 @@ test('AC05: PrivacyChoices renders accurate v1.1 status, legacy v1.0 withdrawal 
 
   // Legacy v1.0 account with full opt-in -> shows v1.0 & withdrawal button that invokes callback
   let withdrawn = false;
-  const legacyTree = PrivacyChoices({
+  const legacyHarness = createComponentHarness();
+  const { default: LegacyPrivacyChoices } = loadFrontendModule('components/PrivacyChoices.tsx', {
+    react: legacyHarness.reactMock,
+  });
+  const legacyTree = legacyHarness.render(LegacyPrivacyChoices, {
     preferences: {
       theme: 'dark',
       font_size: 'normal',
@@ -438,6 +442,7 @@ test('AC05: PrivacyChoices renders accurate v1.1 status, legacy v1.0 withdrawal 
       terms_accepted_at: '2026-01-01T00:00:00.000Z',
     },
     isLocalDev: false,
+    initialMyFeedback: [],
     onWithdrawLegacyContribution: () => {
       withdrawn = true;
     },
@@ -677,14 +682,42 @@ test('AC04 / AC06: FeedbackPopover renders honest local-only notice and page.tsx
     const harness = createComponentHarness();
     const { default: FeedbackPopover } = loadFrontendModule('components/FeedbackPopover.tsx', {
       react: harness.reactMock,
+      '@/lib/api': {
+        apiFetch: async () => ({
+          ok: true,
+          status: 201,
+          json: async () => ({
+            id: 'fb-ui-1',
+            room_id: 'room-a',
+            message_id: 'msg-1',
+            vote: 'up',
+            category: null,
+            comment: null,
+            text_excluded: false,
+            text_exclusion_reason: null,
+            theme: 'PBB-P2',
+            answer_version: '2.0.0',
+            answer_version_source: 'client_metadata',
+            submit_app_version: '2.0.0',
+            notice_version: '1.2',
+            revision: 1,
+            clicked_at: '2026-12-22T05:00:00.000Z',
+            updated_at: '2026-12-22T05:00:00.000Z',
+          }),
+        }),
+        ApiRequestLimitError: class ApiRequestLimitError extends Error {},
+      },
     });
 
-    // Render FeedbackPopover and click thumbs-up to save reaction locally
-    let fbTree = harness.render(FeedbackPopover, {
+    // Render FeedbackPopover and click thumbs-up -> immediately starts saving & opens pop-up
+    const fbProps = {
       userId: 'user-a',
+      roomId: 'room-a',
       messageId: 'msg-1',
-      initialReaction: null,
-    });
+      answerContent: 'Jawaban contoh PBB-P2.',
+      initialFeedback: null,
+    };
+    let fbTree = harness.render(FeedbackPopover, fbProps);
     const thumbUpBtn = findElements(
       fbTree,
       (el) => el.type === 'button' && /membantu/i.test(String(el.props['aria-label'] || '')),
@@ -692,14 +725,11 @@ test('AC04 / AC06: FeedbackPopover renders honest local-only notice and page.tsx
     assert.ok(thumbUpBtn, 'Expected thumbs-up button');
     thumbUpBtn.props.onClick();
 
-    fbTree = harness.render(FeedbackPopover, {
-      userId: 'user-a',
-      messageId: 'msg-1',
-      initialReaction: null,
-    });
+    fbTree = harness.render(FeedbackPopover, fbProps);
     const fbHtml = renderToStaticMarkup(fbTree);
-    assert.ok(fbHtml.includes('Tersimpan di perangkat ini'));
-    assert.ok(!/terkirim ke server/i.test(fbHtml));
+    assert.ok(fbHtml.includes('Menyimpan'));
+    assert.ok(fbHtml.includes('Apa yang membantu?'));
+    assert.ok(!/opsional/i.test(fbHtml));
   } finally {
     global.window = prevWin;
   }

@@ -71,7 +71,7 @@ test('13C / AC05: TermsPrivacy & PrivacyChoices reflect v1.1 pilot status withou
     path.join(__dirname, '../src/components/PrivacyChoices.tsx'),
     'utf8',
   );
-  assert.equal(account.CURRENT_POLICY_VERSION, '1.1');
+  assert.equal(account.CURRENT_POLICY_VERSION, '1.2');
   assert.ok(termsSrc.includes('Apa yang terjadi saat saya mendaftar?'));
   assert.ok(termsSrc.includes('Siapa yang dapat melihat percakapan saya?'));
   assert.ok(termsSrc.includes('Bagaimana saya menghubungi pengelola?'));

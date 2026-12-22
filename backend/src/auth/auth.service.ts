@@ -42,7 +42,7 @@ import {
   verifyPassword,
 } from './password';
 
-export const PRIVACY_POLICY_VERSION = '1.1';
+export const PRIVACY_POLICY_VERSION = '1.2';
 
 export type AdminAccountState =
   | 'awaiting_activation'
