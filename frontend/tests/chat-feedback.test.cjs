@@ -631,30 +631,54 @@ test('AC2: covers category-only (outside click), comment-only (blur out), cleari
   const outsideNode = { id: 'outside' };
   const attachMockRefs = (tree) => {
     const wrapEl = harness.findAll(tree, (n) => n.type === 'div' && n.props?.className === 'jst-fb-wrap')[0];
-    if (wrapEl?.ref && typeof wrapEl.ref === 'object') {
-      wrapEl.ref.current = { contains: (node) => node === insideNode };
+    if (wrapEl?.props.ref && typeof wrapEl.props.ref === 'object') {
+      wrapEl.props.ref.current = { contains: (node) => node === insideNode };
     }
     const popEl = harness.findAll(tree, (n) => n.props?.role === 'dialog')[0];
-    if (popEl?.ref && typeof popEl.ref === 'object') {
-      popEl.ref.current = { contains: (node) => node === insideNode };
+    if (popEl?.props.ref && typeof popEl.props.ref === 'object') {
+      popEl.props.ref.current = { contains: (node) => node === insideNode };
     }
   };
 
   let tree = harness.render(props);
   attachMockRefs(tree);
 
+  // The chat page passes each saved record back as initialFeedback on the next render.
+  const applyParentUpdate = () => {
+    props = { ...props, initialFeedback: changed.at(-1) };
+    harness.render(props);
+    tree = harness.rerender(); // include state changes from effects
+    attachMockRefs(tree);
+  };
+  const popupTitle = () => harness.findAll(tree, (n) => n.props?.role === 'dialog')[0]?.props['aria-label'];
+
   // 1. Rapid clicks: 👎 then immediately 👍 -> 1 POST + 1 serialized PATCH (no duplicate POST)
   const downBtn = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
   const upBtn = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban membantu')[0];
+  deferPost = true;
   downBtn.props.onClick();
-  upBtn.props.onClick();
-  await new Promise((r) => setTimeout(r, 30));
   tree = harness.rerender();
-  attachMockRefs(tree);
+  harness.findAll(tree, (n) => n.type === 'textarea')[0].props.onChange({ target: { value: 'Draft negatif' } });
+  for (let i = 0; i < 20 && !pendingPostResolve; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(pendingPostResolve);
+  upBtn.props.onClick();
+  tree = harness.rerender();
+  assert.equal(popupTitle(), 'Apa yang membantu?');
+  assert.equal(harness.findAll(tree, (n) => n.type === 'textarea')[0].props.value, '');
+  pendingPostResolve();
+  pendingPostResolve = null;
+  deferPost = false;
+  await new Promise((resolve) => setImmediate(resolve));
+  applyParentUpdate();
   assert.equal(apiCalls.filter((c) => c.method === 'POST').length, 1, 'Rapid clicks must not create duplicate POST');
   assert.equal(apiCalls.length, 2);
   assert.equal(apiCalls[1].method, 'PATCH');
   assert.equal(apiCalls[1].body.vote, 'up');
+
+  assert.equal(popupTitle(), 'Apa yang membantu?',
+    'The parent echo of a vote must not close the dialog');
 
   // 2. Comment-only save via blur out (focus leaving pop-up), while internal focus move does NOT close or save
   const ta1 = harness.findAll(tree, (n) => n.type === 'textarea')[0];
@@ -674,6 +698,7 @@ test('AC2: covers category-only (outside click), comment-only (blur out), cleari
   assert.equal(apiCalls[2].method, 'PATCH');
   assert.equal(apiCalls[2].body.category, null);
   assert.equal(apiCalls[2].body.comment, 'Penjelasan sangat jelas');
+  applyParentUpdate();
   assert.equal(harness.findAll(tree, (n) => n.props?.role === 'dialog').length, 0);
 
   // 3. Vote switch 👍 -> 👎 resets old comment & opens pop-up; select category-only & close via outside click (mousedown)
@@ -751,6 +776,30 @@ test('AC2: covers category-only (outside click), comment-only (blur out), cleari
   assert.ok(harness.textOf(tree).includes('Gagal menghapus di server'));
   const downAfterDelErr = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
   assert.equal(downAfterDelErr.props['aria-pressed'], true, 'DELETE failure must restore server vote state');
+
+  // Switch both ways while the pop-up is open, including a draft for the previous vote.
+  downAfterDelErr.props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  applyParentUpdate();
+  for (const [label, title, vote] of [
+    ['Jawaban membantu', 'Apa yang membantu?', 'up'],
+    ['Jawaban perlu diperbaiki', 'Apa yang bisa kami perbaiki?', 'down'],
+  ]) {
+    const before = apiCalls.length;
+    const dialog = harness.findAll(tree, (n) => n.props?.role === 'dialog')[0];
+    harness.findAll(tree, (n) => n.type === 'textarea')[0].props.onChange({ target: { value: 'Draft lama' } });
+    dialog.props.onBlur({ relatedTarget: insideNode });
+    harness.findAll(tree, (n) => n.props?.['aria-label'] === label)[0].props.onClick();
+    tree = harness.rerender();
+    assert.equal(popupTitle(), title);
+    assert.equal(harness.findAll(tree, (n) => n.type === 'textarea')[0].props.value, '');
+    await new Promise((resolve) => setImmediate(resolve));
+    applyParentUpdate();
+    assert.equal(apiCalls.length, before + 1);
+    assert.equal(apiCalls.at(-1).body.vote, vote);
+    assert.equal(popupTitle(), title);
+    assert.equal(harness.findAll(tree, (n) => n.props?.className === 'jst-fb-reasons').length, vote === 'down' ? 1 : 0);
+  }
 
   // 7. Account/room switch during slow POST prevents stale response from leaking into new account/room
   deferPost = true;
