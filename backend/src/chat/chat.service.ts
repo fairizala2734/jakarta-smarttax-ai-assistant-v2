@@ -525,6 +525,7 @@ export function shouldPrependPriorUserQuery(params: {
   isDeepenFollowup: boolean;
   isReuseFollowup: boolean;
 }): boolean {
+  if (params.discourseAct === 'topic_shift') return false;
   const trimmed = (params.query || '').trim();
   if (!trimmed) return false;
   if (params.isDeepenFollowup || params.isReuseFollowup) return true;
@@ -1156,7 +1157,7 @@ export class ChatService implements OnApplicationBootstrap {
         [
           {
             role: 'system',
-            content: strategy.prompts.catalogSystemPrompt,
+            content: `${strategy.prompts.catalogSystemPrompt}\nFokus tema aktif: ${TAX_THEME_NAMES[params.domain] || params.domain}.`,
           },
           {
             role: 'user',
@@ -1425,7 +1426,7 @@ export class ChatService implements OnApplicationBootstrap {
         (isTimeMismatch || isMultiPhaseTimeQuestion
           ? ''
           : hasPriorTurn && uniquePhases.length === 0
-            ? `Percakapan sudah berjalan (${localTime.clockLabel} ${localTime.phase}): langsung tanggapi atau persilakan pengguna dengan hangat tanpa mengulang sapaan waktu (mis. "Silakan, mau tanya apa soal PBB-P2?"). `
+            ? `Percakapan sudah berjalan (${localTime.clockLabel} ${localTime.phase}): langsung tanggapi atau persilakan pengguna dengan hangat tanpa mengulang sapaan waktu (mis. "Silakan, mau tanya apa soal ${themeLabel}?"). `
             : `Waktu perangkat nyata: ${localTime.clockLabel} (${localTime.phase}, sapaan tepat: "${localTime.greeting}"). Jika pengguna menyapa, balas ramah sesuai waktu ini; jika bertanya waktu sekarang, sebutkan pukul ${localTime.clockLabel} (${localTime.phase}). `) +
         (params.isRepair
           ? 'Pengguna sedang mengoreksi respons sebelumnya: minta maaf singkat 1 kalimat, lalu persilakan menyampaikan pertanyaan.'
@@ -1436,10 +1437,10 @@ export class ChatService implements OnApplicationBootstrap {
       const isAskingAboutTime = /\?|bukannya|sekarang/i.test(params.query);
       const socialUserContent = isTimeMismatch
         ? isAskingAboutTime
-          ? `Pengguna menanyakan waktu sekarang dengan dugaan yang keliru. Jawab santai bahwa sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}, lalu tawarkan bantuan PBB-P2.${params.noThinkSuffix}`
-          : `Pengguna menyapa dengan waktu yang keliru (padahal sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}). Koreksi dengan ramah dan santai bahwa sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}, sapa "${localTime.greeting}!", lalu tawarkan bantuan PBB-P2.${params.noThinkSuffix}`
+          ? `Pengguna menanyakan waktu sekarang dengan dugaan yang keliru. Jawab santai bahwa sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}, lalu tawarkan bantuan ${themeLabel}.${params.noThinkSuffix}`
+          : `Pengguna menyapa dengan waktu yang keliru (padahal sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}). Koreksi dengan ramah dan santai bahwa sekarang sudah ${localTime.phase} pukul ${localTime.clockLabel}, sapa "${localTime.greeting}!", lalu tawarkan bantuan ${themeLabel}.${params.noThinkSuffix}`
         : isIslamicGreeting
-          ? `Pengguna mengucapkan salam Islam. Jawab ramah dimulai dengan "Waalaikumsalam", lanjutkan sapaan "${localTime.greeting}!", dan tawarkan bantuan PBB-P2.${params.noThinkSuffix}`
+          ? `Pengguna mengucapkan salam Islam. Jawab ramah dimulai dengan "Waalaikumsalam", lanjutkan sapaan "${localTime.greeting}!", dan tawarkan bantuan ${themeLabel}.${params.noThinkSuffix}`
           : `${params.query}${params.noThinkSuffix}`;
       messages = [
         { role: 'system', content: socialPrompt },
@@ -1689,19 +1690,24 @@ export class ChatService implements OnApplicationBootstrap {
 
       // 3. Auto-deteksi Kalkulator PBB-P2 deterministik — angka dihitung eksak oleh decimal.js,
       // lalu disajikan 100% secara natural oleh LLM (tanpa template kaku) tanpa LLM menghitung ulang.
+      const otherTax = explicitOtherTax(query, domain);
+      const allowPbbCalculator = domain === 'PBB-P2' && !otherTax;
       const calcSessionKey = req.room_id ? `${ownerAccountId}:${String(req.room_id)}` : null;
       const historyList = Array.isArray(req.history) ? req.history : [];
-      if (calcSessionKey && historyList.length === 0) {
+      if (allowPbbCalculator && calcSessionKey && historyList.length === 0) {
         // Fresh session or reused default room_id: never inherit stale calc state
         this.calcSessionState.delete(calcSessionKey);
       }
-      const cachedEntry = calcSessionKey ? this.calcSessionState.get(calcSessionKey) : null;
+      const cachedEntry =
+        allowPbbCalculator && calcSessionKey ? this.calcSessionState.get(calcSessionKey) : null;
       const cachedCalcInput =
         cachedEntry && Date.now() - cachedEntry.updatedAt <= this.calcSessionTtlMs
           ? cachedEntry.input
           : null;
 
-      let detectedCalc = this.calculatorService.tryExtractAndCalculate(query);
+      let detectedCalc = allowPbbCalculator
+        ? this.calculatorService.tryExtractAndCalculate(query)
+        : null;
       const hasNumericOverrideParam =
         /\b(?:pembebasan|pengurangan|keringanan|denda|tarif|njkp)\s*(?:sebesar\s*)?\d+(?:[.,]\d+)?\s*(?:%|persen)/i.test(
           query,
@@ -1714,6 +1720,7 @@ export class ChatService implements OnApplicationBootstrap {
           query,
         );
       if (
+        allowPbbCalculator &&
         !detectedCalc &&
         !isPolicyEligibilityQuestion &&
         query.length <= 180 &&
@@ -1905,10 +1912,10 @@ export class ChatService implements OnApplicationBootstrap {
           query,
         );
       if (
+        allowPbbCalculator &&
         !detectedCalc &&
         INCOMPLETE_CALC_RE.test(query) &&
-        !asksRegulationInCalc &&
-        !explicitOtherTax(query, domain)
+        !asksRegulationInCalc
       ) {
         this.writeEvent(res, { type: 'status', text: 'Menyusun balasan…' });
         const release = await this.inferenceQueueService.acquire();
@@ -1979,7 +1986,6 @@ export class ChatService implements OnApplicationBootstrap {
 
       // 4. Intent & Query Understanding Router (5-Signal Universal Router on Lite; v1 Router on Original)
       const routerStart = Date.now();
-      const otherTax = explicitOtherTax(query, domain);
       const mustGround = isMustGroundQuery(query, otherTax) || Boolean(detectedCalc);
 
       // Fast pre-check BEFORE router: personal NOP / live account lookup (privacy & anti-hallucination boundary)
@@ -2443,6 +2449,7 @@ export class ChatService implements OnApplicationBootstrap {
 
       // 5. Multi-turn room_memories + Evidence Reuse (paritas v1 lines 787-805 & 900-910)
       const roomMemory = await this.loadRoomMemory(req.room_id, ownerAccountId);
+      const isTopicShift = universalDecision?.discourse_act === 'topic_shift';
       const priorHits = this.extractPriorEvidenceHits(req.history);
       const isAnaphoricMoreFromDoc =
         /\b(?:apa\s+lagi|info(?:rmasi)?\s+apa\s+lagi|hal\s+(?:penting\s+)?apa\s+lagi|poin\s+apa\s+lagi|selain\s+itu)\b/i.test(
@@ -2453,6 +2460,7 @@ export class ChatService implements OnApplicationBootstrap {
       const hasExplicitSingleChapter =
         !WHOLE_DOC_MULTI_BAB_RE.test(query) && Boolean(normalizeChapterIdentifier(query));
       const isDeepenFollowup =
+        !isTopicShift &&
         (DEEPEN_FOLLOWUP_RE.test(query) ||
           PURE_CONTINUE_FOLLOWUP_RE.test(query) ||
           isAnaphoricMoreFromDoc) &&
@@ -2467,16 +2475,18 @@ export class ChatService implements OnApplicationBootstrap {
         ) ||
         (TAX_DOMAIN_SIGNAL_RE.test(query) && query.trim().split(/\s+/).length >= 5);
       const isPriorSessionDocIdentityQuery =
+        !isTopicShift &&
         isDocumentReferenceOrConfirmationQuery(query) &&
         !hasRequestedDocument(query) &&
         priorHits.length > 0 &&
         !/\b(?:modul|platform|jst|smarttax|tarif|denda|keberatan|pembebasan|njop)\b/i.test(query);
       const isReuseFollowup =
-        (REUSE_FOLLOWUP_RE.test(query) &&
+        !isTopicShift &&
+        ((REUSE_FOLLOWUP_RE.test(query) &&
           !introducesNewTaxTopic &&
           !isDeepenFollowup &&
           !isWholeDocAnaphoricSummary) ||
-        isPriorSessionDocIdentityQuery;
+          isPriorSessionDocIdentityQuery);
       const canReuseEvidence = isReuseFollowup && priorHits.length > 0;
       const latestPrevUserText = (Array.isArray(req.history) ? [...req.history].reverse() : []).find(
         (h) => h?.role === 'user' && h.content && String(h.content).trim() !== query,
@@ -2609,6 +2619,7 @@ export class ChatService implements OnApplicationBootstrap {
             query,
           );
         const priorSingleDocId =
+          !isTopicShift &&
           !isNormativeCrossDocQuestion &&
           (isDeepenFollowup ||
             isShortContextual ||
@@ -2914,8 +2925,11 @@ export class ChatService implements OnApplicationBootstrap {
           query,
         );
       if (asksSimpleEverydayLanguage) {
+        const asksBriefLength = /\bsingkat\b/i.test(query);
         systemPrefixes.push(
-          'GAYA BAHASA SEDERHANA: Tulis ulang dengan bahasa obrolan sehari-hari yang sangat ringkas, ramah, dan langsung ke inti (maksimal 1 paragraf pendek atau 3–4 poin singkat, panjang sekitar 300–550 karakter, gunakan sapaan natural seperti "kamu"/"Anda" tanpa jargon birokratis). Fokus HANYA pada ketentuan tahun terbaru (jangan ulang tahun 2024/2025 dan jangan tulis penyangkalan yang bertentangan dengan isi).',
+          asksBriefLength
+            ? 'GAYA BAHASA SEDERHANA: Tulis ulang dengan bahasa obrolan sehari-hari yang sangat ringkas, ramah, dan langsung ke inti (maksimal 1 paragraf pendek atau 3–4 poin singkat, panjang sekitar 300–550 karakter, gunakan sapaan natural seperti "kamu"/"Anda" tanpa jargon birokratis).'
+            : 'GAYA BAHASA SEDERHANA: Gunakan bahasa obrolan sehari-hari yang sederhana, ramah, dan mudah dipahami tanpa jargon birokratis berlebih serta tanpa mengubah akurasi hukum.',
         );
       }
       if (universalDecision?.has_presupposition) {
@@ -2988,10 +3002,13 @@ export class ChatService implements OnApplicationBootstrap {
           otherTopics.length > 0 && asksTaxScopeOrCrossTax
             ? ` CAKUPAN LINTAS TOPIK: Peraturan ini secara keseluruhan juga memuat pembahasan tentang ${otherTopics.join(', ')}. Sebutkan hal tersebut secara ringkas karena relevan dengan pertanyaan cakupan pajak pengguna.`
             : '';
+        const skipSummaryIntroPreamble = alreadyIntroducedSameDoc || wantsDetailedSummary;
         const noRepeatPreambleNote =
-          alreadyIntroducedSameDoc || wantsDetailedSummary
-            ? ' HEMAT PEMBUKA (WAJIB): LANGSUNG masuk ke inti rincian yang diminta pengguna — DILARANG menulis paragraf perkenalan judul panjang atau ringkasan tujuan umum dokumen ("Secara umum, dokumen ini bertujuan...").'
-            : ' HEMAT PEMBUKA: Berikan pengantar singkat hanya jika memang diperlukan oleh pertanyaan (sebutkan nama dokumen ringkas bila baru pertama kali dirujuk), lalu langsung masuk ke pokok isi secara terstruktur.';
+          documentSummaryMeta.is_partial_corpus_extract
+            ? ''
+            : skipSummaryIntroPreamble
+              ? ' HEMAT PEMBUKA (WAJIB): LANGSUNG masuk ke inti rincian yang diminta pengguna — DILARANG menulis paragraf perkenalan judul panjang atau ringkasan tujuan umum dokumen ("Secara umum, dokumen ini bertujuan...").'
+              : '';
         const detailedPerBabDirective = wantsDetailedSummary
           ? ' MODE DETAIL PER BAB (WAJIB TERSTRUKTUR): Pengguna meminta rincian MENDALAM per BAB. WAJIB gunakan heading/judul tebal per BAB (mis. **BAB I — ...**, **BAB II — ...**) dengan bullet poin bernomor dan **kata kunci ditebalkan** (sub-kegiatan, angka target, tahun, mekanisme, syarat, penanggung jawab) + sitasi [n]. DILARANG menulis paragraf polos panjang tanpa poin.'
           : '';
@@ -3002,9 +3019,11 @@ export class ChatService implements OnApplicationBootstrap {
         const rule3Summary = asksClosingOrRepealSummary
           ? '(3) DILARANG menyalin daftar definisi Pasal 1 satu per satu, tetapi WAJIB menyertakan ringkasan BAB penutup/peralihan yang diminta: jelaskan tegas ketentuan pencabutan dan bedakan pencabutan langsung vs ketentuan peralihan bersyarat bila ada, atau nyatakan jujur bila pasal penutup hanya mengatur tanggal mulai berlaku tanpa klausul pencabutan; '
           : '(3) DILARANG menghabiskan ruang jawaban dengan menyalin seluruh daftar definisi Pasal 1 satu per satu atau kalimat penutup standar ("mulai berlaku pada tanggal diundangkan") — cukup rangkum istilah kunci jika relevan; ';
-        const openingRule1 = alreadyIntroducedSameDoc
-          ? ' ATURAN WAJIB: (1) Langsung masuk ke struktur/rincian jawaban tanpa mengulang paragraf perkenalan judul panjang dokumen; '
-          : ` ATURAN WAJIB RINGKASAN: (1) WAJIB sebutkan judul lengkap peraturan ("${readableTitle}") secara jelas di pembukaan jawaban; `;
+        const openingRule1 = documentSummaryMeta.is_partial_corpus_extract
+          ? ' ATURAN WAJIB: (1) Pertahankan kalimat pembuka cakupan parsial di atas tanpa menggantinya dengan pengenalan umum dokumen; '
+          : skipSummaryIntroPreamble
+            ? ' ATURAN WAJIB: (1) Langsung masuk ke struktur/rincian jawaban tanpa mengulang paragraf perkenalan judul panjang dokumen; '
+            : ` ATURAN WAJIB RINGKASAN: (1) WAJIB sebutkan judul lengkap peraturan ("${readableTitle}") secara jelas di pembukaan jawaban; `;
         const commonSummaryRules =
           openingRule1 +
           '(2) Susun secara PROPORSIONAL mengikuti struktur dan pilar/bab substansi utama dari awal hingga akhir (ketentuan diktum/keputusan bila ada termasuk tanggal mulai berlaku & kondisi penyesuaian, tujuan/ruang lingkup, skala/angka inti & seluruh pilar/area fokus yang ada di kutipan, mekanisme monitoring & evaluasi bila tersedia, serta contoh kegiatan beserta target tahunan & penanggung jawab) — prioritaskan substansi keputusan & target inti dibanding metodologi penyusunan, dan bedakan tegas target/rencana dari realisasi; ' +
@@ -3014,7 +3033,7 @@ export class ChatService implements OnApplicationBootstrap {
           '(6) Tulis angka, simbol perbandingan, dan satuan dalam teks biasa (mis. ≤ 10.000 m², bukan LaTeX seperti $\\le$).';
         const scopeGuidance = documentSummaryMeta.is_partial_corpus_extract
           ? `PERINGATAN CAKUPAN PARSIAL (WAJIB DISAMPAIKAN JUJUR): Basis data sistem saat ini baru mengindeks sebagian pasal dari peraturan ini (${pageRange}; bagian terindeks: ${indexedOutline}). ` +
-            'Awali jawaban dengan 1 kalimat singkat dan transparan bahwa ringkasan berikut merangkum pasal-pasal yang terindeks di sistem (bukan seluruh isi peraturan dari awal hingga akhir), dan JANGAN menyajikan sebagian pasal ini seolah-olah merupakan ringkasan keseluruhan dokumen.' +
+            `Awali jawaban dengan 1 kalimat singkat dan transparan bahwa ringkasan berikut merangkum sebagian pasal dari "${readableTitle}" yang terindeks di sistem (bukan seluruh isi peraturan dari awal hingga akhir), dan JANGAN menyajikan sebagian pasal ini seolah-olah merupakan ringkasan keseluruhan dokumen.` +
             outlineNote +
             multiTopicNote +
             noRepeatPreambleNote +
@@ -3023,8 +3042,8 @@ export class ChatService implements OnApplicationBootstrap {
           : documentSummaryMeta.is_stratified_subset
             ? `CAKUPAN DOKUMEN BERBASIS HIERARKI & SUBSTANSI: Peraturan ini memiliki ${documentSummaryMeta.indexed_sections.length} bagian terindeks (${pageRange}). ` +
               `Kutipan [1]..[${documentSummaryMeta.selected_chunks}] telah dipilih berdasarkan hierarki BAB dan kepentingan substansi utama. ` +
-              (alreadyIntroducedSameDoc
-                ? 'Langsung sajikan pembahasan terstruktur per BAB/tema dari seluruh kutipan tanpa mengulang pembukaan identitas dokumen.'
+              (skipSummaryIntroPreamble
+                ? 'Langsung sajikan pembahasan terstruktur per BAB/tema dari seluruh kutipan tanpa menulis paragraf pembukaan identitas dokumen.'
                 : `Awali jawaban secara natural dan mengalir dengan menyebut identitas lengkap dokumen ("${readableTitle}") serta gambaran umum tujuannya (JANGAN mendaftar mentah judul-judul sub-bab atau potongan label di paragraf pembuka), lalu sintesis seluruh kutipan secara komprehensif, proporsional per tema/bab, dan tanpa pengulangan.`) +
               outlineNote +
               multiTopicNote +
@@ -3080,7 +3099,7 @@ export class ChatService implements OnApplicationBootstrap {
         systemPrefixes.push(
           'FORMAT OUTPUT: Pengguna menginginkan penyajian dalam bentuk tabel Markdown yang ringkas dan mudah dibandingkan.',
         );
-      } else if (universalDecision?.style === 'layman') {
+      } else if (universalDecision?.style === 'layman' && !asksSimpleEverydayLanguage) {
         systemPrefixes.push(
           'GAYA BAHASA: Jelaskan dengan bahasa sehari-hari yang sederhana dan mudah dipahami orang awam tanpa mengubah akurasi hukum.',
         );
@@ -3104,7 +3123,9 @@ export class ChatService implements OnApplicationBootstrap {
       // For contextual follow-ups, pass ONLY the prior user question as a brief 1-line context note
       // (never pass prior role='assistant' text to small 1.7B models, which causes verbatim copying).
       const needsHistoryContext =
-        !focusedDocumentMeta && (CONTEXTUAL_TURN_RE.test(query) || isReuseFollowup);
+        !isTopicShift &&
+        !focusedDocumentMeta &&
+        (CONTEXTUAL_TURN_RE.test(query) || isReuseFollowup);
       if (needsHistoryContext && Array.isArray(req.history)) {
         const prevUser = [...req.history]
           .reverse()
@@ -3250,6 +3271,8 @@ export class ChatService implements OnApplicationBootstrap {
       const { answer: remappedRagAnswer, references } = remapSequentialCitations(
         rawAnswer,
         contextHits,
+        1,
+        { skipFallbackInjection: Boolean(missingRequestedDoc) },
       );
       const answer = redactPersonalNop(remappedRagAnswer);
       const durationMs = Date.now() - start;
