@@ -1,5 +1,7 @@
 # Progress — Jakarta SmartTax AI Assistant v2.0
 
+> Setiap pekerjaan selesai atau berubah status, perbarui ringkasan dan log harian sesuai tanggal WIB. Catat hasil, bukti pengujian, kendala, dan langkah berikutnya. Bedakan perubahan lokal dari yang sudah masuk ke GitHub.
+
 ## 📍 LAST STATE
 - **Diperbarui** — 22 Desember 2026 (WIB)
 - **Status** — Tahap 3A (tinjauan riwayat) dan 3B (penyusunan skenario) selesai. **Tahap 3C belum dimulai**. Pengguna akan menjalankan pengujian manual melalui ruang percakapan biasa.
