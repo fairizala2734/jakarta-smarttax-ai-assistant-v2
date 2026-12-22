@@ -12,7 +12,6 @@ import {
   evaluateVerdictGuardrails,
   QUALITY_RUBRIC_V1,
 } from './qualityRubric';
-import { compareEffectiveRunContexts } from './qualityContext';
 
 export interface ComparabilityResult {
   comparable: boolean;
@@ -24,29 +23,33 @@ export interface ComparabilityResult {
   };
 }
 
+function normalizeContextKey(run: EvaluationRun): string {
+  return JSON.stringify(
+    (run.selected_context || []).map((c) => ({ role: c.role, content: c.content.trim() })),
+  );
+}
+
+/**
+ * Checks whether two runs are fairly comparable.
+ * Build ID may differ (explicitly labeled), while case, question/context, profile,
+ * model, corpus_version (must be known), mode, rubric_version, and evaluator must match.
+ */
 export function checkRunComparability(
   baseline: EvaluationRun,
   candidate: EvaluationRun,
   baselineAssessment?: EvaluatorAssessment | null,
   candidateAssessment?: EvaluatorAssessment | null,
-  caseItem?: Pick<EvaluationCase, 'task_type' | 'theme'> | null,
 ): ComparabilityResult {
   const reasons: string[] = [];
 
   if (baseline.case_id !== candidate.case_id) {
     reasons.push('Kasus berbeda (case_id tidak sama).');
   }
-  if (baseline.terminal_status !== 'done' || candidate.terminal_status !== 'done') {
-    reasons.push(
-      `Status terminal tidak selesai (${baseline.terminal_status} vs ${candidate.terminal_status}); tidak dapat menghasilkan kesimpulan perbandingan otomatis.`,
-    );
-  }
   if (baseline.exact_question.trim() !== candidate.exact_question.trim()) {
     reasons.push('Pertanyaan tidak identik.');
   }
-  const ctxCmp = compareEffectiveRunContexts(baseline, candidate, caseItem);
-  if (!ctxCmp.comparable) {
-    reasons.push(...ctxCmp.reasons);
+  if (normalizeContextKey(baseline) !== normalizeContextKey(candidate)) {
+    reasons.push('Konteks percakapan terpilih berbeda.');
   }
 
   const baseProfile = baseline.metadata.profile.value;
@@ -178,7 +181,6 @@ export function compareRuns(
   baselineAssessments: EvaluatorAssessment[],
   candidateAssessments: EvaluatorAssessment[],
   evaluatorId?: EvaluatorId,
-  caseItem?: Pick<EvaluationCase, 'task_type' | 'theme'> | null,
 ): RunComparisonAnalysis {
   const chosenEval: EvaluatorId | null =
     evaluatorId ??
@@ -189,7 +191,7 @@ export function compareRuns(
   const baseAsmt = chosenEval ? latestAssessmentForEvaluator(baselineAssessments, chosenEval) : null;
   const candAsmt = chosenEval ? latestAssessmentForEvaluator(candidateAssessments, chosenEval) : null;
 
-  const comparability = checkRunComparability(baseline, candidate, baseAsmt, candAsmt, caseItem);
+  const comparability = checkRunComparability(baseline, candidate, baseAsmt, candAsmt);
 
   const baseGuard = baseAsmt ? evaluateVerdictGuardrails(baseAsmt) : null;
   const candGuard = candAsmt ? evaluateVerdictGuardrails(candAsmt) : null;

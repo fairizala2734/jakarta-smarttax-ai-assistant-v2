@@ -1,7 +1,5 @@
 import {
   AiCategoryProposal,
-  ContextMessageSnapshot,
-  ContextSnapshotMeta,
   EvaluationCase,
   EvaluationRun,
   EvaluatorAssessment,
@@ -12,10 +10,6 @@ import {
   VerifiedCorrection,
 } from '../types/responseQuality';
 import { apiFetch } from './api';
-import {
-  MAX_CONTEXT_QUESTION_CHARS,
-  validateContextSnapshotForPersistence,
-} from './qualityContext';
 
 export const QUALITY_TEAM_AUDIENCE_NOTICE =
   'Mode Tim Admin (PostgreSQL bersama): seluruh Admin aktif saat ini maupun Admin baru di masa mendatang pada instance JST ini dapat membaca kasus, bukti sumber, penilaian, dan catatan yang disimpan di sini.';
@@ -130,46 +124,13 @@ function normalizeRunForServer(run: Partial<EvaluationRun>): Record<string, unkn
       : null;
 
   // Never send personal chat links (room_id non-isolated, request_id, turn_id, message_id)
-  const rawQuestion = run.exact_question || '';
-  if (rawQuestion.trim().length > MAX_CONTEXT_QUESTION_CHARS) {
-    throw new QualityServerError(
-      `Pertanyaan melebihi batas maksimal ${MAX_CONTEXT_QUESTION_CHARS} karakter (${rawQuestion.trim().length}).`,
-      400,
-      'validation',
-    );
-  }
-
-  const safeContext: ContextMessageSnapshot[] = Array.isArray(run.selected_context)
-    ? run.selected_context.map((m) => {
-        const entry: ContextMessageSnapshot = {
-          role: m.role === 'assistant' ? 'assistant' : 'user',
-          content: m.content,
-          ...(m.timestamp ? { timestamp: m.timestamp } : {}),
-          ...(m.references !== undefined ? { references: m.references } : {}),
-          ...(m.reference_status !== undefined ? { reference_status: m.reference_status } : {}),
-          ...(typeof m.had_effective_references === 'boolean'
-            ? { had_effective_references: m.had_effective_references }
-            : {}),
-          ...(typeof m.evidence_altered === 'boolean'
-            ? { evidence_altered: m.evidence_altered }
-            : {}),
-        };
-        return entry;
-      })
+  const safeContext = Array.isArray(run.selected_context)
+    ? run.selected_context.map((m) => ({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: m.content,
+        ...(m.timestamp ? { timestamp: m.timestamp } : {}),
+      }))
     : [];
-
-  const ctxCheck = validateContextSnapshotForPersistence(
-    safeContext,
-    (meta.context_snapshot as ContextSnapshotMeta | null | undefined) ?? null,
-    { forbidMessageId: true },
-  );
-  if (!ctxCheck.ok) {
-    throw new QualityServerError(
-      `Konteks percakapan tidak memenuhi validasi Tim Admin: ${ctxCheck.errors[0]}`,
-      400,
-      'validation',
-    );
-  }
 
   return {
     origin: run.origin || 'explicit_capture',

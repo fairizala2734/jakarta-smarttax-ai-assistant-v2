@@ -20,7 +20,6 @@ import { BookmarkSimpleIcon } from "@phosphor-icons/react/dist/csr/BookmarkSimpl
 import { PushPinIcon } from "@phosphor-icons/react/dist/csr/PushPin";
 import { hasStartedConversation, orderSidebarConversations, isSessionGenerating, canStartSessionGeneration } from "@/lib/chatHistoryState";
 import { executeMainChatTurn } from "@/lib/chatStreamState";
-import { buildChatRequestHistory } from "@/lib/chatRequestHistory";
 import { ShareNetworkIcon } from "@phosphor-icons/react/dist/csr/ShareNetwork";
 import { SunIcon } from "@phosphor-icons/react/dist/csr/Sun";
 import { MoonIcon } from "@phosphor-icons/react/dist/csr/Moon";
@@ -930,7 +929,20 @@ export default function TaxAssistantView() {
     const latestSessionMessages =
       sessionsRef.current.find((s) => s.id === targetSessionId)?.messages ??
       targetSession.messages;
-    const historyForApi = buildChatRequestHistory(latestSessionMessages);
+    const validHistoryMsgs = latestSessionMessages.filter(
+      (m) => m.content.trim() && !m.isStreaming && !m.failed,
+    );
+    const historyForApi = validHistoryMsgs.map((m, idx) => ({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      ...(m.role === "assistant" &&
+      idx >= validHistoryMsgs.length - 4 &&
+      Array.isArray(m.references) &&
+      m.references.length > 0
+        ? { references: m.references }
+        : {}),
+    }));
 
     setSessions((prev) =>
       prev.map((s) => {
