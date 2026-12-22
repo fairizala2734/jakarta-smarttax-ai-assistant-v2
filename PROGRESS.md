@@ -1,25 +1,18 @@
 # Progress — Jakarta SmartTax AI Assistant v2.0
 
 ## 📍 LAST STATE
-- **Diperbarui:** 2026-12-15 16:51 WIB (Anti-Gravity Gemini)
-- **Fokus:** Polesan final 3 temuan uji ulang Codex (`JST-Penilaian-Kualitas-Jawaban-Road-Map-2026-12-15.md`, skor `7,33 → 8,00/10` menuju `9+/10`): isolasi halaman outline/Sistematika 3+ BAB (p.20) agar `BAB II` asli (p.21–29) terambil, pemotongan label di batas kata utuh + pembukaan natural tanpa daftar label mentah, serta preservasi lintas-BAB (termasuk `BAB IV Monitoring & Evaluasi`) pada pendalaman Turn 3.
-- **Branch & Repo:** `D:\jakarta-smarttax-ai-assistant-v2` (branch `original`, HEAD `f528115`, perubahan lokal belum di-commit).
-- **File/Perubahan Lokal:**
-  - `backend/package.json`, `backend/package-lock.json`: `pdf-parse@1.1.1`.
-  - `backend/src/knowledge/direct-source-ingestion.service.ts`: ingesti langsung PDF & Excel/CSV setara KM, pemetaan halaman eksak per baris, isolasi `Daftar Isi` + halaman outline `>= 3 BAB` (p.20), `truncateAtWordBoundary`, preservasi header tabel, kolom `contributor`.
-  - `backend/src/knowledge/knowledge.module.ts`, `knowledge.controller.ts`: `POST /api/rag/ingest-pdf` & `POST /api/rag/ingest-excel` (25 MB, 6 kategori).
-  - `backend/src/retrieval/hybrid-search.service.ts`: `truncateSectionLabel` di batas kata utuh, `SINGLE_DOC_SUMMARY_RE` menyeluruh, alias `kepkaban`, `priorDocumentId`, pengecualian `Daftar Isi`, serta preservasi 1 anchor per BAB sebelumnya pada `selectProgressiveDeepeningHits` (menjaga `BAB IV` tetap hadir di Turn 3).
-  - `backend/src/chat/chat.service.ts`: pembuka ringkasan natural tanpa menyalin daftar `selectedOutline` mentah, wajib sebut identitas resmi dokumen, dan instruksi transparansi bila ada dua jadwal berbeda di sumber.
-  - `frontend/src/components/IntelligenceAuditDashboard.tsx`: hapus tab/form `Contoh kasus`, batasi Excel ke `.xlsx/.csv` (25 MB).
-  - `backend/test/direct-ingest.spec.ts`: 5 unit test PASS.
-- **Validasi Terkini (2026-12-15 16:50 WIB):**
-  - Backend: `npm run build` **0 error**, `npx tsc --noEmit -p tsconfig.json` **0 error**, `npx vitest run` **62/62 PASS** (`8/8` file).
-  - Frontend: `npx tsc --noEmit -p tsconfig.json` **0 error**, `node --test "tests/*.test.cjs"` **83/83 PASS**.
-  - Dry-run PDF asli `KepKaban 234/2026` (**205 chunk**): p.20 terisolasi `Daftar Isi`; Turn 2 memilih `Diktum` (p.3), `BAB I` (p.14), `BAB II > 2.2 Sensus Pajak` (p.27), `BAB III` (p.30/51/70), `BAB IV` (p.77), `BAB V` (p.79); Turn 3 mempertahankan `BAB IV Monitoring & Evaluasi` (p.77) + merinci `1.3`/`1.8`/`2.8`/`2.11`/`2.12`; 0 potongan tengah kata.
-- **Bug/TODO:** Siap user restart backend (`:8020`), unggah ulang `KepKaban 234/2026` (replace otomatis via SHA-256), lalu uji ulang atau langsung commit & push.
-- **Next Step:**
-  1. User restart backend (`:8020`) dan unggah ulang PDF `KepKaban 234/2026` untuk menerapkan 205 chunk terbaru (isolasi p.20 + label utuh), lalu uji ulang 3 pertanyaan.
-  2. Commit & push atas instruksi user.
+- **Diperbarui** — 22 Desember 2026 (WIB)
+- **Status** — Tahap 3A (tinjauan riwayat) dan 3B (penyusunan skenario) selesai. **Tahap 3C belum dimulai**. Pengguna akan menjalankan pengujian manual melalui ruang percakapan biasa.
+- **Acuan kode** — Branch `original` di GitHub sudah memuat 27 commit dalam rentang `3eb419d..81bbb7e`. Perubahan aplikasi terakhir memperbaiki perpindahan reaksi dalam satu klik.
+- **Hasil utama** — Akun lokal memisahkan riwayat pengguna. Tab Evaluasi AI memantau masukan menurut versi jawaban. Lima konflik perilaku asisten sudah ditangani, tetapi uji langsung masih menemukan ringkasan terputus dan masalah saat mengoreksi NJOP.
+- **Batas evaluasi** — Riwayat lama menjadi acuan penyusunan skenario. Hasil penilai AI dipisahkan dari masukan pengguna nyata. Pembelajaran berkelanjutan dan pelatihan model belum diaktifkan.
+
+### Langkah berikutnya
+
+1. Jalankan 43 skenario utama dan 43 kontrol dalam **86 ruang baru, 159 giliran**. Catat versi aplikasi, profil, model, dan koleksi dokumen yang digunakan. Simpan 43 skenario pembanding secara terpisah.
+2. Minta Agy dan Codex menilai jawaban baru yang sama secara independen. Bandingkan alasan penilaian setelah kedua tinjauan selesai.
+3. Periksa ulang sumber, perhitungan, dan setiap penurunan pada kelompok kontrol. Hanya jawaban baru yang terverifikasi dapat dipertimbangkan untuk pembelajaran.
+
 ---
 
 ## 📊 Ringkasan Progres Per Fase (Sesuai Struktur PRD v2.0)
@@ -318,3 +311,74 @@
   - `hybrid-search.service.ts`: `truncateSectionLabel` di batas kata utuh, kecualikan `Daftar Isi` pada deepening, dan kunci minimal 1 anchor per BAB dari turn sebelumnya di `selectProgressiveDeepeningHits` agar `BAB IV Monitoring & Evaluasi` tidak hilang di Turn 3.
   - `chat.service.ts`: hapus kewajiban menyalin `selectedOutline` mentah di pembuka ringkasan agar bahasa natural, serta tambah instruksi transparansi bila sumber memuat dua versi jadwal.
   - Validasi: BE `nest build` 0 error, `tsc --noEmit` 0 error, Vitest **62/62 PASS**; dry-run PDF asli (`205 chunk`) mengonfirmasi p.20 terisolasi, Turn 2 mencakup `BAB II` asli (p.27) + `BAB IV` (p.77), Turn 3 mempertahankan `BAB IV` (p.77), dan 0 potongan tengah kata.
+- Anti-Gravity Gemini — **Commit & Push `e911341` + PRD Laporan Progres & Evidence 2026-12-15:**
+  - Commit & push `e911341` ke `origin/original` (`f528115..e911341`, 11 file, `+1494/-89`; `backend/data/` ditambahkan ke `.gitignore`).
+  - Menyusun `docs/PRD_Laporan_Progres_dan_Evidence_JST_2026-12-15.md` dan `docs/PRD_Laporan_Progres_dan_Evidence_JST_2026-12-15.docx` (`42.932` byte) merangkum kedua tonggak hari ini (`f528115` & `e911341`) beserta progres uji `Kepkaban 234/2026` (`7,33 → 8,00 → ~9,0–9,3/10`).
+- **Validasi penutup 15 Desember 2026 (16.55 WIB)**
+  - Backend: `nest build` **0 error**, `tsc --noEmit` **0 error**, Vitest **62/62 PASS** (`8/8` file).
+  - Frontend: `tsc --noEmit` **0 error**, `node --test "tests/*.test.cjs"` **83/83 PASS**.
+  - Uji live `KepKaban 234/2026` (**205/205 chunk** ter-embed): skor naik bertahap `7,33/10 → 8,00/10 → ~9,0–9,3/10` (9/9 rujukan Turn 2 & 9/9 Turn 3 eksak halaman, `Diktum` + `BAB I–V` lengkap, `BAB IV Evaluasi` terjaga di Turn 3).
+- **Catatan lanjutan 15 Desember.** Uji unggah Excel/CSV melalui panel admin bila diperlukan dan periksa profil `lite` menjelang rilis CPU.
+
+## 📅 DAILY LOG - 2026-12-16
+
+- **Evaluasi awal kualitas jawaban.** Tiga putaran pengujian manual mencakup 38 giliran. Pada putaran ketiga (22 giliran), penilaian Codex mencatat kejelasan 95,5%, kelengkapan 54,5%, dukungan sumber 61,4%, ketepatan isi 70,5%, dan kepatuhan instruksi 59,1%.
+- **Keputusan.** Periksa pemilihan sumber, cakupan bab, hubungan kolom tabel, dan pergantian topik sebelum mengubah model. Skor di atas berasal dari PRD 16 Desember bagian 4.2, sebelum iterasi lanjutan. Setiap putaran memakai kombinasi pertanyaan berbeda.
+
+## 📅 DAILY LOG - 2026-12-17
+
+- **Pencarian dan konteks** (`b1ee3f4`). Perbaikan mencakup pengambilan bagian awal, tengah, dan akhir dokumen, pelestarian baris dan judul kolom tabel, pemisahan pertanyaan baru dari lanjutan, serta penyamaran NOP. Asisten perlu membedakan target dari realisasi dan menyampaikan perbedaan jadwal pada sumber.
+- **Pendalaman dokumen** (`3eb419d`). Pencarian mengenali nomor bab Romawi dan Arab, mengambil uraian subbagian, serta mengurutkan bagian setingkat sesuai struktur dokumen. Permintaan ikhtisar dan pertanyaan tentang satu bagian memakai cakupan berbeda.
+- **Batas verifikasi.** Pengujian terarah mencakup cakupan dokumen, pemisahan konteks dan pencarian bab. Pencapaian target mutu 8,5/10 pada setiap dimensi di kedua profil masih memerlukan pengujian manual yang sebanding.
+
+## 📅 DAILY LOG - 2026-12-18
+
+- **Quality Lab lokal** (`f7c97c6`). Penilai dapat menyimpan kasus dan bukti pencarian pada perangkat, mencatat penilaian secara terpisah, dan membandingkan jawaban awal dengan hasil uji ulang. Bukti yang tidak tersedia ditandai belum terverifikasi.
+- **Akun dan riwayat** (`147edda`, `0e9e94f`, `f53208c`). Pengunjung tanpa sesi diarahkan ke halaman masuk. Pengguna dengan sesi aktif langsung masuk ke ruang percakapan. Riwayat dan konteks perhitungan dipisahkan per akun. Batas sesi bawaan adalah 7 hari tanpa aktivitas atau 30 hari sejak sesi dimulai, mana yang lebih dahulu. Komponen antarmuka dan kode lama yang tidak digunakan dibersihkan.
+- **Migrasi lokal.** Setelah pencadangan, uji pemulihan, dan simulasi, skema `0013_local_accounts` diterapkan. Riwayat lama dipindahkan ke akun administrator yang ditunjuk. Pengguna mengonfirmasi akses administrator dan pembuatan akun pengguna.
+- **Aktivasi dan Trash** (`9bb0a4e`, migrasi `0014_account_trash`). Akun buatan administrator menunggu pemilik membuat kata sandi dan menyetujui ketentuan. Token aktivasi dan pemulihan memiliki tujuan berbeda. Akun di Trash dapat dipulihkan sebelum 30 hari. Penghapusan permanen manual memerlukan konfirmasi.
+- **Verifikasi.** Pada pemeriksaan akhir pengelolaan akun, 165/165 tes backend dan 142/142 tes frontend lulus. Pengguna mengonfirmasi uji langsung pengelolaan akun, termasuk penghapusan permanen akun uji.
+
+## 📅 DAILY LOG - 2026-12-21
+
+- **Tampilan dan navigasi** (`7096169`, `2b362e2`, `1be5cea`). Tema terang dan gelap mengikuti palet Jakarta SmartTax. Delapan tab admin diringkas menjadi enam. Evaluasi AI menyatukan pemeriksaan sumber dan jawaban. Sistem menyatukan kesehatan layanan dan pengaturan.
+- **Evaluasi tim** (`ec30119`). Mode perangkat tetap terpisah dari ruang bersama administrator. Setiap putaran dapat mencatat versi aplikasi, identitas rilis, versi koleksi dokumen, dan asal informasi tersebut. Migrasi `0015_quality_lab` disiapkan. Penerapannya pada basis data utama tanggal ini belum terkonfirmasi.
+- **Audit Tahap 1A** (`395b18f`). [Pemetaan logika jawaban](audits/response-logic-1a.md) mengidentifikasi potensi konflik lintas profil untuk diverifikasi sebelum perubahan.
+- **Tahap 1B awal** (`5133396`, `c0ddc86`). Perubahan pembacaan jawaban dan pengujian percakapan terisolasi sempat masuk ke `original`. Keduanya dibatalkan pada 22 Desember.
+
+## 📅 DAILY LOG - 2026-12-22
+
+### Tahap 1B dan 1C — Perbaikan serta pengujian jawaban
+
+- **Penyesuaian cakupan** (`5c2c3f7`, `50b2036`). Dua perubahan Tahap 1B awal dibatalkan. Laporan audit 1A dipertahankan. Pengujian berikutnya menggunakan ruang percakapan biasa.
+- **Lima konflik terverifikasi** (`890b7e6`, merge `5c9fd15`). Perbaikan memisahkan bahasa sederhana dari batas panjang jawaban, menjaga konteks saat topik berubah, menyesuaikan respons dengan jenis pajak aktif, mencegah rujukan yang menyesatkan saat dokumen tidak tersedia, serta membatasi kalkulator PBB-P2 pada simulasi yang sesuai.
+- **Verifikasi.** Tahap 1B mencatat 58/58 tes terarah, 177/177 tes backend dan 156/156 tes frontend lulus. Uji langsung 1C mencakup 12 ruang dan 42 pasang pertanyaan serta jawaban. Skenario jenis pajak memakai PBB-P2 sesuai dokumen yang tersedia. Ringkasan terputus dan koreksi NJOP dicatat untuk evaluasi ulang.
+
+### Tahap 2 — Masukan pengguna dan privasi
+
+- **Penyimpanan dan pemantauan** (`3a36f7c`). Setelah pencadangan, uji pemulihan dan simulasi lokal, migrasi `0016_chat_feedback` diterapkan. Isi masukan disimpan terpisah dari hubungan pemilik, ruang, dan pesan. Tab Evaluasi AI menampilkan ringkasan serta rincian baca saja, dengan penyaringan menurut versi, tema, reaksi, dan asal. Alat evaluasi lama disembunyikan dari tampilan utama.
+- **Privasi dan retensi** (`40fafa5`). Sistem memeriksa satu pasangan pertanyaan dan jawaban, menyamarkan data sensitif yang dikenali, serta mengecualikan kedua teks jika masih berisiko atau kehilangan makna. Reaksi tetap dicatat. Masukan tidak ditampilkan setelah 90 hari dan dibersihkan saat fitur diakses kembali.
+- **Interaksi.** Satu klik menyimpan reaksi. Kategori dan komentar boleh kosong. Perubahan detail yang valid tersimpan saat panel ditutup. Cancel menarik masukan. Pengguna mengonfirmasi bahwa memilih ikon sebaliknya langsung mengganti reaksi dan membuka panel yang sesuai (`8bbf78a`, merge `81bbb7e`).
+
+### Tahap 3A dan 3B — Tinjauan riwayat dan rancangan uji ulang
+
+Agy dan Codex meninjau bahan tersaring secara terpisah. Dari 1.340 kasus di 237 ruang, sedikitnya satu penilai menandai 533 kasus. Setelah percakapan identik dihitung sekali, tersisa 1.053 kasus di 196 ruang. Sebanyak **410 kasus** ditandai oleh satu atau kedua penilai. Jumlah tersebut masih perlu dikonfirmasi lewat uji ulang pada versi saat ini.
+
+| Hasil pemeriksaan silang setelah pengelompokan | Kasus |
+| --- | ---: |
+| Kedua penilai menemukan potensi masalah | 226 |
+| Satu penilai menemukan potensi masalah | 184 |
+| Kedua penilai menilai perilaku sesuai | 323 |
+| Bukti belum cukup dan tidak ada tanda masalah | 320 |
+| **Total** | **1.053** |
+
+Paket 3B memetakan 1.008 kasus ke 43 pola uji. Sebanyak 45 kasus ditunda karena teks tersaring, bukti interaksi kurang, atau respons gagal. Setiap skenario menggunakan ruang baru.
+
+| Kelompok | Ruang | Giliran | Tujuan |
+| --- | ---: | ---: | --- |
+| Utama | 43 | 111 | Menguji ulang dugaan masalah lama. |
+| Kontrol | 43 | 48 | Memeriksa kemampuan yang sudah baik. |
+| Pembanding | 43 | 88 | Mengukur perubahan dengan contoh yang dipisahkan dari bahan pembelajaran. |
+| **Total disiapkan** | **129** | **247** | **Pengujian manual 3C belum dimulai.** |
+
+Laporan per kasus dan paket pertanyaan tetap lokal. Angka di atas merangkum hasil tinjauan internal dan rancangan pengujian. Belum ada kesimpulan tentang peningkatan kualitas pada versi terbaru.
