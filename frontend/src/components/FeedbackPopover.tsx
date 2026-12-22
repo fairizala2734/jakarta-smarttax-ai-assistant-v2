@@ -74,6 +74,7 @@ export default function FeedbackPopover({
   const mountedRef = useRef(true);
   const identityKey = `${userId}::${roomId}::${messageId}`;
   const identityRef = useRef<string>(identityKey);
+  const syncedIdentityRef = useRef(identityKey);
 
   activeVoteRef.current = activeVote;
   categoryRef.current = category;
@@ -88,8 +89,17 @@ export default function FeedbackPopover({
     };
   }, []);
 
-  // Reset state cleanly when account, room, message, or external record changes
+  // The parent echoes onFeedbackChange through initialFeedback. Acknowledging our
+  // own save must not dismiss the dialog, erase a draft or invalidate queued clicks.
   useEffect(() => {
+    const sameMessage = syncedIdentityRef.current === identityKey;
+    syncedIdentityRef.current = identityKey;
+    if (
+      sameMessage && initialFeedback &&
+      savedRef.current?.id === initialFeedback.id &&
+      savedRef.current.revision === initialFeedback.revision
+    ) return;
+
     queueRef.current.bumpEpoch();
     savedRef.current = initialFeedback ?? null;
     activeVoteRef.current = initialFeedback?.vote ?? null;
@@ -109,7 +119,7 @@ export default function FeedbackPopover({
     setDetailError(null);
     setWithdrawing(false);
     setSrStatus("");
-  }, [userId, roomId, messageId, initialFeedback?.id, initialFeedback?.revision]);
+  }, [identityKey, initialFeedback?.id, initialFeedback?.revision]);
 
   const closeAndCommitDetail = useCallback(() => {
     if (!popoverOpenRef.current || pendingCancelRef.current) return;
@@ -243,10 +253,9 @@ export default function FeedbackPopover({
   const runVoteSave = (vote: FeedbackVote) => {
     if (disabled || withdrawing || !roomId || !messageId || !answerContent.trim()) return;
 
-    // Clicking the already-saved active icon simply reopens the pop-up without duplicate POST/PATCH
+    // Use the visible selection even when its save is still in flight.
     if (
-      savedRef.current &&
-      savedRef.current.vote === vote &&
+      activeVoteRef.current === vote &&
       savePhase !== "error" &&
       !pendingCancelRef.current
     ) {
@@ -257,7 +266,7 @@ export default function FeedbackPopover({
       return;
     }
 
-    const switchingVote = Boolean(savedRef.current && savedRef.current.vote !== vote);
+    const switchingVote = activeVoteRef.current !== null && activeVoteRef.current !== vote;
     pendingCancelRef.current = false;
     cancelingRef.current = false;
     activeVoteRef.current = vote;
@@ -316,7 +325,7 @@ export default function FeedbackPopover({
         savedRef.current = record;
         if (pendingCancelRef.current) return;
 
-        if (mountedRef.current) {
+        if (mountedRef.current && activeVoteRef.current === vote) {
           setSavedFeedback(record);
           setActiveVote(record.vote);
           if (!draftDirtyRef.current) {
@@ -334,6 +343,7 @@ export default function FeedbackPopover({
         if (
           runEpoch !== queueRef.current.getEpoch() ||
           identityRef.current !== capturedIdentity ||
+          activeVoteRef.current !== vote ||
           pendingCancelRef.current
         ) {
           return;
@@ -459,6 +469,7 @@ export default function FeedbackPopover({
         aria-label="Jawaban membantu"
         aria-describedby={privacyDescId}
         aria-pressed={displayVote === "up"}
+        aria-expanded={popoverOpen && displayVote === "up"}
         title={`Jawaban membantu — ${ICON_PRIVACY_HINT}`}
         disabled={disabled || withdrawing}
         onClick={() => runVoteSave("up")}
@@ -472,7 +483,7 @@ export default function FeedbackPopover({
         aria-label="Jawaban perlu diperbaiki"
         aria-describedby={privacyDescId}
         aria-pressed={displayVote === "down"}
-        aria-expanded={popoverOpen}
+        aria-expanded={popoverOpen && displayVote === "down"}
         title={`Jawaban perlu diperbaiki — ${ICON_PRIVACY_HINT}`}
         disabled={disabled || withdrawing}
         onClick={() => runVoteSave("down")}
