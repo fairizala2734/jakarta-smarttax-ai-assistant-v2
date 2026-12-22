@@ -8,15 +8,18 @@ export interface HardwareTelemetry {
   system: string | null;
   gpu: string | null;
   vram_gb: number | null;
+  llm_engine?: string;
   primary_llm: string;
   embedding_model: string;
+  embedding_dim?: number;
   flash_attention: boolean;
   kv_cache_type: string;
   num_ctx: number;
   temperature: number;
   top_p: number;
   top_k: number;
-  ollama_online: boolean;
+  llm_online?: boolean;
+  ollama_online?: boolean;
   installed_models: string[];
 }
 
@@ -106,16 +109,55 @@ export interface EvaluationSnapshot {
 }
 
 export interface HistoryTimelinePoint {
-  snapshot_id: string;
+  snapshot_id?: string;
   timestamp: string;
-  trigger_event: string;
+  trigger_event?: string;
+  mode?: "retrieval_only" | "live_llm" | string;
+  profile?: string;
+  model?: string;
+  answer_quality_measured?: boolean;
   smarttax_iq_percentage: number;
-  delta_change: number;
-  golden_eval_accuracy: number;
-  faithfulness_score: number;
-  retrieval_precision: number;
-  domain_coverage: number;
-  total_chunks_indexed: number;
+  delta_change?: number;
+  golden_eval_accuracy?: number;
+  faithfulness_score?: number;
+  retrieval_precision?: number;
+  domain_coverage?: number;
+  total_chunks_indexed?: number;
+}
+
+export interface RagSearchHit {
+  chunk_id: string;
+  document_id: string;
+  chunk_index?: number;
+  title: string;
+  theme_code: string;
+  page_number: number | null;
+  legal_path: string | null;
+  content: string;
+  source_url?: string | null;
+  pdf_url?: string | null;
+  portal_label?: string | null;
+  legal_status?: string | null;
+  context_role?: "primary" | "expanded";
+  scores?: {
+    vector?: number;
+    fts?: number;
+    trgm?: number;
+    rerank_logit?: number | null;
+    final?: number;
+  };
+}
+
+export interface RagSearchResponse {
+  hits: RagSearchHit[];
+  missing_requested_doc?: string | null;
+  timings_ms?: {
+    embed?: number;
+    sql?: number;
+    rerank?: number;
+    total?: number;
+  };
+  candidates_considered?: number;
 }
 
 export interface DashboardTelemetryState {
@@ -124,12 +166,4 @@ export interface DashboardTelemetryState {
   latest_snapshot: EvaluationSnapshot | null;
   evaluation_readiness: { ready: boolean; source_chunks: number; golden_items: number; reason: string };
   history_timeline: HistoryTimelinePoint[];
-}
-
-export interface LearnReasoningInput {
-  pertanyaan_kasus: string;
-  alur_penalaran: string;
-  jawaban_final: string;
-  topik_pajak: TaxDomainCode;
-  kontributor: string;
 }

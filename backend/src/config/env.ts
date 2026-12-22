@@ -22,6 +22,22 @@ export interface AppConfig {
   kmMaxUploadBytes: number;
   authEnabled: boolean;
   shareFeatureEnabled: boolean;
+  sessionIdleTtlMs: number;
+  sessionAbsoluteTtlMs: number;
+  sessionCookieSecure: boolean;
+  appVersion: string;
+}
+
+export const DEFAULT_SESSION_IDLE_TTL_MS = 7 * 24 * 3600 * 1000; // 604800000 (7 days)
+export const DEFAULT_SESSION_ABSOLUTE_TTL_MS = 30 * 24 * 3600 * 1000; // 2592000000 (30 days)
+export const MIN_SESSION_IDLE_TTL_MS = 60_000;
+export const MIN_SESSION_ABSOLUTE_TTL_MS = 300_000;
+
+function parseDurationMs(raw: string | undefined, fallback: number, minMs: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < minMs) return fallback;
+  return Math.floor(parsed);
 }
 
 const projectRoot = path.resolve(__dirname, '../../..');
@@ -31,6 +47,16 @@ export function loadAppConfig(): AppConfig {
   const aiProfile: AiProfile = rawProfile === 'original' ? 'original' : 'lite';
   const defaultDim = aiProfile === 'original' ? 1024 : 384;
   const maxMiB = Number(process.env.KM_MAX_UPLOAD_MIB || 32);
+  const sessionIdleTtlMs = parseDurationMs(
+    process.env.SESSION_IDLE_TTL_MS,
+    DEFAULT_SESSION_IDLE_TTL_MS,
+    MIN_SESSION_IDLE_TTL_MS,
+  );
+  const sessionAbsoluteTtlMs = parseDurationMs(
+    process.env.SESSION_ABSOLUTE_TTL_MS,
+    DEFAULT_SESSION_ABSOLUTE_TTL_MS,
+    MIN_SESSION_ABSOLUTE_TTL_MS,
+  );
 
   return {
     aiProfile,
@@ -64,7 +90,11 @@ export function loadAppConfig(): AppConfig {
     ),
     kmMaxUploadBytes:
       (Number.isFinite(maxMiB) && maxMiB > 0 ? maxMiB : 32) * 1024 * 1024,
-    authEnabled: process.env.AUTH_ENABLED === 'true',
+    authEnabled: true,
     shareFeatureEnabled: process.env.SHARE_FEATURE_ENABLED === 'true',
+    sessionIdleTtlMs,
+    sessionAbsoluteTtlMs,
+    sessionCookieSecure: process.env.SESSION_COOKIE_SECURE === 'true',
+    appVersion: '2.0.0',
   };
 }

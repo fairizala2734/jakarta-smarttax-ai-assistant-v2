@@ -3,11 +3,13 @@ import {
   Controller,
   Delete,
   Get,
-  Headers,
   Param,
   Patch,
   Post,
+  Req,
+  UnauthorizedException,
 } from '@nestjs/common';
+import type { AuthenticatedRequest } from '../auth/session.guard';
 import {
   ConversationsService,
   HistoryPayloadDto,
@@ -17,52 +19,59 @@ import {
 export class ConversationsController {
   constructor(private readonly conversationsService: ConversationsService) {}
 
-  private accountId(header?: string): string {
-    return (header || 'local-developer').trim() || 'local-developer';
+  /**
+   * Derives owner strictly from server-verified session.
+   * Ignores any client-supplied X-JST-Account-ID header to prevent IDOR.
+   */
+  private resolveAccountId(req: AuthenticatedRequest): string {
+    if (!req.authContext?.user?.id) {
+      throw new UnauthorizedException('Autentikasi diperlukan.');
+    }
+    return req.authContext.user.id;
   }
 
   @Get('index')
-  getIndex(@Headers('x-jst-account-id') accountHeader?: string) {
-    return this.conversationsService.getHistory(this.accountId(accountHeader), false);
+  getIndex(@Req() req: AuthenticatedRequest) {
+    return this.conversationsService.getHistory(this.resolveAccountId(req), false);
   }
 
   @Get()
-  getFull(@Headers('x-jst-account-id') accountHeader?: string) {
-    return this.conversationsService.getHistory(this.accountId(accountHeader), true);
+  getFull(@Req() req: AuthenticatedRequest) {
+    return this.conversationsService.getHistory(this.resolveAccountId(req), true);
   }
 
   @Patch()
   patchHistory(
-    @Headers('x-jst-account-id') accountHeader: string | undefined,
+    @Req() req: AuthenticatedRequest,
     @Body() body: HistoryPayloadDto,
   ) {
-    return this.conversationsService.patchHistory(this.accountId(accountHeader), body);
+    return this.conversationsService.patchHistory(this.resolveAccountId(req), body);
   }
 
   @Get('rooms/:id')
   getRoom(
-    @Headers('x-jst-account-id') accountHeader: string | undefined,
+    @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
   ) {
-    return this.conversationsService.getRoom(this.accountId(accountHeader), id);
+    return this.conversationsService.getRoom(this.resolveAccountId(req), id);
   }
 
   @Delete('rooms/:id')
   deleteRoom(
-    @Headers('x-jst-account-id') accountHeader: string | undefined,
+    @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
   ) {
-    return this.conversationsService.deleteRoom(this.accountId(accountHeader), id);
+    return this.conversationsService.deleteRoom(this.resolveAccountId(req), id);
   }
 
   @Post('rooms/:id/continuation')
   continueRoom(
-    @Headers('x-jst-account-id') accountHeader: string | undefined,
+    @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
     @Body() body: { continue_room?: boolean },
   ) {
     return this.conversationsService.continueRoom(
-      this.accountId(accountHeader),
+      this.resolveAccountId(req),
       id,
       Boolean(body?.continue_room),
     );

@@ -11,6 +11,8 @@ import WordBoundaryTitle from "@/components/WordBoundaryTitle";
 import RoomActions from "@/components/RoomActions";
 import PanelResizeHandle, {usePanelSize} from "@/components/PanelResizeHandle";
 import { useAuth, AccountMenu } from "@/components/AuthProvider";
+import Link from "next/link";
+import { ShieldCheckIcon } from "@phosphor-icons/react/dist/csr/ShieldCheck";
 import { apiFetch, ApiRequestLimitError, getChatWaitMs } from "@/lib/api";
 import { useServerHistory } from "@/lib/useServerHistory";
 
@@ -22,6 +24,13 @@ import { SunIcon } from "@phosphor-icons/react/dist/csr/Sun";
 import { MoonIcon } from "@phosphor-icons/react/dist/csr/Moon";
 import RenameChatDialog from "@/components/RenameChatDialog";
 import SourcePanel, { type AnswerReference } from "@/components/SourcePanel";
+import FeedbackPopover from "@/components/FeedbackPopover";
+import {
+  type ChatFeedbackRecord,
+  extractAppVersionFromHealth,
+  feedbackKey,
+  listMyFeedback,
+} from "@/lib/chatFeedback";
 import {useVirtualizer, defaultRangeExtractor} from "@tanstack/react-virtual";
 import {CHAT_RENDERING, shouldVirtualizeChat, selectVirtualMessages} from "@/lib/chatRendering";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -107,7 +116,7 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
     shortLabel: "PBB-P2",
     label: "PBB-P2 (Bumi & Bangunan)",
     desc: "SPPT, NOP, NJOP, Insentif & Tunggakan DKI Jakarta",
-    iconColor: "#4da3ff",
+    iconColor: "var(--icon-blue)",
     greeting: "Bahas apa seputar PBB\u2011P2?",
     subtitle: "Tanyakan seputar aturan & ketentuan PBB\u2011P2.",
     placeholder: "Tanyakan apa saja seputar PBB-P2 DKI Jakarta...",
@@ -121,7 +130,7 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
     shortLabel: "Pajak Reklame",
     label: "Pajak Reklame",
     desc: "SKPD Videotron LED, Billboard, NSR & Kawasan Kendali Ketat",
-    iconColor: "#ff63b5",
+    iconColor: "var(--icon-sky)",
     greeting: "Bahas apa seputar Pajak Reklame?",
     subtitle: "Tanyakan seputar aturan & ketentuan Pajak Reklame.",
     placeholder: "Tanyakan apa saja seputar Pajak Reklame DKI Jakarta...",
@@ -135,7 +144,7 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
     shortLabel: "BPHTB",
     label: "BPHTB (Perolehan Hak Tanah/Bangunan)",
     desc: "SSPD Jual Beli (AJB), Waris/Hibah & NPOPTKP DKI Jakarta",
-    iconColor: "#b18aff",
+    iconColor: "var(--icon-indigo)",
     greeting: "Bahas apa seputar BPHTB?",
     subtitle: "Tanyakan seputar aturan & ketentuan BPHTB.",
     placeholder: "Tanyakan apa saja seputar BPHTB DKI Jakarta...",
@@ -149,7 +158,7 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
     shortLabel: "PBJT",
     label: "PBJT (Restoran, Hotel, Parkir, Hiburan)",
     desc: "Makanan & Minuman, Perhotelan, Parkir, Hiburan & Listrik",
-    iconColor: "#ffb224",
+    iconColor: "var(--chat-accent)",
     greeting: "Bahas apa seputar PBJT?",
     subtitle: "Tanyakan seputar aturan & ketentuan PBJT.",
     placeholder: "Tanyakan apa saja seputar PBJT DKI Jakarta...",
@@ -163,7 +172,7 @@ const DKI_TAX_THEMES: Record<TaxThemeCode, TaxThemeConfig> = {
     shortLabel: "PAT",
     label: "Pajak Air Tanah (PAT)",
     desc: "Pajak Air Tanah dan dokumen terkait",
-    iconColor: "#19d4f4",
+    iconColor: "var(--icon-cyan)",
     greeting: "Bahas apa seputar PAT?",
     subtitle: "Tanyakan seputar aturan & ketentuan Pajak Air Tanah (PAT).",
     placeholder: "Tanyakan apa saja seputar Pajak Air Tanah (PAT) DKI Jakarta...",
@@ -199,6 +208,7 @@ interface ChatMessage {
   suggestedThemes?: TaxThemeCode[];
   followUps?: string[];
   originalQuestion?: string;
+  appVersion?: string;
 }
 
 interface ChatSession {
@@ -443,18 +453,7 @@ const FormattedMarkdown = React.memo(function FormattedMarkdown({
 export default function TaxAssistantView() {
 
 
-  const [appearance, setAppearance] = useState<"dark" | "light">("dark");
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem("jakarta_smarttax_chat_appearance");
-      if (saved === "light" || saved === "dark") setAppearance(saved);
-    } catch { /* Keep the default when browser storage is unavailable. */ }
-  }, []);
-  function toggleAppearance() {
-    const next = appearance === "dark" ? "light" : "dark";
-    setAppearance(next);
-    try { localStorage.setItem("jakarta_smarttax_chat_appearance", next); } catch { /* The toggle still works without storage. */ }
-  }
+  const { user: memoryUser, isAdmin, effectiveTheme: appearance, toggleTheme: toggleAppearance } = useAuth();
 
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
   const [commandDismissed, setCommandDismissed] = useState(false);
@@ -462,6 +461,7 @@ export default function TaxAssistantView() {
   const [contextVisible, setContextVisible] = useState(false);
   const [contextPolicy, setContextPolicy] = useState<ContextPolicy | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>("");
+  const [serverAppVersion, setServerAppVersion] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -471,6 +471,8 @@ export default function TaxAssistantView() {
         if (!response.ok) return;
         const health = await response.json();
         if (!controller.signal.aborted && health.context_policy) setContextPolicy(health.context_policy);
+        const appVersion = extractAppVersionFromHealth(health);
+        if (!controller.signal.aborted && appVersion) setServerAppVersion(appVersion);
         const installed: string[] = health.ollama?.installed_local_models || [];
         if (controller.signal.aborted || !installed.length) return;
         const configured = health.ollama?.default_model;
@@ -490,7 +492,6 @@ export default function TaxAssistantView() {
   const [cmdQuery, setCmdQuery] = useState<string>("");
 
   const [renamingChat, setRenamingChat] = useState<{ id: string; title: string } | null>(null);
-  const { user: memoryUser } = useAuth();
   const [isContinuing,setIsContinuing]=useState(false);
   const [memoryPreparing,setMemoryPreparing]=useState(false);
   const memoryJobs=useRef(new Set<string>());
@@ -514,7 +515,6 @@ export default function TaxAssistantView() {
   const activeViewRef = useRef({id: activeSessionId, history: historyView || homeView});
   activeViewRef.current = {id: activeSessionId, history: historyView || homeView};
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const streamQueueRef = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
     if(!hydrated)return;
     const sync=()=>{
@@ -593,6 +593,28 @@ export default function TaxAssistantView() {
   },[]);
   // Per-session generation state is derived from activeSession below.
   const [copiedId, setCopiedId] = useState<string>("");
+  const [feedbackMap, setFeedbackMap] = useState<Record<string, ChatFeedbackRecord>>({});
+
+  useEffect(() => {
+    let active = true;
+    setFeedbackMap({});
+    if (!memoryUser?.id || memoryUser.local) return;
+    void listMyFeedback()
+      .then((res) => {
+        if (!active) return;
+        const next: Record<string, ChatFeedbackRecord> = {};
+        for (const item of res.items || []) {
+          next[feedbackKey(item.room_id, item.message_id)] = item;
+        }
+        setFeedbackMap(next);
+      })
+      .catch(() => {
+        // Non-blocking (e.g. before migration 0016 is applied): chat remains usable
+      });
+    return () => {
+      active = false;
+    };
+  }, [memoryUser?.id, memoryUser?.local]);
 
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>("");
@@ -611,7 +633,6 @@ export default function TaxAssistantView() {
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
   const themeDropdownRef = useRef<HTMLDivElement | null>(null);
   const toastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const lastNewChatAtRef = useRef<number>(0);
 
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) || sessions[0];
@@ -969,9 +990,8 @@ export default function TaxAssistantView() {
       }
     }
 
-    // Per-session controller and single-flight queue.
+    // Per-session controller for up to 2 parallel rooms.
     sessionsRef.current = sessionsRef.current.map((s) => s.id === targetSessionId ? { ...s, theme: effectiveTheme, title: resolveChatTitle(s, [...s.messages.filter(m => m.role === "user").map(m => m.content), query]), updatedAt: Date.now(), messages: [...s.messages, userMsg, placeholderAssistant] } : s);
-    const previousTurn = streamQueueRef.current.catch(() => {});
     let completed = false;
     const controller = new AbortController();
     abortControllersRef.current.set(targetSessionId, controller);
@@ -1139,7 +1159,9 @@ export default function TaxAssistantView() {
               continue;
             }
             flushPendingDeltas();
-            if (evt.type === "done") completed = true;
+            if (evt.type === "done") {
+              completed = true;
+            }
             setSessions((prev) =>
               prev.map((s) => {
                 if (s.id !== targetSessionId) return s;
@@ -1183,6 +1205,7 @@ export default function TaxAssistantView() {
                         suggestedTheme: evt.suggested_theme || undefined,
                         suggestedThemes: suggestedTaxTargets(evt.suggested_themes || evt.suggested_theme, m.theme || effectiveTheme),
                         followUps: evt.follow_ups || [],
+                        ...(serverAppVersion ? { appVersion: serverAppVersion } : {}),
                       };
                     }
                     return m;
@@ -1246,12 +1269,7 @@ export default function TaxAssistantView() {
       });
     }
     };
-    const turnPromise = runTurn();
-    streamQueueRef.current = turnPromise.catch(() => {});
-    await turnPromise;
-    {
-      // no-op
-    }
+    await runTurn();
   }
 
   function submitEditedMessage(msgIndex: number) {
@@ -1339,7 +1357,7 @@ export default function TaxAssistantView() {
 
   if (!hydrated) return <main className="auth-screen"><section className={loadError ? "auth-card" : "jst-loading-shell"}>
     {loadError ? <h1>Riwayat belum dapat dimuat</h1> : <span className="jst-page-loader" role="status" aria-label="Memuat percakapan"/>}
-    {loadError && <><p>Periksa koneksi lalu muat ulang. Riwayat di server tidak akan ditimpa.</p><button className="auth-google-button" onClick={() => window.location.reload()}>Muat ulang</button></>}
+    {loadError && <><p>Periksa koneksi lalu muat ulang. Riwayat di server tidak akan ditimpa.</p><button type="button" className="auth-primary-btn" onClick={() => window.location.reload()}>Muat ulang</button></>}
   </section></main>;
 
 
@@ -1399,14 +1417,24 @@ export default function TaxAssistantView() {
         </nav>
         {sortedSessions.length > recentSessions.length && <button className="jst-nav-button view-all" onClick={() => {navigateHistory(true);}}>Lihat semua<ArrowRightIcon size={16}/></button>}
         <div
+          className="jst-sidebar-footer"
           style={{
             borderTop: "1px solid rgba(var(--chat-ink), 0.06)",
             paddingTop: "10px",
             marginTop: "8px",
             minWidth: "0",
+            flexShrink: 0,
           }}
         >
-          <div className="jst-account-theme"><AccountMenu />          <button type="button" className="chat-appearance-toggle" onClick={toggleAppearance}
+          {isAdmin && (
+            <div className="jst-sidebar-admin-row">
+              <Link href="/admin" className="jst-admin-entry-btn">
+                <ShieldCheckIcon size={17} aria-hidden="true" />
+                <span>Dashboard Admin</span>
+              </Link>
+            </div>
+          )}
+          <div className="jst-account-theme"><AccountMenu />          <button type="button" className="chat-appearance-toggle" onClick={() => void toggleAppearance()}
             aria-label={appearance === "dark" ? "Aktifkan mode terang" : "Aktifkan mode gelap"}
             title={appearance === "dark" ? "Aktifkan mode terang" : "Aktifkan mode gelap"}>
             {appearance === "dark" ? <SunIcon size={17} aria-hidden="true" /> : <MoonIcon size={17} aria-hidden="true" />}
@@ -1616,10 +1644,8 @@ export default function TaxAssistantView() {
                           <button
                             type="button"
                             onClick={() => submitEditedMessage(idx)}
+                            className="chat-resend"
                             style={{
-                              background: "#1d63ed",
-                              color: "#ffffff",
-
                               border: "none",
                               borderRadius: "999px",
                               padding: "6px 14px",
@@ -1649,11 +1675,8 @@ export default function TaxAssistantView() {
                         <div
                           style={{
                             maxWidth: "82%",
-                            background: "#1d63ed",
-
-
-
-                            color: "var(--text-primary)",
+                            background: "var(--brand-primary)",
+                            color: "var(--on-primary)",
                             padding: "11px 16px",
                             borderRadius: "20px",
                             fontSize: "15px",
@@ -1784,6 +1807,27 @@ export default function TaxAssistantView() {
                                 </>
                               )}
                             </button>
+
+                            <FeedbackPopover
+                              userId={memoryUser?.id || ""}
+                              roomId={activeSession.id}
+                              messageId={m.id}
+                              answerContent={m.content}
+                              disabled={Boolean(m.isStreaming || m.failed || !memoryUser?.id || memoryUser.local)}
+                              initialFeedback={feedbackMap[feedbackKey(activeSession.id, m.id)] ?? null}
+                              onEnsureHistorySynced={async () => {
+                                await flush();
+                              }}
+                              onFeedbackChange={(next) => {
+                                const key = feedbackKey(activeSession.id, m.id);
+                                setFeedbackMap((prev) => {
+                                  const copy = { ...prev };
+                                  if (next) copy[key] = next;
+                                  else delete copy[key];
+                                  return copy;
+                                });
+                              }}
+                            />
 
                             {idx === activeSession.messages.length - 1 && (
                               <button

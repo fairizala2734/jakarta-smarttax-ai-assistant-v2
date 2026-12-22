@@ -55,6 +55,7 @@ export class ConversationsService implements OnModuleInit {
         .work('room-memory-summarize', async (jobs) => {
           for (const job of jobs) {
             const data = job.data as {
+              accountId?: string;
               roomId?: string;
               userMessage?: string;
               assistantMessage?: string;
@@ -64,6 +65,7 @@ export class ConversationsService implements OnModuleInit {
               data.roomId,
               data.userMessage || '',
               data.assistantMessage || '',
+              data.accountId,
             );
           }
         });
@@ -74,7 +76,8 @@ export class ConversationsService implements OnModuleInit {
   private async ensureAccount(accountId: string) {
     await this.pool.query(
       `INSERT INTO account_history_state (account_id, revision, active_session_id, sessions_json)
-       VALUES ($1, 0, NULL, '[]'::jsonb)
+       SELECT $1, 0, NULL, '[]'::jsonb FROM users
+       WHERE id = $1::text::uuid AND status = 'active' AND to_jsonb(users)->>'trashed_at' IS NULL FOR SHARE
        ON CONFLICT (account_id) DO NOTHING`,
       [accountId],
     );
@@ -88,7 +91,9 @@ export class ConversationsService implements OnModuleInit {
       sessions_json: HistorySessionDto[];
     }>(
       `SELECT revision, active_session_id, sessions_json
-       FROM account_history_state WHERE account_id = $1`,
+       FROM account_history_state WHERE account_id = $1
+         AND EXISTS (SELECT 1 FROM users WHERE id = $1::text::uuid AND status = 'active'
+           AND to_jsonb(users)->>'trashed_at' IS NULL FOR SHARE)`,
       [accountId],
     );
     const row = res.rows[0];
@@ -148,6 +153,10 @@ export class ConversationsService implements OnModuleInit {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      const owner = await client.query(
+        `SELECT id FROM users WHERE id = $1 AND status = 'active'
+          AND to_jsonb(users)->>'trashed_at' IS NULL FOR SHARE`, [accountId]);
+      if (!owner.rows.length) throw new ConflictException('Akun tidak aktif.');
       const curRes = await client.query<{
         revision: number;
         sessions_json: HistorySessionDto[];
@@ -281,24 +290,39 @@ export class ConversationsService implements OnModuleInit {
     roomId: string,
     userMessage: string,
     assistantMessage: string,
+    accountId?: string,
   ): Promise<void> {
-    // Only persist to room_memories if roomId is a valid UUID
+    // Only persist to room_memories if roomId is a valid UUID and an explicit non-legacy owner is present
     if (!this.isValidUuid(roomId)) return;
+    const ownerId = (accountId || '').trim();
+    if (!ownerId || ownerId === 'local-developer' || ownerId === 'local-default') {
+      this.logger.warn(
+        `Melewati room-memory-summarize untuk room ${roomId}: pemilik job tidak valid atau kosong.`,
+      );
+      return;
+    }
 
     const summary = `Tanya: ${userMessage.slice(0, 180)} | Jawab: ${assistantMessage.slice(0, 260)}`;
+    if (!this.isValidUuid(ownerId)) return;
+    // A single statement holds the owner lock through both writes. A collision
+    // with another owner's UUID returns no row and cannot modify their memory.
     await this.pool.query(
-      `INSERT INTO conversations (id, title) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
-      [roomId, userMessage.slice(0, 80) || 'Percakapan'],
-    );
-    await this.pool.query(
-      `INSERT INTO room_memories (conversation_id, summary_text, facts_json, updated_at)
-       VALUES ($1, $2, $3::jsonb, NOW())
-       ON CONFLICT (conversation_id)
-       DO UPDATE SET
+      `WITH owned AS (
+         INSERT INTO conversations AS c (id, account_id, title)
+         SELECT $1, $2, $3 FROM users
+         WHERE id = $2::text::uuid AND status = 'active'
+           AND to_jsonb(users)->>'trashed_at' IS NULL FOR SHARE
+         ON CONFLICT (id) DO UPDATE SET title = c.title WHERE c.account_id = EXCLUDED.account_id
+         RETURNING id
+       )
+       INSERT INTO room_memories (conversation_id, summary_text, facts_json, updated_at)
+       SELECT id, $4, $5::jsonb, NOW() FROM owned
+       ON CONFLICT (conversation_id) DO UPDATE SET
          summary_text = EXCLUDED.summary_text,
          facts_json = COALESCE(room_memories.facts_json, '{}'::jsonb) || EXCLUDED.facts_json,
          updated_at = NOW()`,
-      [roomId, summary, JSON.stringify({ updated_at: new Date().toISOString() })],
+      [roomId, ownerId, userMessage.slice(0, 80) || 'Percakapan', summary,
+        JSON.stringify({ updated_at: new Date().toISOString(), account_id: ownerId })],
     );
   }
 }

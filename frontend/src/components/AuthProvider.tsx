@@ -1,60 +1,149 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { usePathname } from 'next/navigation';
-import { SignOutIcon } from '@phosphor-icons/react/dist/csr/SignOut';
-import { ArrowLeftIcon } from '@phosphor-icons/react/dist/csr/ArrowLeft';
-import { recoveryKey } from '@/lib/historyRecovery';
-import { API_BASE, apiFetch, ApiRequestLimitError, setCsrfToken, flushChatHistory } from '@/lib/api';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { usePathname, useRouter } from "next/navigation";
+import { ArrowLeftIcon } from "@phosphor-icons/react/dist/csr/ArrowLeft";
+import { apiFetch, ApiRequestLimitError, flushChatHistory, setCsrfToken } from "@/lib/api";
+import {
+  clearTransientAccountState,
+  CURRENT_POLICY_VERSION,
+  isAdminUser,
+  type LocalUser,
+  type RegistrationDraft,
+  type ThemePreference,
+  type UserPreferences,
+} from "@/lib/account";
+import {
+  applyAppearanceToDocument,
+  type EffectiveTheme,
+  readVisitorTheme,
+  resolveEffectiveTheme,
+  saveVisitorTheme,
+} from "@/lib/appearance";
 
-type User = { local?: boolean; id: string; email: string; name: string; role: 'user' | 'developer' };
-type Session = { configured: boolean; user: User | null; csrf_token: string | null };
-type AuthContextValue = { user: User; logout: () => Promise<void> };
-const AuthContext = createContext<AuthContextValue | null>(null);
-export function useAuth() {
-  const context = useContext(AuthContext);
-  if (!context) throw new Error('Authenticated content requires AuthProvider');
-  return context;
+interface SessionPayload {
+  configured: boolean;
+  mode?: "local_accounts";
+  app_version?: string;
+  user: LocalUser | null;
+  preferences?: UserPreferences | null;
+  csrf_token: string | null;
 }
-const LOGOUT_KEY = 'jakarta_smarttax_logout_event';
+
+export interface AuthShellContextValue {
+  user: LocalUser | null;
+  preferences: UserPreferences;
+  appVersion: string;
+  isAdmin: boolean;
+  loading: boolean;
+  connectionError: string;
+  effectiveTheme: EffectiveTheme;
+  toggleTheme: () => Promise<void>;
+  registrationDraft: RegistrationDraft | null;
+  setRegistrationDraft: (draft: RegistrationDraft | null) => void;
+  clearRegistrationDraft: () => void;
+  authNotice: string;
+  setAuthNotice: (msg: string) => void;
+  completeAuthentication: (payload: {
+    user: LocalUser;
+    preferences: UserPreferences | null;
+    csrf_token: string | null;
+  }) => void;
+  refresh: () => Promise<void>;
+  updateUser: (next: LocalUser) => void;
+  updatePreferences: (next: UserPreferences) => void;
+  logout: () => Promise<void>;
+}
+
+export interface AuthContextValue extends Omit<AuthShellContextValue, "user"> {
+  user: LocalUser;
+}
+
+const DEFAULT_PREFS: UserPreferences = {
+  user_id: "visitor",
+  theme: "system",
+  font_size: "normal",
+  privacy_contribution: "none",
+  privacy_version: CURRENT_POLICY_VERSION,
+};
+
+const AuthShellContext = createContext<AuthShellContextValue | null>(null);
+
+export function useAuthShell(): AuthShellContextValue {
+  const ctx = useContext(AuthShellContext);
+  if (!ctx) throw new Error("Component requires AuthProvider");
+  return ctx;
+}
+
+export function useAuth(): AuthContextValue {
+  const ctx = useAuthShell();
+  if (!ctx.user) throw new Error("Authenticated content requires an active session");
+  return ctx as AuthContextValue;
+}
+
+const LOGOUT_KEY = "jakarta_smarttax_logout_event";
+
+function isPublicAuthPath(pathname: string): boolean {
+  return (
+    pathname === "/login" ||
+    pathname === "/register" ||
+    pathname === "/ketentuan-privasi"
+  );
+}
 
 export default function AuthProvider({ children }: { children: React.ReactNode }) {
-  const pathname = usePathname();
-  const [session, setSession] = useState<Session | null>(null);
+  const pathname = usePathname() || "/";
+  const router = useRouter();
+  const [session, setSession] = useState<SessionPayload | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [providerError, setProviderError] = useState('');
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
-  const lastAuthClick=useRef(0);
-  const userRef = useRef<User | null>(null);
+  const [connectionError, setConnectionError] = useState("");
+  const [authNotice, setAuthNotice] = useState("");
+  const [registrationDraft, setRegistrationDraft] = useState<RegistrationDraft | null>(null);
+  const [visitorTheme, setVisitorTheme] = useState<ThemePreference>(() => readVisitorTheme() ?? "system");
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(true);
+  const userRef = useRef<LocalUser | null>(null);
   const requestVersion = useRef(0);
 
-  const clearSession = useCallback((removeHistory = false) => {
+  const clearRegistrationDraft = useCallback(() => {
+    setRegistrationDraft(null);
+  }, []);
+
+  const clearSession = useCallback((removeTransient = false) => {
     requestVersion.current += 1;
-    if (removeHistory && userRef.current) {
-      try { localStorage.removeItem(`jakarta_smarttax_sessions_v3_user_${userRef.current.id}`); localStorage.removeItem(recoveryKey(userRef.current.id)); } catch { /* Browser storage may be unavailable. */ }
+    if (removeTransient && userRef.current) {
+      clearTransientAccountState(userRef.current.id);
     }
     userRef.current = null;
     setCsrfToken(null);
-    setSession(previous => previous ? { ...previous, user: null, csrf_token: null } : null);
+    setSession((previous) =>
+      previous ? { ...previous, user: null, preferences: null, csrf_token: null } : null,
+    );
   }, []);
 
   const refresh = useCallback(async () => {
     const version = ++requestVersion.current;
     try {
-      const response = await apiFetch('/api/auth/session');
-      if (!response.ok) throw new Error('Sesi tidak dapat diperiksa.');
-      const next: Session = await response.json();
+      const response = await apiFetch("/api/auth/session");
+      if (!response.ok) throw new Error("Sesi tidak dapat diperiksa.");
+      const next: SessionPayload = await response.json();
       if (version !== requestVersion.current) return;
       userRef.current = next.user;
-      setCsrfToken(next.csrf_token);
+      if (next.csrf_token) {
+        setCsrfToken(next.csrf_token);
+      } else if (!next.user) {
+        setCsrfToken(null);
+      }
       setSession(next);
-      setError('');
+      setConnectionError("");
     } catch (cause) {
-      if(cause instanceof ApiRequestLimitError){setError(cause.message);setLoading(false);return;}
+      if (cause instanceof ApiRequestLimitError) {
+        setConnectionError(cause.message);
+        setLoading(false);
+        return;
+      }
       if (version === requestVersion.current) {
-        setError('Belum dapat terhubung. Coba lagi sebentar.');
-        clearSession();
+        setConnectionError("Belum dapat terhubung ke server. Coba lagi sebentar.");
+        clearSession(false);
         setSession(null);
         setLoading(false);
       }
@@ -63,98 +152,257 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
     }
   }, [clearSession]);
 
+  // Listen to OS prefers-color-scheme
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    if (!mq) return;
+    setSystemPrefersDark(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mq.addEventListener?.("change", onChange);
+    return () => mq.removeEventListener?.("change", onChange);
+  }, []);
+
+  const activePrefs: UserPreferences = session?.preferences ?? {
+    ...DEFAULT_PREFS,
+    user_id: session?.user?.id || "visitor",
+  };
+
+  // Single unified theme source (13D-7):
+  // - Logged in: prioritize account preference (if 'system', follows OS)
+  // - Logged out: visitor explicit choice (default 'system')
+  const themePref: ThemePreference = session?.user ? activePrefs.theme : visitorTheme;
+  const effectiveTheme: EffectiveTheme = resolveEffectiveTheme(themePref, systemPrefersDark);
+
+  useEffect(() => {
+    applyAppearanceToDocument(effectiveTheme, session?.user ? activePrefs.font_size : "normal");
+  }, [effectiveTheme, session?.user, activePrefs.font_size]);
+
+  const toggleTheme = useCallback(async () => {
+    const nextTheme: EffectiveTheme = effectiveTheme === "dark" ? "light" : "dark";
+    if (!session?.user) {
+      setVisitorTheme(nextTheme);
+      saveVisitorTheme(nextTheme);
+      return;
+    }
+
+    // Immediate UI update
+    const optimistic: UserPreferences = { ...activePrefs, theme: nextTheme };
+    setSession((prev) => (prev ? { ...prev, preferences: optimistic } : prev));
+
+    try {
+      const res = await apiFetch("/api/auth/preferences", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ theme: nextTheme }),
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data?.preferences) {
+          setSession((prev) => (prev ? { ...prev, preferences: data.preferences } : prev));
+        }
+      }
+    } catch {
+      // In local dev without DB, keep immediate visual toggle without crashing
+    }
+  }, [effectiveTheme, session?.user, activePrefs]);
+
   useEffect(() => {
     void refresh();
-    const query = new URLSearchParams(window.location.search);
-    const reason = query.get('auth_error');
-    if (reason) {
-      const messages: Record<string, string> = {
-        not_registered: 'Akun ini belum terdaftar. Silakan daftar terlebih dahulu.',
-        already_registered: 'Akun ini sudah terdaftar. Silakan masuk.',
-        cancelled: 'Login dibatalkan. Kamu bisa mencoba lagi.',
-        not_allowed: 'Akun ini belum mendapat akses. Hubungi pengelola JST.',
-        invalid_state: 'Proses login sudah kedaluwarsa. Silakan mulai lagi.',
-        not_configured: 'Login Google belum tersedia. Hubungi pengelola JST.',
-        invalid_client: 'Google menolak konfigurasi aplikasi. Periksa pasangan Client ID dan Client Secret pada backend.',
-        invalid_grant: 'Kode login ditolak atau sudah terpakai. Mulai login lagi dari halaman ini.',
-        redirect_mismatch: 'Alamat callback aplikasi belum cocok dengan konfigurasi Google.',
-        token_exchange_failed: 'Google belum dapat menyelesaikan pertukaran kode login. Coba lagi.',
-        missing_id_token: 'Google tidak mengembalikan identitas akun. Periksa scope login aplikasi.',
-        invalid_id_token: 'Identitas Google belum dapat diverifikasi oleh server. Hubungi developer JST.',
-        server_clock: 'Waktu server tidak sesuai. Developer perlu menyinkronkan jam komputer sebelum login ulang.',
-        token_expired: 'Identitas login sudah kedaluwarsa. Silakan mulai login lagi.',
-        invalid_audience: 'Identitas login berasal dari aplikasi Google yang berbeda. Periksa Client ID backend.',
-        invalid_issuer: 'Penerbit identitas login tidak sesuai dengan Google.',
-        invalid_signature: 'Tanda tangan identitas Google belum dapat diverifikasi. Hubungi developer JST.',
-        certificate_unavailable: 'Kunci verifikasi Google belum tersedia. Coba lagi sebentar.',
-
-        invalid_identity: 'Identitas login tidak cocok atau email belum terverifikasi. Mulai login lagi.',
-        google_unreachable: 'Server belum dapat terhubung ke Google. Coba lagi sebentar.',
-
-      };
-      if (reason === 'not_registered') setAuthMode('register');
-      if (reason === 'already_registered') setAuthMode('login');
-      setProviderError(messages[reason] || 'Login belum berhasil. Silakan coba lagi.');
-      query.delete('auth_error');
-      const remaining = query.toString();
-      window.history.replaceState(null, '', window.location.pathname + (remaining ? '?' + remaining : '') + window.location.hash);
+    function storage(event: StorageEvent) {
+      if (event.key === LOGOUT_KEY) {
+        clearSession(true);
+        void refresh();
+      }
     }
-    function storage(event: StorageEvent) { if (event.key === LOGOUT_KEY) { clearSession(true); void refresh(); } }
-    function expired() { clearSession(); }
-    function visible() { if (document.visibilityState === 'visible') void refresh(); }
-    window.addEventListener('storage', storage);
-    window.addEventListener('jst-session-expired', expired);
-    document.addEventListener('visibilitychange', visible);
+    function expired() {
+      clearSession(false);
+    }
+    function visible() {
+      if (document.visibilityState === "visible") void refresh();
+    }
+    window.addEventListener("storage", storage);
+    window.addEventListener("jst-session-expired", expired);
+    document.addEventListener("visibilitychange", visible);
     return () => {
       requestVersion.current += 1;
-      window.removeEventListener('storage', storage);
-      window.removeEventListener('jst-session-expired', expired);
-      document.removeEventListener('visibilitychange', visible);
+      window.removeEventListener("storage", storage);
+      window.removeEventListener("jst-session-expired", expired);
+      document.removeEventListener("visibilitychange", visible);
     };
   }, [clearSession, refresh]);
 
-  async function logout() {
+  // Redirect authenticated users away from /login or /register to /,
+  // and redirect unauthenticated guests on private routes to /login (unless connection failed).
+  useEffect(() => {
+    if (loading) return;
+    if (session?.user && (pathname === "/login" || pathname === "/register")) {
+      router.replace("/");
+      return;
+    }
+    if (!session?.user && !isPublicAuthPath(pathname) && !connectionError) {
+      router.replace("/login");
+    }
+  }, [loading, session?.user, pathname, connectionError, router]);
+
+  const logout = useCallback(async () => {
     await flushChatHistory();
-    const response = await apiFetch('/api/auth/logout', { method: 'POST' });
-    if (!response.ok && response.status !== 401) throw new Error('Belum bisa keluar. Coba lagi.');
+    const response = await apiFetch("/api/auth/logout", { method: "POST" });
+    if (!response.ok && response.status !== 401) {
+      throw new Error("Belum bisa keluar. Coba lagi.");
+    }
     clearSession(true);
-    try { localStorage.setItem(LOGOUT_KEY, String(Date.now())); } catch { /* The current tab still logs out. */ }
+    setRegistrationDraft(null);
+    setVisitorTheme(readVisitorTheme() ?? "system");
+    try {
+      localStorage.setItem(LOGOUT_KEY, String(Date.now()));
+    } catch {
+      // Current tab still logs out
+    }
+    router.replace("/login");
+  }, [clearSession, router]);
+
+  const updateUser = useCallback((nextUser: LocalUser) => {
+    userRef.current = nextUser;
+    setSession((prev) => (prev ? { ...prev, user: nextUser } : prev));
+  }, []);
+
+  const updatePreferences = useCallback((nextPrefs: UserPreferences) => {
+    setSession((prev) => (prev ? { ...prev, preferences: nextPrefs } : prev));
+  }, []);
+
+  const completeAuthentication = useCallback(
+    (payload: {
+      user: LocalUser;
+      preferences: UserPreferences | null;
+      csrf_token: string | null;
+    }) => {
+      userRef.current = payload.user;
+      setCsrfToken(payload.csrf_token);
+      setSession({
+        configured: true,
+        mode: "local_accounts",
+        app_version: session?.app_version || "2.0.0",
+        user: payload.user,
+        preferences: payload.preferences,
+        csrf_token: payload.csrf_token,
+      });
+      setConnectionError("");
+      setAuthNotice("");
+      setRegistrationDraft(null);
+      if (pathname === "/login" || pathname === "/register" || pathname === "/ketentuan-privasi") {
+        router.replace("/");
+      }
+    },
+    [pathname, router, session?.app_version],
+  );
+
+  const adminAllowed = isAdminUser(session?.user);
+
+  const shellValue: AuthShellContextValue = {
+    user: session?.user ?? null,
+    preferences: activePrefs,
+    appVersion: session?.app_version || "2.0.0",
+    isAdmin: adminAllowed,
+    loading,
+    connectionError,
+    effectiveTheme,
+    toggleTheme,
+    registrationDraft,
+    setRegistrationDraft,
+    clearRegistrationDraft,
+    authNotice,
+    setAuthNotice,
+    completeAuthentication,
+    refresh,
+    updateUser,
+    updatePreferences,
+    logout,
+  };
+
+  const publicRoute = isPublicAuthPath(pathname);
+
+  // /ketentuan-privasi, /login, and /register always render inside AuthShellContext
+  if (publicRoute) {
+    return <AuthShellContext.Provider value={shellValue}>{children}</AuthShellContext.Provider>;
   }
 
-  if (loading) return <main className="auth-screen"><p role="status">Memeriksa sesi…</p></main>;
-  if (!session?.user) return <main className="auth-screen"><section className="auth-card">
-    <span className="auth-brand">JST <span>Jakarta SmartTax</span></span>
-    <h1>{authMode === 'register' ? 'Daftar Jakarta SmartTax' : 'Masuk ke Jakarta SmartTax'}</h1>
-    <p>{authMode === 'register' ? 'Daftarkan akun Google untuk mulai menggunakan chatbot JST. Tidak perlu membuat password baru.' : 'Masuk menggunakan akun Google yang sudah terdaftar di JST.'}</p>
-    {(error || providerError) && <p className="auth-feedback" role="alert">{error || providerError}</p>}
-    {session && !session.configured && <p className="auth-feedback" role="status">Login Google belum tersedia. Hubungi pengelola JST untuk menyiapkannya.</p>}
-    {session?.configured ? <a className="auth-google-button" onClick={event=>{if(Date.now()-lastAuthClick.current<3000){event.preventDefault();return;}lastAuthClick.current=Date.now();}} href={API_BASE + '/api/auth/google/' + authMode}>{authMode === 'register' ? 'Daftar dengan Google' : 'Masuk dengan Google'}</a>
-      : <button className="auth-google-button" onClick={() => { setLoading(true); void refresh(); }}>Periksa kembali</button>}
-    <p className="auth-switch">{authMode === 'register' ? 'Sudah punya akun? ' : 'Belum punya akun? '}<button type="button" onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setProviderError(''); }}>{authMode === 'register' ? 'Masuk' : 'Daftar'}</button></p>
-    <p className="auth-privacy">{authMode === 'register' ? 'JST akan menerima nama, email, dan ID akun Google untuk membuat akun. Pertanyaan dan dokumenmu tidak dikirim ke Google untuk pendaftaran.' : 'Google digunakan untuk memverifikasi identitas akun. Pertanyaan dan dokumenmu tidak dikirim ke Google untuk login.'}</p>
-  </section></main>;
+  if (loading) {
+    return (
+      <AuthShellContext.Provider value={shellValue}>
+        <main className="auth-screen">
+          <p role="status">Memeriksa sesi…</p>
+        </main>
+      </AuthShellContext.Provider>
+    );
+  }
 
-  const restricted = ['/admin','/audit'].some(route => pathname === route || pathname.startsWith(route + '/'));
-  if (restricted && session.user.role !== 'developer') return <main className="auth-screen"><section className="auth-card">
-    <span className="auth-brand">Jakarta SmartTax</span><h1>Akses khusus developer</h1>
-    <p>Akun ini dapat menggunakan chatbot. Dashboard hanya tersedia untuk developer yang telah diberi akses.</p>
-    <a className="auth-google-button" href="/"><ArrowLeftIcon size={17} aria-hidden="true" />Kembali ke chatbot</a>
-  </section></main>;
-  return <AuthContext.Provider value={{ user: session.user, logout }}><div key={session.user.id} className="auth-content">{children}</div></AuthContext.Provider>;
+  if (!session?.user) {
+    if (connectionError) {
+      return (
+        <AuthShellContext.Provider value={shellValue}>
+          <main className="auth-screen">
+            <section className="auth-card" role="alert">
+              <p className="auth-brand-title">Jakarta SmartTax AI</p>
+              <h1 className="auth-heading-center">Belum dapat memeriksa sesi</h1>
+              <p className="auth-helper">{connectionError}</p>
+              <button
+                type="button"
+                className="auth-primary-btn"
+                onClick={() => {
+                  setLoading(true);
+                  void refresh();
+                }}
+              >
+                Coba lagi
+              </button>
+            </section>
+          </main>
+        </AuthShellContext.Provider>
+      );
+    }
+
+    return (
+      <AuthShellContext.Provider value={shellValue}>
+        <main className="auth-screen">
+          <p role="status">Mengarahkan ke halaman masuk…</p>
+        </main>
+      </AuthShellContext.Provider>
+    );
+  }
+
+  const restricted = ["/admin", "/audit"].some(
+    (route) => pathname === route || pathname.startsWith(route + "/"),
+  );
+
+  if (restricted && !adminAllowed) {
+    return (
+      <AuthShellContext.Provider value={shellValue}>
+        <main className="auth-screen">
+          <section className="auth-card">
+            <p className="auth-brand-title">Jakarta SmartTax AI</p>
+            <h1 className="auth-heading-center">Akses khusus Administrator</h1>
+            <p className="auth-helper">
+              Akun Anda dapat menggunakan layanan chat secara penuh. Dashboard Admin hanya tersedia
+              untuk Administrator yang berwenang.
+            </p>
+            <a className="auth-primary-btn" href="/">
+              <ArrowLeftIcon size={17} aria-hidden="true" />
+              Kembali ke ruang chat
+            </a>
+          </section>
+        </main>
+      </AuthShellContext.Provider>
+    );
+  }
+
+  return (
+    <AuthShellContext.Provider value={shellValue}>
+      <div key={session.user.id} className="auth-content">
+        {children}
+      </div>
+    </AuthShellContext.Provider>
+  );
 }
 
-export function AccountMenu() {
-  const { user, logout } = useAuth();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  return <div className="auth-account">
-    <div className="auth-avatar" aria-hidden="true">{(user.local ? 'J' : user.name || user.email).slice(0, 1).toUpperCase()}</div>
-    <div className="auth-account-copy"><strong>{user.local ? 'Pengguna JST' : user.name || 'Akun Google'}</strong>{!user.local && <span>{user.email}</span>}</div>
-    {!user.local && <button type="button" className="icon-btn" disabled={busy} title="Keluar akun" aria-label="Keluar akun" onClick={async () => {
-      setBusy(true); setError('');
-      try { await logout(); } catch { setError('Belum bisa keluar. Coba lagi.'); setBusy(false); }
-    }}><SignOutIcon size={18} aria-hidden="true" /></button>}
-    {!user.local && <small>Riwayat tersimpan di akun.</small>}
-    {error && <small role="alert">{error}</small>}
-  </div>;
-}
+export { default as AccountMenu } from "./AccountMenu";

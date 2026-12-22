@@ -114,7 +114,7 @@ export default function KmUploadPanel({ onIndexed }: { onIndexed: () => void }) 
             padding: "0.65rem 0.85rem",
             borderRadius: "8px",
             border: "1px solid var(--border-subtle, #cbd5e1)",
-            background: "var(--surface-muted, rgba(148, 163, 184, 0.08))",
+            background: "var(--bg-surface-hover)",
           }}
         >
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.875rem", marginBottom: "0.35rem" }}>
@@ -132,7 +132,7 @@ export default function KmUploadPanel({ onIndexed }: { onIndexed: () => void }) 
               height: "8px",
               width: "100%",
               borderRadius: "999px",
-              background: "rgba(148, 163, 184, 0.25)",
+              background: "var(--border-hover)",
               overflow: "hidden",
             }}
           >
@@ -141,7 +141,7 @@ export default function KmUploadPanel({ onIndexed }: { onIndexed: () => void }) 
                 height: "100%",
                 width: `${embedPct}%`,
                 borderRadius: "999px",
-                background: isEmbedding ? "#2563eb" : "#16a34a",
+                background: isEmbedding ? "var(--brand-secondary)" : "var(--success-text)",
                 transition: "width 300ms ease",
               }}
             />

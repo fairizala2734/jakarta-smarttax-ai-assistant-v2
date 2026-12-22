@@ -312,6 +312,7 @@ export function remapSequentialCitations(
   answerText: string,
   hits: SearchHit[],
   startNumber = 1,
+  options?: { skipFallbackInjection?: boolean },
 ): { answer: string; references: AnswerReference[] } {
   const safeStart =
     Number.isInteger(startNumber) && startNumber >= 1 ? startNumber : 1;
@@ -326,7 +327,7 @@ export function remapSequentialCitations(
 
   const hasAnyValidMarker = /\[\d{1,4}[a-z]?\]/i.test(cleanedAnswer);
   const workingText =
-    !hasAnyValidMarker && hits.length > 0
+    !hasAnyValidMarker && hits.length > 0 && !options?.skipFallbackInjection
       ? injectGroundedFallbackCitations(cleanedAnswer, hits)
       : cleanedAnswer;
 
