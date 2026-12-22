@@ -1,9 +1,8 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ThumbsUpIcon } from "@phosphor-icons/react/dist/csr/ThumbsUp";
 import { ThumbsDownIcon } from "@phosphor-icons/react/dist/csr/ThumbsDown";
-import { XIcon } from "@phosphor-icons/react/dist/csr/X";
 import {
   type ChatFeedbackRecord,
   type FeedbackVote,
@@ -28,13 +27,15 @@ export interface FeedbackPopoverProps {
   onFeedbackChange?: (next: ChatFeedbackRecord | null) => void;
 }
 
+const ICON_PRIVACY_HINT =
+  "Klik langsung mengirim penilaian beserta satu pasangan pertanyaan dan jawaban yang disaring ke tim admin (rincian di Privasi & Data).";
+
 /**
- * One-click thumbs-up / thumbs-down feedback control (Tahap 2).
- * - Clicking 👍 or 👎 immediately saves the reaction (with server-verified Q&A pair)
- *   and opens the detail pop-up without waiting for the server response.
- * - Closing the pop-up (X, Tutup, Escape, outside click) NEVER cancels saving,
- *   withdraws feedback, or submits an unsaved draft.
- * - Category and comment may be left empty; never shows the word "opsional".
+ * Minimal one-click 👍/👎 feedback control (Revisi Tahap 2):
+ * - Action row shows only the 👍/👎 icons with subtle active styling, tooltips, and accessible descriptions.
+ * - Clicking 👍 or 👎 saves immediately and opens the detail pop-up.
+ * - Closing the pop-up (outside click, Escape, or keyboard focus leaving) auto-saves changed valid details once.
+ * - Cancel discards the draft and withdraws the feedback (DELETE) after any in-flight save settles.
  */
 export default function FeedbackPopover({
   userId,
@@ -55,15 +56,30 @@ export default function FeedbackPopover({
     initialFeedback ? "saved" : "idle",
   );
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [detailPhase, setDetailPhase] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [detailError, setDetailError] = useState<string | null>(null);
   const [withdrawing, setWithdrawing] = useState(false);
-  const [lastAttemptedVote, setLastAttemptedVote] = useState<FeedbackVote | null>(null);
+  const [srStatus, setSrStatus] = useState<string>("");
 
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const queueRef = useRef(createFeedbackMutationQueue());
   const savedRef = useRef<ChatFeedbackRecord | null>(initialFeedback);
+  const activeVoteRef = useRef<FeedbackVote | null>(initialFeedback?.vote ?? null);
+  const categoryRef = useRef<string>(initialFeedback?.category || "");
+  const commentRef = useRef<string>(initialFeedback?.comment || "");
+  const popoverOpenRef = useRef<boolean>(false);
+  const draftDirtyRef = useRef<boolean>(false);
+  const cancelingRef = useRef<boolean>(false);
+  const pendingCancelRef = useRef<boolean>(false);
   const mountedRef = useRef(true);
+  const identityKey = `${userId}::${roomId}::${messageId}`;
+  const identityRef = useRef<string>(identityKey);
+
+  activeVoteRef.current = activeVote;
+  categoryRef.current = category;
+  commentRef.current = comment;
+  popoverOpenRef.current = popoverOpen;
+  identityRef.current = identityKey;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -72,68 +88,206 @@ export default function FeedbackPopover({
     };
   }, []);
 
-  // Sync external initialFeedback (e.g. account switch or reload from /api/feedback/mine)
+  // Reset state cleanly when account, room, message, or external record changes
   useEffect(() => {
     queueRef.current.bumpEpoch();
     savedRef.current = initialFeedback ?? null;
+    activeVoteRef.current = initialFeedback?.vote ?? null;
+    categoryRef.current = initialFeedback?.category || "";
+    commentRef.current = initialFeedback?.comment || "";
+    draftDirtyRef.current = false;
+    cancelingRef.current = false;
+    pendingCancelRef.current = false;
+    popoverOpenRef.current = false;
     setSavedFeedback(initialFeedback ?? null);
     setActiveVote(initialFeedback?.vote ?? null);
     setCategory(initialFeedback?.category || "");
     setComment(initialFeedback?.comment || "");
+    setPopoverOpen(false);
     setSavePhase(initialFeedback ? "saved" : "idle");
     setSaveError(null);
-    setDetailPhase("idle");
     setDetailError(null);
-    setLastAttemptedVote(null);
+    setWithdrawing(false);
+    setSrStatus("");
   }, [userId, roomId, messageId, initialFeedback?.id, initialFeedback?.revision]);
+
+  const closeAndCommitDetail = useCallback(() => {
+    if (!popoverOpenRef.current || pendingCancelRef.current) return;
+
+    const trimmedComment = commentRef.current.trim();
+    if (trimmedComment.length > FEEDBACK_MAX_COMMENT_CHARS) {
+      setDetailError(`Komentar maksimal ${FEEDBACK_MAX_COMMENT_CHARS} karakter.`);
+      return;
+    }
+    if (trimmedComment && detectSensitiveFeedbackText(trimmedComment)) {
+      setDetailError(
+        "Komentar mengandung informasi sensitif atau format tidak aman. Hapus data pribadi lalu coba lagi. Penilaian Anda tetap tersimpan.",
+      );
+      return;
+    }
+
+    const currentVote = activeVoteRef.current ?? savedRef.current?.vote ?? null;
+    const desiredCategory = currentVote === "down" ? categoryRef.current || null : null;
+    const desiredComment = trimmedComment || null;
+
+    setDetailError(null);
+    popoverOpenRef.current = false;
+    setPopoverOpen(false);
+
+    const existing = savedRef.current;
+    if (
+      existing &&
+      desiredCategory === (existing.category ?? null) &&
+      desiredComment === (existing.comment ?? null)
+    ) {
+      draftDirtyRef.current = false;
+      return;
+    }
+    if (!existing && desiredCategory === null && desiredComment === null) {
+      draftDirtyRef.current = false;
+      return;
+    }
+
+    const capturedIdentity = identityRef.current;
+    void queueRef.current.enqueue(async (runEpoch) => {
+      if (
+        runEpoch !== queueRef.current.getEpoch() ||
+        identityRef.current !== capturedIdentity ||
+        pendingCancelRef.current
+      ) {
+        return;
+      }
+      const current = savedRef.current;
+      if (!current) return;
+
+      const finalCategory = current.vote === "down" ? desiredCategory : null;
+      if (
+        finalCategory === (current.category ?? null) &&
+        desiredComment === (current.comment ?? null)
+      ) {
+        draftDirtyRef.current = false;
+        return;
+      }
+
+      try {
+        const updated = await updateChatFeedback(current.id, {
+          expectedRevision: current.revision,
+          category: finalCategory,
+          comment: desiredComment,
+        });
+        if (
+          runEpoch !== queueRef.current.getEpoch() ||
+          identityRef.current !== capturedIdentity
+        ) {
+          return;
+        }
+        savedRef.current = updated;
+        if (pendingCancelRef.current) return;
+        draftDirtyRef.current = false;
+        if (mountedRef.current) {
+          setSavedFeedback(updated);
+          setCategory(updated.category || "");
+          setComment(updated.comment || "");
+          setDetailError(null);
+          setSaveError(null);
+          setSrStatus("Detail masukan tersimpan");
+        }
+        onFeedbackChange?.(updated);
+      } catch (err) {
+        if (
+          runEpoch !== queueRef.current.getEpoch() ||
+          identityRef.current !== capturedIdentity ||
+          pendingCancelRef.current
+        ) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : "Gagal menyimpan detail masukan.";
+        if (mountedRef.current) {
+          setDetailError(msg);
+          setSaveError(msg);
+          setSavePhase("error");
+        }
+      }
+    });
+  }, [onFeedbackChange]);
 
   useEffect(() => {
     if (!popoverOpen) return;
     const onOutside = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setPopoverOpen(false);
+        cancelingRef.current = false;
+        closeAndCommitDetail();
+      }
+    };
+    const onMouseUp = () => {
+      if (!pendingCancelRef.current) {
+        cancelingRef.current = false;
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPopoverOpen(false);
+      if (e.key === "Escape") {
+        cancelingRef.current = false;
+        closeAndCommitDetail();
+      }
     };
     document.addEventListener("mousedown", onOutside);
+    document.addEventListener("mouseup", onMouseUp);
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onOutside);
+      document.removeEventListener("mouseup", onMouseUp);
       document.removeEventListener("keydown", onKey);
     };
-  }, [popoverOpen]);
+  }, [popoverOpen, closeAndCommitDetail]);
 
   const runVoteSave = (vote: FeedbackVote) => {
-    if (disabled || !roomId || !messageId || !answerContent.trim()) return;
+    if (disabled || withdrawing || !roomId || !messageId || !answerContent.trim()) return;
 
-    // Clicking the already-saved active icon simply reopens the pop-up without duplicate POST
-    if (savedRef.current && savedRef.current.vote === vote && savePhase === "saved") {
+    // Clicking the already-saved active icon simply reopens the pop-up without duplicate POST/PATCH
+    if (
+      savedRef.current &&
+      savedRef.current.vote === vote &&
+      savePhase !== "error" &&
+      !pendingCancelRef.current
+    ) {
+      cancelingRef.current = false;
+      popoverOpenRef.current = true;
       setPopoverOpen(true);
+      setDetailError(null);
       return;
     }
 
     const switchingVote = Boolean(savedRef.current && savedRef.current.vote !== vote);
+    pendingCancelRef.current = false;
+    cancelingRef.current = false;
+    activeVoteRef.current = vote;
     setActiveVote(vote);
-    setLastAttemptedVote(vote);
     setSavePhase("saving");
     setSaveError(null);
-    setDetailPhase("idle");
     setDetailError(null);
+    setSrStatus("Menyimpan penilaian");
     if (switchingVote) {
+      draftDirtyRef.current = false;
+      categoryRef.current = "";
+      commentRef.current = "";
       setCategory("");
       setComment("");
     }
-    // Open pop-up immediately without waiting for the server response
+    popoverOpenRef.current = true;
     setPopoverOpen(true);
 
+    const capturedIdentity = identityRef.current;
     void queueRef.current.enqueue(async (runEpoch) => {
       try {
         if (onEnsureHistorySynced) {
           await onEnsureHistorySynced();
         }
-        if (runEpoch !== queueRef.current.getEpoch()) return;
+        if (
+          runEpoch !== queueRef.current.getEpoch() ||
+          identityRef.current !== capturedIdentity
+        ) {
+          return;
+        }
 
         let record: ChatFeedbackRecord;
         const current = savedRef.current;
@@ -152,140 +306,160 @@ export default function FeedbackPopover({
           });
         }
 
-        if (runEpoch !== queueRef.current.getEpoch()) return;
+        if (
+          runEpoch !== queueRef.current.getEpoch() ||
+          identityRef.current !== capturedIdentity
+        ) {
+          return;
+        }
+        // Always record the server entity so a queued Cancel can DELETE it without fake cancellation
         savedRef.current = record;
+        if (pendingCancelRef.current) return;
+
         if (mountedRef.current) {
           setSavedFeedback(record);
           setActiveVote(record.vote);
-          setCategory(record.category || "");
-          setComment(record.comment || "");
+          if (!draftDirtyRef.current) {
+            categoryRef.current = record.category || "";
+            commentRef.current = record.comment || "";
+            setCategory(record.category || "");
+            setComment(record.comment || "");
+          }
           setSavePhase("saved");
           setSaveError(null);
-          setLastAttemptedVote(null);
+          setSrStatus("Penilaian tersimpan");
         }
         onFeedbackChange?.(record);
       } catch (err) {
-        if (runEpoch !== queueRef.current.getEpoch()) return;
+        if (
+          runEpoch !== queueRef.current.getEpoch() ||
+          identityRef.current !== capturedIdentity ||
+          pendingCancelRef.current
+        ) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : "Gagal menyimpan masukan.";
         if (mountedRef.current) {
           setSavePhase("error");
           setSaveError(msg);
-          if (!savedRef.current) {
-            setActiveVote(null);
-          } else {
-            setActiveVote(savedRef.current.vote);
-          }
+          setActiveVote(savedRef.current ? savedRef.current.vote : null);
         }
       }
     });
   };
 
-  const handleSaveDetail = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCancel = () => {
     if (disabled || withdrawing) return;
 
-    const trimmedComment = comment.trim();
-    if (trimmedComment.length > FEEDBACK_MAX_COMMENT_CHARS) {
-      setDetailPhase("error");
-      setDetailError(`Komentar maksimal ${FEEDBACK_MAX_COMMENT_CHARS} karakter.`);
-      return;
-    }
-    if (trimmedComment && detectSensitiveFeedbackText(trimmedComment)) {
-      setDetailPhase("error");
-      setDetailError(
-        "Komentar mengandung informasi sensitif atau format tidak aman. Hapus data pribadi lalu coba lagi. Penilaian Anda tetap tersimpan.",
-      );
-      return;
-    }
-
-    setDetailPhase("saving");
+    cancelingRef.current = true;
+    pendingCancelRef.current = true;
+    draftDirtyRef.current = false;
+    popoverOpenRef.current = false;
+    categoryRef.current = "";
+    commentRef.current = "";
+    setPopoverOpen(false);
+    setCategory("");
+    setComment("");
     setDetailError(null);
+    setSaveError(null);
+    setWithdrawing(true);
 
+    const capturedIdentity = identityRef.current;
     void queueRef.current.enqueue(async (runEpoch) => {
+      if (
+        runEpoch !== queueRef.current.getEpoch() ||
+        identityRef.current !== capturedIdentity
+      ) {
+        return;
+      }
+
       const current = savedRef.current;
       if (!current) {
+        pendingCancelRef.current = false;
+        cancelingRef.current = false;
         if (mountedRef.current) {
-          setDetailPhase("error");
-          setDetailError("Penilaian awal belum tersimpan. Klik Coba lagi terlebih dahulu.");
+          setSavedFeedback(null);
+          setActiveVote(null);
+          setSavePhase("idle");
+          setWithdrawing(false);
+          setSrStatus("Masukan dibatalkan");
         }
         return;
       }
-      try {
-        const updated = await updateChatFeedback(current.id, {
-          expectedRevision: current.revision,
-          category: current.vote === "down" ? category || null : null,
-          comment: trimmedComment || null,
-        });
-        if (runEpoch !== queueRef.current.getEpoch()) return;
-        savedRef.current = updated;
-        if (mountedRef.current) {
-          setSavedFeedback(updated);
-          setCategory(updated.category || "");
-          setComment(updated.comment || "");
-          setDetailPhase("saved");
-          setDetailError(null);
-        }
-        onFeedbackChange?.(updated);
-      } catch (err) {
-        if (runEpoch !== queueRef.current.getEpoch()) return;
-        const msg = err instanceof Error ? err.message : "Gagal menyimpan detail masukan.";
-        if (mountedRef.current) {
-          setDetailPhase("error");
-          setDetailError(msg);
-        }
-      }
-    });
-  };
 
-  const handleWithdraw = () => {
-    if (disabled || withdrawing) return;
-    const current = savedRef.current;
-    if (!current) return;
-
-    // Bump epoch immediately so any in-flight late response cannot revive withdrawn feedback
-    const withdrawEpoch = queueRef.current.bumpEpoch();
-    setWithdrawing(true);
-    setSaveError(null);
-    setDetailError(null);
-
-    void queueRef.current.enqueue(async () => {
       try {
         await withdrawChatFeedback(current.id);
-        if (withdrawEpoch !== queueRef.current.getEpoch()) return;
+        if (
+          runEpoch !== queueRef.current.getEpoch() ||
+          identityRef.current !== capturedIdentity
+        ) {
+          return;
+        }
         savedRef.current = null;
+        pendingCancelRef.current = false;
+        cancelingRef.current = false;
         if (mountedRef.current) {
           setSavedFeedback(null);
           setActiveVote(null);
           setCategory("");
           setComment("");
           setSavePhase("idle");
-          setDetailPhase("idle");
-          setLastAttemptedVote(null);
-          setPopoverOpen(false);
+          setSaveError(null);
+          setDetailError(null);
           setWithdrawing(false);
+          setSrStatus("Masukan ditarik");
         }
         onFeedbackChange?.(null);
       } catch (err) {
+        if (
+          runEpoch !== queueRef.current.getEpoch() ||
+          identityRef.current !== capturedIdentity
+        ) {
+          return;
+        }
+        pendingCancelRef.current = false;
+        cancelingRef.current = false;
+        const msg = err instanceof Error ? err.message : "Gagal menarik masukan.";
         if (mountedRef.current) {
+          setSavedFeedback(current);
+          setActiveVote(current.vote);
+          setSavePhase("error");
+          setSaveError(msg);
           setWithdrawing(false);
-          setDetailError(err instanceof Error ? err.message : "Gagal menarik masukan.");
         }
       }
     });
   };
 
+  const handlePopoverBlur = (e: React.FocusEvent<HTMLDivElement>) => {
+    if (cancelingRef.current || pendingCancelRef.current) return;
+    const nextTarget = e.relatedTarget as Node | null;
+    if (nextTarget && popoverRef.current?.contains(nextTarget)) return;
+    if (nextTarget && wrapRef.current?.contains(nextTarget)) return;
+    closeAndCommitDetail();
+  };
+
   const displayVote = activeVote ?? savedFeedback?.vote ?? null;
   const popupTitle =
     displayVote === "down" ? "Apa yang bisa kami perbaiki?" : "Apa yang membantu?";
+  const privacyDescId = `jst-fb-desc-${messageId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 
   return (
     <div className="jst-fb-wrap" ref={wrapRef}>
+      <span id={privacyDescId} className="jst-fb-sr-only">
+        {ICON_PRIVACY_HINT}
+      </span>
+      <span className="jst-fb-sr-only" role="status" aria-live="polite">
+        {srStatus}
+      </span>
+
       <button
         type="button"
         className={`msg-action-btn jst-fb-btn ${displayVote === "up" ? "is-active" : ""}`}
         aria-label="Jawaban membantu"
+        aria-describedby={privacyDescId}
         aria-pressed={displayVote === "up"}
-        title="Jawaban membantu"
+        title={`Jawaban membantu — ${ICON_PRIVACY_HINT}`}
         disabled={disabled || withdrawing}
         onClick={() => runVoteSave("up")}
       >
@@ -296,91 +470,39 @@ export default function FeedbackPopover({
         type="button"
         className={`msg-action-btn jst-fb-btn ${displayVote === "down" ? "is-active" : ""}`}
         aria-label="Jawaban perlu diperbaiki"
+        aria-describedby={privacyDescId}
         aria-pressed={displayVote === "down"}
         aria-expanded={popoverOpen}
-        title="Jawaban perlu diperbaiki"
+        title={`Jawaban perlu diperbaiki — ${ICON_PRIVACY_HINT}`}
         disabled={disabled || withdrawing}
         onClick={() => runVoteSave("down")}
       >
         <ThumbsDownIcon size={15} weight={displayVote === "down" ? "fill" : "regular"} />
       </button>
 
-      {savePhase === "saving" && (
-        <span className="jst-fb-status" role="status">
-          Menyimpan…
-        </span>
-      )}
-      {savePhase === "saved" && (
-        <span className="jst-fb-status" role="status">
-          Tersimpan
-        </span>
-      )}
-      {savePhase === "error" && (
+      {savePhase === "error" && !popoverOpen && saveError && (
         <span className="jst-fb-status is-error" role="alert">
-          Gagal menyimpan{" "}
-          {lastAttemptedVote && (
-            <button
-              type="button"
-              className="jst-fb-inline-action"
-              onClick={() => runVoteSave(lastAttemptedVote)}
-            >
-              Coba lagi
-            </button>
-          )}
+          {saveError}
         </span>
       )}
-
-      {savedFeedback && !popoverOpen && (
-        <button
-          type="button"
-          className="jst-fb-inline-action"
-          disabled={withdrawing}
-          onClick={handleWithdraw}
-        >
-          Tarik masukan
-        </button>
-      )}
-
-      <span className="jst-fb-pre-notice">
-        Klik 👍/👎 langsung mengirim penilaian beserta pertanyaan &amp; jawaban ini ke tim admin (
-        <a href="/ketentuan-privasi" target="_blank" rel="noopener noreferrer">
-          Privasi &amp; retensi
-        </a>
-        ).
-      </span>
 
       {popoverOpen && (
-        <div className="jst-fb-popover" role="dialog" aria-label={popupTitle}>
+        <div
+          className="jst-fb-popover"
+          ref={popoverRef}
+          role="dialog"
+          aria-label={popupTitle}
+          onBlur={handlePopoverBlur}
+        >
           <div className="jst-fb-popover-head">
             <strong>{popupTitle}</strong>
-            <button
-              type="button"
-              className="jst-fb-close"
-              aria-label="Tutup"
-              onClick={() => setPopoverOpen(false)}
-            >
-              <XIcon size={15} />
-            </button>
           </div>
 
-          <div className="jst-fb-state-row" role="status">
-            {savePhase === "saving" && <span>Menyimpan penilaian…</span>}
-            {savePhase === "saved" && <span>Tersimpan</span>}
-            {savePhase === "error" && (
-              <span className="is-error">
-                {saveError || "Gagal menyimpan penilaian."}{" "}
-                {lastAttemptedVote && (
-                  <button
-                    type="button"
-                    className="jst-fb-inline-action"
-                    onClick={() => runVoteSave(lastAttemptedVote)}
-                  >
-                    Coba lagi
-                  </button>
-                )}
-              </span>
-            )}
-          </div>
+          {savePhase === "error" && saveError && (
+            <p className="jst-fb-error" role="alert">
+              {saveError}
+            </p>
+          )}
 
           {savedFeedback?.text_excluded && (
             <p className="jst-fb-excluded-note" role="note">
@@ -389,7 +511,7 @@ export default function FeedbackPopover({
             </p>
           )}
 
-          <form className="jst-fb-form" onSubmit={handleSaveDetail}>
+          <div className="jst-fb-form">
             {displayVote === "down" && (
               <div className="jst-fb-reasons">
                 {FEEDBACK_NEGATIVE_CATEGORIES.map((cat) => (
@@ -398,7 +520,14 @@ export default function FeedbackPopover({
                     type="button"
                     className={`jst-fb-chip ${category === cat ? "is-selected" : ""}`}
                     aria-pressed={category === cat}
-                    onClick={() => setCategory((prev) => (prev === cat ? "" : cat))}
+                    onClick={() => {
+                      draftDirtyRef.current = true;
+                      setCategory((prev) => {
+                        const next = prev === cat ? "" : cat;
+                        categoryRef.current = next;
+                        return next;
+                      });
+                    }}
                   >
                     {cat}
                   </button>
@@ -410,8 +539,13 @@ export default function FeedbackPopover({
               rows={2}
               maxLength={FEEDBACK_MAX_COMMENT_CHARS}
               value={comment}
-              onChange={(e) => setComment(e.target.value)}
-              placeholder="Tulis catatan tambahan di sini…"
+              onChange={(e) => {
+                draftDirtyRef.current = true;
+                commentRef.current = e.target.value;
+                setComment(e.target.value);
+                if (detailError) setDetailError(null);
+              }}
+              placeholder="Tulis catatan tambahan (tersimpan otomatis saat keluar)…"
               aria-label="Catatan masukan"
             />
 
@@ -420,39 +554,26 @@ export default function FeedbackPopover({
                 {detailError}
               </p>
             )}
-            {detailPhase === "saved" && !detailError && (
-              <p className="jst-fb-saved-detail" role="status">
-                Detail tersimpan
-              </p>
-            )}
 
             <div className="jst-fb-actions">
               <button
                 type="button"
-                className="jst-float-btn"
-                onClick={() => setPopoverOpen(false)}
+                className="jst-fb-cancel"
+                title="Batalkan dan tarik masukan ini"
+                aria-label="Cancel — tarik masukan ini"
+                disabled={withdrawing}
+                onMouseDown={() => {
+                  cancelingRef.current = true;
+                }}
+                onMouseLeave={() => {
+                  if (!pendingCancelRef.current) cancelingRef.current = false;
+                }}
+                onClick={handleCancel}
               >
-                Tutup
-              </button>
-              {savedFeedback && (
-                <button
-                  type="button"
-                  className="jst-float-btn"
-                  disabled={withdrawing}
-                  onClick={handleWithdraw}
-                >
-                  {withdrawing ? "Menarik…" : "Tarik masukan"}
-                </button>
-              )}
-              <button
-                type="submit"
-                className="jst-float-btn primary"
-                disabled={detailPhase === "saving" || savePhase === "saving" || !savedFeedback}
-              >
-                {detailPhase === "saving" ? "Menyimpan…" : "Simpan detail"}
+                Cancel
               </button>
             </div>
-          </form>
+          </div>
         </div>
       )}
     </div>

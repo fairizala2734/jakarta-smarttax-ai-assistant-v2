@@ -81,8 +81,9 @@ export default function TermsPrivacy({
             <strong>Ringkasan singkat:</strong> Saat Anda mengklik 👍 atau 👎 pada jawaban chat,
             penilaian beserta satu pasangan pertanyaan dan jawaban terkait langsung dikirim ke tim
             admin untuk pemantauan mutu (disimpan maksimal 90 hari dan dapat ditarik kapan saja).
-            Teks yang mengandung data sensitif dikecualikan otomatis. Jangan tulis NIK, NOP, NPWP,
-            atau identitas wajib pajak di chat.
+            Pengenal sensitif berformat jelas disamarkan otomatis sebelum disimpan, dan pasangan
+            berisiko yang tidak dapat dipisahkan tetap dikecualikan otomatis. Jangan tulis NIK, NOP,
+            NPWP, atau identitas wajib pajak di chat.
           </p>
           <dl className="auth-policy-qa">
             <div>
@@ -161,7 +162,9 @@ export default function TermsPrivacy({
             <p>
               <strong>Catatan pembaruan versi kebijakan:</strong> Akun yang mendaftar pada versi
               sebelumnya (mis. Versi 1.1) tetap mempertahankan catatan persetujuan awalnya tanpa
-              diubah; pemberitahuan singkat selalu ditampilkan sebelum Anda mengklik 👍/👎.
+              diubah. Pemberitahuan feedback Versi 1.3 (terpisah dari versi ketentuan akun 1.2)
+              tersedia melalui tooltip dan deskripsi aksesibel ikon 👍/👎 serta menu Privasi &amp;
+              Data.
             </p>
           </section>
 
@@ -169,10 +172,11 @@ export default function TermsPrivacy({
             <h2>4. Penyaringan Data, Pembatasan Akses &amp; Pihak Penerima</h2>
             <p>
               Relasi privat pemilik akun dan identitas ruang chat dipisahkan dari tampilan
-              pemantauan Evaluasi AI. Sebelum pasangan teks disimpan, sistem menyaring pengenal
-              sensitif (NIK, NOP, NPWP, kontak, alamat, identitas pribadi, token) dan batas panjang;
-              bila salah satu sisi berisiko atau terlalu panjang, reaksi tetap dicatat tanpa kedua
-              teks tersebut.
+              pemantauan Evaluasi AI. Sebelum pasangan teks disimpan di server, sistem menyamarkan
+              pengenal berformat jelas (email, telepon, NIK, NOP, NPWP) menjadi penanda seperti{" "}
+              <code>[email disamarkan]</code> dan mempertahankan konteks aman. Bila masih terdapat
+              risiko tersisa, identitas/alamat yang tidak dapat dipisahkan, token, markup berbahaya,
+              atau teks melebihi batas panjang, reaksi tetap dicatat tanpa kedua teks tersebut.
             </p>
             <p>
               Penyaringan pola tidak menjamin anonimitas permanen atas teks bebas. Karena itu akses
@@ -190,10 +194,10 @@ export default function TermsPrivacy({
               salinan cadangan basis data mengikuti jadwal retensi backup operator).
             </p>
             <p>
-              Anda berhak menarik masukan kapan saja melalui tombol <strong>Tarik masukan</strong>{" "}
-              pada pesan terkait maupun melalui menu <strong>Pengaturan → Privasi &amp; Data</strong>{" "}
-              (termasuk setelah ruang chat dihapus). Penghapusan akun permanen juga menghapus
-              seluruh masukan terkait.
+              Anda berhak menarik masukan kapan saja melalui tombol <strong>Cancel</strong> pada
+              pop-up masukan maupun melalui tombol <strong>Tarik masukan</strong> di menu{" "}
+              <strong>Pengaturan → Privasi &amp; Data</strong> (termasuk setelah ruang chat
+              dihapus). Penghapusan akun permanen juga menghapus seluruh masukan terkait.
             </p>
             <p>
               Anda dapat mengubah profil, memperbarui kata sandi, dan mencabut sesi perangkat kapan

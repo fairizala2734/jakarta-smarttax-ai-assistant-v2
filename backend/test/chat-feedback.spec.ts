@@ -15,6 +15,7 @@ import {
   FEEDBACK_NOTICE_VERSION,
   computeMessageFingerprint,
   detectSensitiveFeedbackText,
+  redactSensitiveFeedbackText,
 } from '../src/quality/chat-feedback.service';
 
 interface MockUser {
@@ -581,6 +582,7 @@ describe('Tahap 2 (JST-20261222-005) — Roomchat Feedback, Privacy v1.2 & Admin
     });
 
     const ansSens = 'Untuk cek SPPT silakan akses Pajak Online resmi.';
+    const ansAddr = 'Silakan datang ke kantor pelayanan pajak daerah setempat.';
     const ansLong = 'A'.repeat(16050);
     db.histories.set(user1Id, [
       {
@@ -589,6 +591,8 @@ describe('Tahap 2 (JST-20261222-005) — Roomchat Feedback, Privacy v1.2 & Admin
         messages: [
           { id: 'u_nop', role: 'user', content: 'Cek NOP saya 31.71.010.001.001-0001.0 dong' },
           { id: 'a_nop', role: 'assistant', content: ansSens },
+          { id: 'u_addr', role: 'user', content: 'Rumah saya di Jl. Merdeka No. 12 RT 01/RW 02 bagaimana PBB-nya?' },
+          { id: 'a_addr', role: 'assistant', content: ansAddr },
           { id: 'u_long', role: 'user', content: 'Jelaskan panjang' },
           { id: 'a_long', role: 'assistant', content: ansLong },
         ],
@@ -643,8 +647,8 @@ describe('Tahap 2 (JST-20261222-005) — Roomchat Feedback, Privacy v1.2 & Admin
     // Regular user cannot read admin inbox
     await expect(svc.listAdminFeedback(user1Id, {}, t0)).rejects.toThrow(ForbiddenException);
 
-    // Sensitive NOP in question excludes BOTH question and answer while preserving vote
-    const fbSens = await svc.submitFeedback(
+    // Clear-boundary NOP in question is redacted while preserving safe context and hiding raw NOP from DB/admin
+    const fbNop = await svc.submitFeedback(
       user1Id,
       {
         room_id: 'room_priv',
@@ -655,6 +659,27 @@ describe('Tahap 2 (JST-20261222-005) — Roomchat Feedback, Privacy v1.2 & Admin
       },
       t0,
     );
+    expect(fbNop.text_excluded).toBe(false);
+    const detailNop = await svc.getAdminFeedbackDetail(admin1Id, fbNop.id, t0);
+    expect(detailNop.question_text).toBe('Cek NOP saya [NOP disamarkan] dong');
+    expect(detailNop.answer_text).toBe(ansSens);
+    expect(JSON.stringify(detailNop)).not.toContain('31.71.010.001.001-0001.0');
+    expect(JSON.stringify(detailNop)).not.toContain('room_priv');
+    expect(JSON.stringify(detailNop)).not.toContain(user1Id);
+    expect(JSON.stringify(detailNop)).not.toContain('a_nop');
+
+    // Unredactable street address in question still excludes BOTH question and answer while preserving vote
+    const fbSens = await svc.submitFeedback(
+      user1Id,
+      {
+        room_id: 'room_priv',
+        message_id: 'a_addr',
+        vote: 'down',
+        notice_version: FEEDBACK_NOTICE_VERSION,
+        message_fingerprint: computeMessageFingerprint(ansAddr),
+      },
+      t0,
+    );
     expect(fbSens.text_excluded).toBe(true);
     const detailSens = await svc.getAdminFeedbackDetail(admin1Id, fbSens.id, t0);
     expect(detailSens.question_text).toBeNull();
@@ -662,7 +687,7 @@ describe('Tahap 2 (JST-20261222-005) — Roomchat Feedback, Privacy v1.2 & Admin
     expect(detailSens.text_excluded).toBe(true);
     expect(JSON.stringify(detailSens)).not.toContain('room_priv');
     expect(JSON.stringify(detailSens)).not.toContain(user1Id);
-    expect(JSON.stringify(detailSens)).not.toContain('a_nop');
+    expect(JSON.stringify(detailSens)).not.toContain('a_addr');
 
     // Oversized answer (>16000) excludes both texts instead of silently truncating
     const fbLong = await svc.submitFeedback(
@@ -741,10 +766,10 @@ describe('Tahap 2 (JST-20261222-005) — Roomchat Feedback, Privacy v1.2 & Admin
     expect(emptyRes.summary.down_percent).toBe(0);
 
     // 3 👍 (2 user + 1 internal_admin) + 1 👎 (user, no category)
-    await svc.submitFeedback(user1Id, { room_id: 'room_u1', message_id: 'ua1', vote: 'up', notice_version: '1.2', message_fingerprint: computeMessageFingerprint(mkAns(1)) }, t0);
-    await svc.submitFeedback(user1Id, { room_id: 'room_u1', message_id: 'ua2', vote: 'up', notice_version: '1.2', message_fingerprint: computeMessageFingerprint(mkAns(2)) }, t0);
-    await svc.submitFeedback(user1Id, { room_id: 'room_u1', message_id: 'ua3', vote: 'down', notice_version: '1.2', message_fingerprint: computeMessageFingerprint(mkAns(3)) }, t0);
-    await svc.submitFeedback(admin1Id, { room_id: 'room_a1', message_id: 'aa1', vote: 'up', notice_version: '1.2', message_fingerprint: computeMessageFingerprint(mkAns(4)) }, t0);
+    await svc.submitFeedback(user1Id, { room_id: 'room_u1', message_id: 'ua1', vote: 'up', notice_version: FEEDBACK_NOTICE_VERSION, message_fingerprint: computeMessageFingerprint(mkAns(1)) }, t0);
+    await svc.submitFeedback(user1Id, { room_id: 'room_u1', message_id: 'ua2', vote: 'up', notice_version: FEEDBACK_NOTICE_VERSION, message_fingerprint: computeMessageFingerprint(mkAns(2)) }, t0);
+    await svc.submitFeedback(user1Id, { room_id: 'room_u1', message_id: 'ua3', vote: 'down', notice_version: FEEDBACK_NOTICE_VERSION, message_fingerprint: computeMessageFingerprint(mkAns(3)) }, t0);
+    await svc.submitFeedback(admin1Id, { room_id: 'room_a1', message_id: 'aa1', vote: 'up', notice_version: FEEDBACK_NOTICE_VERSION, message_fingerprint: computeMessageFingerprint(mkAns(4)) }, t0);
 
     // Two active admins see identical summary across pages (pageSize=2)
     const resAdmin1 = await svc.listAdminFeedback(admin1Id, { page: 1, pageSize: 2 }, t0);
@@ -781,5 +806,226 @@ describe('Tahap 2 (JST-20261222-005) — Roomchat Feedback, Privacy v1.2 & Admin
     const after90 = await svc.listAdminFeedback(admin1Id, {}, t90);
     expect(after90.summary.total_count).toBe(0);
     expect(db.items.size).toBe(0);
+  });
+
+  it('Revisi Tahap 2 AC3 & AC4: redacts clear-boundary identifiers in Q&A pairs, preserves tax amounts/years/articles/citations, excludes mixed/unredactable risks, and enforces notice_version 1.3', async () => {
+    expect(FEEDBACK_NOTICE_VERSION).toBe('1.3');
+
+    const db = createMockFeedbackDb();
+    db.users.set(user1Id, { id: user1Id, role: 'user', status: 'active', trashed_at: null });
+    db.users.set(admin1Id, { id: admin1Id, role: 'admin', status: 'active', trashed_at: null });
+
+    // Record INSERT params to verify raw identifiers never reach DB text columns
+    const insertParamsLog: unknown[][] = [];
+    const origConnect = db.pool.connect.bind(db.pool);
+    const wrappedPool = {
+      ...db.pool,
+      connect: async () => {
+        const client = await origConnect();
+        const origQ = client.query.bind(client);
+        return {
+          ...client,
+          query: async (sql: string, params?: unknown[]) => {
+            if (sql.replace(/\s+/g, ' ').trim().startsWith('INSERT INTO chat_feedback_items')) {
+              insertParamsLog.push([...(params || [])]);
+            }
+            return origQ(sql, params);
+          },
+        };
+      },
+    };
+
+    const qEmail = 'Email saya pengujian@example.invalid, bagaimana cara mengajukan keberatan PBB-P2?';
+    const aEmail =
+      'Untuk keberatan PBB-P2 sesuai Perda Nomor 1 Tahun 2024 Pasal 15 dengan NJOP Rp 1.500.000.000 [1], jangan kirim melalui PENGUJIAN@EXAMPLE.INVALID atau pengujian@example.invalid.';
+    const qMulti =
+      'Hubungi +62 812-3456-7890, NIK 3171-0101-0190-0001, NPWP 01.234.567.8-901.000 untuk tarif 0,5% tahun 2024 [2].';
+    const aMulti =
+      'Tarif PBB-P2 tetap 0,5% sesuai Perda 1 Tahun 2024 Pasal 34 [2]; kontak 081234567890 tidak diperlukan.';
+    const qAnswerOnly = 'Bagaimana prosedur mutasi SPPT PBB-P2?';
+    const aAnswerOnly = 'Jangan mencantumkan NOP 31-71-010-001-001-0001-0 atau email cs.pajak@example.invalid.';
+    const qMixedToken = 'Email saya pengujian@example.invalid dengan token Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456';
+    const aMixedToken = 'Jangan bagikan token autentikasi Anda.';
+    const qMixedAddr = 'Email saya pengujian@example.invalid, alamat Jl. Sudirman No. 12 RT 01/RW 02.';
+    const aMixedAddr = 'Silakan ajukan melalui kanal resmi.';
+    const qOnlyEmail = 'pengujian@example.invalid';
+    const aOnlyEmail = 'Silakan tuliskan pertanyaan pajak Anda.';
+
+    const originalHistory = [
+      {
+        id: 'room_redact',
+        theme: 'PBB-P2',
+        messages: [
+          { id: 'q1', role: 'user', content: qEmail },
+          { id: 'a1', role: 'assistant', content: aEmail, appVersion: '2.0.0' },
+          { id: 'q2', role: 'user', content: qMulti },
+          { id: 'a2', role: 'assistant', content: aMulti, appVersion: '2.0.0' },
+          { id: 'q3', role: 'user', content: qAnswerOnly },
+          { id: 'a3', role: 'assistant', content: aAnswerOnly, appVersion: '2.0.0' },
+          { id: 'q4', role: 'user', content: qMixedToken },
+          { id: 'a4', role: 'assistant', content: aMixedToken, appVersion: '2.0.0' },
+          { id: 'q5', role: 'user', content: qMixedAddr },
+          { id: 'a5', role: 'assistant', content: aMixedAddr, appVersion: '2.0.0' },
+          { id: 'q6', role: 'user', content: qOnlyEmail },
+          { id: 'a6', role: 'assistant', content: aOnlyEmail, appVersion: '2.0.0' },
+        ],
+      },
+    ];
+    const historySnapshot = JSON.stringify(originalHistory);
+    db.histories.set(user1Id, originalHistory);
+
+    const svc = new ChatFeedbackService(wrappedPool as never);
+    const t0 = new Date('2026-12-22T07:00:00.000Z');
+
+    // Old notice_version 1.2 is rejected for new submissions
+    await expect(
+      svc.submitFeedback(
+        user1Id,
+        {
+          room_id: 'room_redact',
+          message_id: 'a1',
+          vote: 'up',
+          notice_version: '1.2',
+          message_fingerprint: computeMessageFingerprint(aEmail),
+        },
+        t0,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // 1. AC3 exact example + repeated/uppercase email in answer + safe tax context preserved
+    const fb1 = await svc.submitFeedback(
+      user1Id,
+      {
+        room_id: 'room_redact',
+        message_id: 'a1',
+        vote: 'up',
+        notice_version: '1.3',
+        message_fingerprint: computeMessageFingerprint(aEmail),
+      },
+      t0,
+    );
+    expect(fb1.text_excluded).toBe(false);
+    const d1 = await svc.getAdminFeedbackDetail(admin1Id, fb1.id, t0);
+    expect(d1.question_text).toBe(
+      'Email saya [email disamarkan], bagaimana cara mengajukan keberatan PBB-P2?',
+    );
+    expect(d1.answer_text).toBe(
+      'Untuk keberatan PBB-P2 sesuai Perda Nomor 1 Tahun 2024 Pasal 15 dengan NJOP Rp 1.500.000.000 [1], jangan kirim melalui [email disamarkan] atau [email disamarkan].',
+    );
+    const list1 = await svc.listAdminFeedback(admin1Id, {}, t0);
+    expect(list1.items[0].question_snippet).toBe(
+      'Email saya [email disamarkan], bagaimana cara mengajukan keberatan PBB-P2?',
+    );
+    // INSERT params must NEVER contain raw email
+    expect(JSON.stringify(insertParamsLog[0])).not.toMatch(/pengujian@example\.invalid/i);
+
+    // 2. Multiple identifiers + varied separators + safe numbers/articles/citations preserved
+    const fb2 = await svc.submitFeedback(
+      user1Id,
+      {
+        room_id: 'room_redact',
+        message_id: 'a2',
+        vote: 'down',
+        notice_version: '1.3',
+        message_fingerprint: computeMessageFingerprint(aMulti),
+      },
+      t0,
+    );
+    expect(fb2.text_excluded).toBe(false);
+    const d2 = await svc.getAdminFeedbackDetail(admin1Id, fb2.id, t0);
+    expect(d2.question_text).toBe(
+      'Hubungi [telepon disamarkan], NIK [NIK disamarkan], NPWP [NPWP disamarkan] untuk tarif 0,5% tahun 2024 [2].',
+    );
+    expect(d2.answer_text).toBe(
+      'Tarif PBB-P2 tetap 0,5% sesuai Perda 1 Tahun 2024 Pasal 34 [2]; kontak [telepon disamarkan] tidak diperlukan.',
+    );
+    expect(JSON.stringify(insertParamsLog[1])).not.toContain('812-3456-7890');
+    expect(JSON.stringify(insertParamsLog[1])).not.toContain('3171-0101-0190-0001');
+    expect(JSON.stringify(insertParamsLog[1])).not.toContain('01.234.567.8-901.000');
+
+    // 3. Answer-only sensitive identifier is redacted too
+    const fb3 = await svc.submitFeedback(
+      user1Id,
+      {
+        room_id: 'room_redact',
+        message_id: 'a3',
+        vote: 'up',
+        notice_version: '1.3',
+        message_fingerprint: computeMessageFingerprint(aAnswerOnly),
+      },
+      t0,
+    );
+    const d3 = await svc.getAdminFeedbackDetail(admin1Id, fb3.id, t0);
+    expect(d3.question_text).toBe(qAnswerOnly);
+    expect(d3.answer_text).toBe(
+      'Jangan mencantumkan NOP [NOP disamarkan] atau email [email disamarkan].',
+    );
+
+    // 4. AC4 mixed risky cases (email + token, email + address) still exclude BOTH texts
+    const fb4 = await svc.submitFeedback(
+      user1Id,
+      {
+        room_id: 'room_redact',
+        message_id: 'a4',
+        vote: 'down',
+        notice_version: '1.3',
+        message_fingerprint: computeMessageFingerprint(aMixedToken),
+      },
+      t0,
+    );
+    expect(fb4.text_excluded).toBe(true);
+    expect(db.items.get(fb4.id)?.question_text).toBeNull();
+    expect(db.items.get(fb4.id)?.answer_text).toBeNull();
+
+    const fb5 = await svc.submitFeedback(
+      user1Id,
+      {
+        room_id: 'room_redact',
+        message_id: 'a5',
+        vote: 'down',
+        notice_version: '1.3',
+        message_fingerprint: computeMessageFingerprint(aMixedAddr),
+      },
+      t0,
+    );
+    expect(fb5.text_excluded).toBe(true);
+    expect(db.items.get(fb5.id)?.question_text).toBeNull();
+    expect(db.items.get(fb5.id)?.answer_text).toBeNull();
+
+    // 5. Text with no meaningful context left after redaction excludes BOTH texts
+    const fb6 = await svc.submitFeedback(
+      user1Id,
+      {
+        room_id: 'room_redact',
+        message_id: 'a6',
+        vote: 'up',
+        notice_version: '1.3',
+        message_fingerprint: computeMessageFingerprint(aOnlyEmail),
+      },
+      t0,
+    );
+    expect(fb6.text_excluded).toBe(true);
+
+    // 6. Sensitive comment is STILL rejected without losing saved vote
+    await expect(
+      svc.updateFeedback(
+        user1Id,
+        fb1.id,
+        { expected_revision: fb1.revision, comment: 'Kirim ke pengujian@example.invalid' },
+        t0,
+      ),
+    ).rejects.toThrow(BadRequestException);
+    expect(db.items.get(fb1.id)?.vote).toBe('up');
+
+    // 7. Original chat history is never modified
+    expect(JSON.stringify(db.histories.get(user1Id))).toBe(historySnapshot);
+
+    // 8. Pure redactor control: ordinary tax figures, regulation years, articles & citations untouched
+    const safeTaxText =
+      'NJOP Rp 2.500.000.000, NJOPTKP Rp 60.000.000, tarif 0,5% berdasarkan Perda Nomor 1 Tahun 2024 Pasal 34 ayat (2) [1][2].';
+    expect(redactSensitiveFeedbackText(safeTaxText)).toEqual({
+      text: safeTaxText,
+      redacted: false,
+    });
   });
 });

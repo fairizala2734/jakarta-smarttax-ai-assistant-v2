@@ -13,7 +13,7 @@ import { isAdminRole } from '../auth/access-policy';
 import { loadAppConfig } from '../config/env';
 import { PG_POOL } from '../db/database.module';
 
-export const FEEDBACK_NOTICE_VERSION = '1.2';
+export const FEEDBACK_NOTICE_VERSION = '1.3';
 export const FEEDBACK_RETENTION_DAYS = 90;
 export const FEEDBACK_MAX_COMMENT_CHARS = 500;
 export const FEEDBACK_MAX_QUESTION_CHARS = 4000;
@@ -245,6 +245,105 @@ export function detectSensitiveFeedbackText(text: string): string | null {
   }
 
   return null;
+}
+
+const REDACTION_MARKER_RE = /\[(?:email|telepon|NIK|NOP|NPWP) disamarkan\]/g;
+
+function detectUnredactableFeedbackRisk(text: string): string | null {
+  const raw = String(text || '');
+  if (!raw.trim()) return null;
+
+  if (
+    /<\s*(?:script|iframe|object|embed|svg|style)\b/i.test(raw) ||
+    /\bjavascript\s*:/i.test(raw) ||
+    /\bon(?:error|load|click|mouseover|focus)\s*=/i.test(raw)
+  ) {
+    return 'unsafe_markup';
+  }
+
+  if (
+    /\b(?:bearer\s+[a-z0-9._-]{12,}|eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}|sk-[a-zA-Z0-9]{16,}|ghp_[a-zA-Z0-9]{20,})\b/.test(
+      raw,
+    ) ||
+    /\b(?:password|kata\s+sandi|pin\s+bank|token\s+sesi|api[_-]?key)\s*[:=]\s*\S+/i.test(raw)
+  ) {
+    return 'credential_or_token';
+  }
+
+  if (
+    /\b(?:jl\.?|jalan)\s+[a-z0-9\s.'-]{3,40}\b(?:no\.?\s*\d+|blok\s+[a-z0-9]+|rt\.?\s*\d+)/i.test(
+      raw,
+    ) ||
+    /\brt\.?\s*\d{1,3}\s*[/\-]\s*rw\.?\s*\d{1,3}\b/i.test(raw) ||
+    /\b(?:nama\s+(?:saya|wajib\s+pajak|pemilik)|atas\s+nama\s+[A-Z][a-z]+)\s*[:=]?\s*[A-Za-z]{3,}/i.test(
+      raw,
+    )
+  ) {
+    return 'personal_identity_or_address';
+  }
+
+  return null;
+}
+
+/**
+ * Redacts clear-boundary personal identifiers in a copy of feedback Q&A text
+ * while preserving safe context, punctuation, tax amounts, regulation years, articles, and citations.
+ */
+export function redactSensitiveFeedbackText(text: string): { text: string; redacted: boolean } {
+  const original = String(text || '');
+  if (!original.trim()) return { text: original, redacted: false };
+
+  let out = original;
+
+  // 1. Email address
+  out = out.replace(
+    /\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b/g,
+    '[email disamarkan]',
+  );
+
+  // 2. NOP (18 digits with optional dots/dashes/spaces) — match before 16/15-digit IDs
+  out = out.replace(
+    /(?<!\d)\d{2}[.\-\s]?\d{2}[.\-\s]?\d{3}[.\-\s]?\d{3}[.\-\s]?\d{3}[.\-\s]?\d{4}[.\-\s]?\d(?!\d)/g,
+    '[NOP disamarkan]',
+  );
+
+  // 3. Labeled NPWP (15 or 16 digits with optional separators)
+  out = out.replace(
+    /\b(npwp\b(?:\s*(?:saya|wajib\s+pajak|pribadi))?\s*[:=]?\s*)(?:\d{2}[.\-\s]?\d{3}[.\-\s]?\d{3}[.\-\s]?\d[.\-\s]?\d{3}[.\-\s]?\d{3}|\d{4}[.\-\s]?\d{4}[.\-\s]?\d{4}[.\-\s]?\d{4})(?!\d)/gi,
+    '$1[NPWP disamarkan]',
+  );
+
+  // 4. Standard formatted 15-digit NPWP
+  out = out.replace(
+    /(?<!\d)\d{2}[.\-\s]\d{3}[.\-\s]\d{3}[.\-\s]\d[.\-\s]\d{3}[.\-\s]\d{3}(?!\d)/g,
+    '[NPWP disamarkan]',
+  );
+
+  // 5. NIK (16 digits with optional separators)
+  out = out.replace(
+    /(?<!\d)\d{4}[.\-\s]?\d{4}[.\-\s]?\d{4}[.\-\s]?\d{4}(?!\d)/g,
+    '[NIK disamarkan]',
+  );
+
+  // 6. Labeled phone number (HP/WA/Telp/Telepon/WhatsApp)
+  out = out.replace(
+    /\b((?:no\.?\s*(?:hp|wa|telp|telepon)|whatsapp)\s*[:=]?\s*)(?:\+?\d[\d\s\-()]{6,16}\d)(?!\d)/gi,
+    '$1[telepon disamarkan]',
+  );
+
+  // 7. Unlabeled Indonesia mobile phone (+62/62/0 + 8...)
+  out = out.replace(
+    /(?<!\d)(?:(?:\+62|62)[\s\-]?|0)8\d(?:[\s\-]?\d){7,12}(?!\d)/g,
+    '[telepon disamarkan]',
+  );
+
+  return { text: out, redacted: out !== original };
+}
+
+function hasMeaningfulTextAfterRedaction(text: string): boolean {
+  const withoutMarkers = text.replace(REDACTION_MARKER_RE, ' ');
+  const alnum = withoutMarkers.replace(/[^a-zA-Z0-9]+/g, '');
+  return alnum.length >= 3;
 }
 
 function assertAllowedKeys(
@@ -493,29 +592,83 @@ export class ChatFeedbackService {
       };
     }
 
-    const qRisk = detectSensitiveFeedbackText(questionText);
-    if (qRisk) {
+    // Hard-exclude non-redactable risks detected on original texts before redaction
+    const qHardRisk = detectUnredactableFeedbackRisk(questionText);
+    if (qHardRisk) {
       return {
         safeQuestion: null,
         safeAnswer: null,
         textExcluded: true,
-        exclusionReason: `question:${qRisk}`,
+        exclusionReason: `question:${qHardRisk}`,
+      };
+    }
+    const aHardRisk = detectUnredactableFeedbackRisk(answerText);
+    if (aHardRisk) {
+      return {
+        safeQuestion: null,
+        safeAnswer: null,
+        textExcluded: true,
+        exclusionReason: `answer:${aHardRisk}`,
       };
     }
 
-    const aRisk = detectSensitiveFeedbackText(answerText);
-    if (aRisk) {
+    // Redact clear-boundary identifiers on copies of both texts
+    const qRedacted = redactSensitiveFeedbackText(questionText);
+    const aRedacted = redactSensitiveFeedbackText(answerText);
+
+    if (
+      qRedacted.text.length > FEEDBACK_MAX_QUESTION_CHARS ||
+      aRedacted.text.length > FEEDBACK_MAX_ANSWER_CHARS
+    ) {
       return {
         safeQuestion: null,
         safeAnswer: null,
         textExcluded: true,
-        exclusionReason: `answer:${aRisk}`,
+        exclusionReason: 'too_long',
+      };
+    }
+
+    // Re-check both redacted texts for any residual sensitive risk
+    const qResidualRisk = detectSensitiveFeedbackText(qRedacted.text);
+    if (qResidualRisk) {
+      return {
+        safeQuestion: null,
+        safeAnswer: null,
+        textExcluded: true,
+        exclusionReason: `question:${qResidualRisk}`,
+      };
+    }
+    const aResidualRisk = detectSensitiveFeedbackText(aRedacted.text);
+    if (aResidualRisk) {
+      return {
+        safeQuestion: null,
+        safeAnswer: null,
+        textExcluded: true,
+        exclusionReason: `answer:${aResidualRisk}`,
+      };
+    }
+
+    // Ensure meaningful context remains when redaction occurred
+    if (qRedacted.redacted && !hasMeaningfulTextAfterRedaction(qRedacted.text)) {
+      return {
+        safeQuestion: null,
+        safeAnswer: null,
+        textExcluded: true,
+        exclusionReason: 'question:no_meaningful_context',
+      };
+    }
+    if (aRedacted.redacted && !hasMeaningfulTextAfterRedaction(aRedacted.text)) {
+      return {
+        safeQuestion: null,
+        safeAnswer: null,
+        textExcluded: true,
+        exclusionReason: 'answer:no_meaningful_context',
       };
     }
 
     return {
-      safeQuestion: questionText,
-      safeAnswer: answerText,
+      safeQuestion: qRedacted.text,
+      safeAnswer: aRedacted.text,
       textExcluded: false,
       exclusionReason: null,
     };

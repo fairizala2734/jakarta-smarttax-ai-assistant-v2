@@ -214,7 +214,7 @@ test('AC1: FeedbackPopover saves immediately on 👍/👎 click, opens pop-up wi
           answer_version: '2.0.0',
           answer_version_source: 'client_metadata',
           submit_app_version: '2.0.0',
-          notice_version: '1.2',
+          notice_version: '1.3',
           revision: (body.expected_revision || 1) + 1,
           clicked_at: '2026-12-22T05:00:00.000Z',
           updated_at: '2026-12-22T05:01:00.000Z',
@@ -235,9 +235,14 @@ test('AC1: FeedbackPopover saves immediately on 👍/👎 click, opens pop-up wi
     },
   });
 
+  const docListeners = {};
   globalThis.document = {
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (ev, fn) => {
+      docListeners[ev] = fn;
+    },
+    removeEventListener: (ev, fn) => {
+      if (docListeners[ev] === fn) delete docListeners[ev];
+    },
   };
 
   const { default: FeedbackPopover } = loadFrontendModule('components/FeedbackPopover.tsx', {
@@ -267,32 +272,41 @@ test('AC1: FeedbackPopover saves immediately on 👍/👎 click, opens pop-up wi
   };
 
   let tree = harness.render(props);
-  // Pre-click notice visible immediately (including touch devices) with privacy link
-  const initialText = harness.textOf(tree);
-  assert.ok(initialText.includes('langsung mengirim penilaian'));
-  assert.ok(initialText.includes('Privasi & retensi'));
+  // AC1: Clean action row — no permanent "Klik 👍/👎..." paragraph, no privacy link, no Tarik masukan button
+  const initialHtml = renderToStaticMarkup(tree);
+  assert.ok(!initialHtml.includes('Klik 👍/👎'));
+  assert.ok(!initialHtml.includes('Privasi &amp; retensi'));
+  assert.ok(!initialHtml.includes('Tarik masukan'));
+  assert.ok(!initialHtml.includes('Tersimpan'));
+  // Privacy notice preserved via tooltip & aria-describedby
+  const downBtnInit = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
+  assert.ok(String(downBtnInit.props.title || '').includes('Privasi & Data'));
+  assert.ok(Boolean(downBtnInit.props['aria-describedby']));
 
-  // 1. Click 👎 -> immediately opens pop-up & shows Menyimpan… BEFORE server responds
-  const downBtn = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
-  downBtn.props.onClick();
+  // 1. Click 👎 -> immediately opens pop-up without waiting for server
+  downBtnInit.props.onClick();
   tree = harness.rerender();
 
-  const popupText = harness.textOf(tree);
-  assert.ok(popupText.includes('Apa yang bisa kami perbaiki?'));
-  assert.ok(popupText.includes('Menyimpan'));
-  // MUST NOT contain the word "opsional" anywhere in pop-up
-  assert.ok(!/opsional/i.test(popupText), 'Pop-up must not display the word "opsional"');
+  const popupHtml = renderToStaticMarkup(tree);
+  assert.ok(popupHtml.includes('Apa yang bisa kami perbaiki?'));
+  // AC1: No "opsional", no X, Tutup, Tarik masukan, or Simpan detail; only single Cancel button
+  assert.ok(!/opsional/i.test(popupHtml), 'Pop-up must not display the word "opsional"');
+  assert.ok(!popupHtml.includes('Simpan detail'));
+  assert.ok(!popupHtml.includes('Tarik masukan'));
+  assert.ok(!popupHtml.includes('>Tutup<'));
+  assert.ok(!popupHtml.includes('jst-fb-close'));
+  assert.ok(popupHtml.includes('>Cancel<'));
   // 7 negative categories rendered
   const chips = harness.findAll(tree, (n) => n.type === 'button' && String(n.props.className || '').includes('jst-fb-chip'));
   assert.equal(chips.length, 7);
 
-  // Close pop-up via Tutup BEFORE server responds -> must NOT cancel request!
-  const closeBtn = harness.findAll(tree, (n) => n.type === 'button' && harness.textOf(n) === 'Tutup')[0];
-  closeBtn.props.onClick();
+  // Close pop-up via Escape BEFORE server responds with empty detail -> does NOT cancel POST and sends NO extra PATCH
+  assert.equal(typeof docListeners.keydown, 'function');
+  docListeners.keydown({ key: 'Escape' });
   tree = harness.rerender();
   assert.equal(harness.findAll(tree, (n) => n.props?.role === 'dialog').length, 0);
 
-  // Wait for async fingerprint + onEnsureHistorySynced -> POST /api/feedback
+  // Wait for async fingerprint + onEnsureHistorySynced -> POST /api/feedback (notice_version 1.3)
   for (let i = 0; i < 20 && apiCalls.length === 0; i++) {
     await new Promise((r) => setTimeout(r, 15));
   }
@@ -300,9 +314,9 @@ test('AC1: FeedbackPopover saves immediately on 👍/👎 click, opens pop-up wi
   assert.equal(apiCalls.length, 1);
   assert.equal(apiCalls[0].method, 'POST');
   assert.equal(apiCalls[0].body.vote, 'down');
-  assert.equal(apiCalls[0].body.notice_version, '1.2');
+  assert.equal(apiCalls[0].body.notice_version, '1.3');
 
-  // Resolve server 201 -> Tersimpan even though pop-up was closed
+  // Resolve server 201 -> active state set, NO persistent visible "Tersimpan" text on row
   resolvePost(201, {
     id: 'fb-1',
     room_id: 'room-1',
@@ -316,15 +330,15 @@ test('AC1: FeedbackPopover saves immediately on 👍/👎 click, opens pop-up wi
     answer_version: '2.0.0',
     answer_version_source: 'client_metadata',
     submit_app_version: '2.0.0',
-    notice_version: '1.2',
+    notice_version: '1.3',
     revision: 1,
     clicked_at: '2026-12-22T05:00:00.000Z',
     updated_at: '2026-12-22T05:00:00.000Z',
   });
-  await new Promise((r) => setTimeout(r, 15));
+  await new Promise((r) => setTimeout(r, 20));
   tree = harness.rerender();
-  assert.ok(harness.textOf(tree).includes('Tersimpan'));
   assert.equal(lastChanged.id, 'fb-1');
+  assert.equal(apiCalls.length, 1, 'Empty detail must not trigger extra PATCH');
 
   // Re-clicking active 👎 only reopens pop-up (no duplicate POST)
   const downBtn2 = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
@@ -333,35 +347,446 @@ test('AC1: FeedbackPopover saves immediately on 👍/👎 click, opens pop-up wi
   assert.equal(apiCalls.length, 1);
   assert.equal(harness.findAll(tree, (n) => n.props?.role === 'dialog').length, 1);
 
-  // Select category & save detail -> PATCH /api/feedback/fb-1
+  // Select category & type comment -> no per-keystroke mutation, then Escape auto-saves ONCE via PATCH
   const catBtn = harness.findAll(tree, (n) => n.type === 'button' && harness.textOf(n) === 'Perhitungan salah')[0];
   catBtn.props.onClick();
   tree = harness.rerender();
-  const form = harness.findAll(tree, (n) => n.type === 'form')[0];
-  form.props.onSubmit({ preventDefault: () => {} });
-  await new Promise((r) => setTimeout(r, 15));
+  const ta1 = harness.findAll(tree, (n) => n.type === 'textarea')[0];
+  ta1.props.onChange({ target: { value: 'Tarif seharusnya 0,5%' } });
   tree = harness.rerender();
+  assert.equal(apiCalls.length, 1, 'Typing must not fire per-keystroke PATCH');
+
+  // Escape closes pop-up and auto-saves detail once
+  docListeners.keydown({ key: 'Escape' });
+  await new Promise((r) => setTimeout(r, 20));
+  tree = harness.rerender();
+  assert.equal(apiCalls.length, 2);
   assert.equal(apiCalls[1].method, 'PATCH');
   assert.equal(apiCalls[1].body.category, 'Perhitungan salah');
-  assert.ok(harness.textOf(tree).includes('Detail tersimpan'));
+  assert.equal(apiCalls[1].body.comment, 'Tarif seharusnya 0,5%');
 
-  // Sensitive comment blocked client-side without deleting saved vote
-  const textarea = harness.findAll(tree, (n) => n.type === 'textarea')[0];
-  textarea.props.onChange({ target: { value: 'NIK saya 3171010101900001' } });
+  // Reopen and close without changes -> NO extra PATCH
+  const downBtn3 = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
+  downBtn3.props.onClick();
   tree = harness.rerender();
-  const form2 = harness.findAll(tree, (n) => n.type === 'form')[0];
-  form2.props.onSubmit({ preventDefault: () => {} });
+  docListeners.keydown({ key: 'Escape' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(apiCalls.length, 2, 'Closing without changes must not send PATCH');
+
+  // Reopen, enter sensitive comment -> Escape blocks PATCH & preserves saved vote
+  const downBtn4 = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
+  downBtn4.props.onClick();
+  tree = harness.rerender();
+  const ta2 = harness.findAll(tree, (n) => n.type === 'textarea')[0];
+  ta2.props.onChange({ target: { value: 'NIK saya 3171010101900001' } });
+  tree = harness.rerender();
+  docListeners.keydown({ key: 'Escape' });
   tree = harness.rerender();
   assert.ok(harness.textOf(tree).includes('Penilaian Anda tetap tersimpan'));
-  assert.equal(apiCalls.length, 2); // blocked before hitting server
+  assert.equal(apiCalls.length, 2, 'Sensitive comment must be blocked before hitting server');
 
-  // Withdraw feedback -> DELETE /api/feedback/fb-1
-  const withdrawBtn = harness.findAll(tree, (n) => n.type === 'button' && harness.textOf(n) === 'Tarik masukan')[0];
-  withdrawBtn.props.onClick();
-  await new Promise((r) => setTimeout(r, 15));
+  // Clicking Cancel discards draft & withdraws feedback via DELETE (without triggering detail PATCH on blur)
+  const cancelBtn = harness.findAll(tree, (n) => n.type === 'button' && harness.textOf(n) === 'Cancel')[0];
+  cancelBtn.props.onMouseDown();
+  const dialog = harness.findAll(tree, (n) => n.props?.role === 'dialog')[0];
+  dialog.props.onBlur({ relatedTarget: null }); // blur right before Cancel must NOT save detail
+  cancelBtn.props.onClick();
+  await new Promise((r) => setTimeout(r, 20));
   tree = harness.rerender();
+  assert.equal(apiCalls.length, 3);
   assert.equal(apiCalls[2].method, 'DELETE');
   assert.equal(lastChanged, null);
+});
+
+test('AC2: Slow POST followed by Cancel waits for POST and issues DELETE (no fake cancellation), and account switch prevents stale leak', async () => {
+  const apiCalls = [];
+  let resolvePost = null;
+  const mockApiFetch = async (url, opts = {}) => {
+    const method = (opts.method || 'GET').toUpperCase();
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    apiCalls.push({ url, method, body });
+    if (method === 'POST' && url === '/api/feedback') {
+      return new Promise((resolve) => {
+        resolvePost = (status, data) => resolve({ ok: status < 300, status, json: async () => data });
+      });
+    }
+    if (method === 'DELETE' && url === '/api/feedback/fb-slow') {
+      return { ok: true, status: 200, json: async () => ({ withdrawn: true, id: 'fb-slow' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  let lastHarness = null;
+  const reactProxy = new Proxy(React, {
+    get(target, prop) {
+      if (lastHarness && prop in lastHarness.mockReact) return lastHarness.mockReact[prop];
+      return target[prop];
+    },
+  });
+  globalThis.document = { addEventListener: () => {}, removeEventListener: () => {} };
+
+  const { default: FeedbackPopover } = loadFrontendModule('components/FeedbackPopover.tsx', {
+    react: reactProxy,
+    '@/lib/api': {
+      apiFetch: mockApiFetch,
+      ApiRequestLimitError: class ApiRequestLimitError extends Error {},
+    },
+  });
+
+  const harness = createHarness(FeedbackPopover);
+  lastHarness = harness;
+  const changedEvents = [];
+  const props = {
+    userId: 'u-1',
+    roomId: 'room-slow',
+    messageId: 'msg-slow',
+    answerContent: 'Jawaban lambat PBB-P2.',
+    onFeedbackChange: (next) => changedEvents.push(next),
+  };
+
+  let tree = harness.render(props);
+  const upBtn = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban membantu')[0];
+  upBtn.props.onClick();
+  tree = harness.rerender();
+
+  // Wait until POST is in-flight
+  for (let i = 0; i < 20 && !resolvePost; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].method, 'POST');
+
+  // Click Cancel while POST is still pending!
+  const cancelBtn = harness.findAll(tree, (n) => n.type === 'button' && harness.textOf(n) === 'Cancel')[0];
+  cancelBtn.props.onMouseDown();
+  cancelBtn.props.onClick();
+  tree = harness.rerender();
+
+  // Now POST finishes -> queued Cancel MUST immediately send DELETE /api/feedback/fb-slow and NEVER revive UI!
+  resolvePost(201, {
+    id: 'fb-slow',
+    room_id: 'room-slow',
+    message_id: 'msg-slow',
+    vote: 'up',
+    category: null,
+    comment: null,
+    text_excluded: false,
+    text_exclusion_reason: null,
+    theme: 'PBB-P2',
+    answer_version: '2.0.0',
+    answer_version_source: 'client_metadata',
+    submit_app_version: '2.0.0',
+    notice_version: '1.3',
+    revision: 1,
+    clicked_at: '2026-12-22T07:00:00.000Z',
+    updated_at: '2026-12-22T07:00:00.000Z',
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  tree = harness.rerender();
+
+  assert.equal(apiCalls.length, 2);
+  assert.equal(apiCalls[1].method, 'DELETE');
+  assert.equal(apiCalls[1].url, '/api/feedback/fb-slow');
+  assert.equal(changedEvents[changedEvents.length - 1], null);
+  const upBtnAfter = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban membantu')[0];
+  assert.equal(upBtnAfter.props['aria-pressed'], false, 'Late POST must not revive cancelled vote');
+});
+
+test('AC2: covers category-only (outside click), comment-only (blur out), clearing detail, internal focus, Cancel drag-away, vote switch, rapid clicks, PATCH/DELETE failures, and account/room switch', async () => {
+  const apiCalls = [];
+  let failNextPatch = false;
+  let failNextDelete = false;
+  let pendingPostResolve = null;
+  let deferPost = false;
+  let rev = 1;
+  let currentVote = 'down';
+  let currentCat = null;
+  let currentCom = null;
+
+  const mockApiFetch = async (url, opts = {}) => {
+    const method = (opts.method || 'GET').toUpperCase();
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    apiCalls.push({ url, method, body });
+
+    if (method === 'POST' && url === '/api/feedback') {
+      const makeRec = () => {
+        rev = 1;
+        currentVote = body.vote;
+        currentCat = null;
+        currentCom = null;
+        return {
+          id: 'fb-ac2',
+          room_id: body.room_id,
+          message_id: body.message_id,
+          vote: currentVote,
+          category: null,
+          comment: null,
+          text_excluded: false,
+          text_exclusion_reason: null,
+          theme: 'PBB-P2',
+          answer_version: '2.0.0',
+          answer_version_source: 'client_metadata',
+          submit_app_version: '2.0.0',
+          notice_version: '1.3',
+          revision: rev,
+          clicked_at: '2026-12-22T07:00:00.000Z',
+          updated_at: '2026-12-22T07:00:00.000Z',
+        };
+      };
+      if (deferPost) {
+        return new Promise((resolve) => {
+          pendingPostResolve = () => resolve({ ok: true, status: 201, json: async () => makeRec() });
+        });
+      }
+      return { ok: true, status: 201, json: async () => makeRec() };
+    }
+
+    if (method === 'PATCH' && url.startsWith('/api/feedback/')) {
+      if (failNextPatch) {
+        failNextPatch = false;
+        return { ok: false, status: 500, json: async () => ({ message: 'Server detail error' }) };
+      }
+      rev += 1;
+      if (body.vote && body.vote !== currentVote) {
+        currentVote = body.vote;
+        currentCat = null;
+        currentCom = null;
+      } else {
+        if ('category' in body) currentCat = body.category;
+        if ('comment' in body) currentCom = body.comment;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: 'fb-ac2',
+          room_id: 'room-ac2',
+          message_id: 'msg-ac2',
+          vote: currentVote,
+          category: currentCat,
+          comment: currentCom,
+          text_excluded: false,
+          text_exclusion_reason: null,
+          theme: 'PBB-P2',
+          answer_version: '2.0.0',
+          answer_version_source: 'client_metadata',
+          submit_app_version: '2.0.0',
+          notice_version: '1.3',
+          revision: rev,
+          clicked_at: '2026-12-22T07:00:00.000Z',
+          updated_at: '2026-12-22T07:01:00.000Z',
+        }),
+      };
+    }
+
+    if (method === 'DELETE' && url.startsWith('/api/feedback/')) {
+      if (failNextDelete) {
+        failNextDelete = false;
+        return { ok: false, status: 500, json: async () => ({ message: 'Gagal menghapus di server' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ withdrawn: true, id: 'fb-ac2' }) };
+    }
+
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  let lastHarness = null;
+  const reactProxy = new Proxy(React, {
+    get(target, prop) {
+      if (lastHarness && prop in lastHarness.mockReact) return lastHarness.mockReact[prop];
+      return target[prop];
+    },
+  });
+  const docListeners = {};
+  globalThis.document = {
+    addEventListener: (ev, fn) => {
+      docListeners[ev] = fn;
+    },
+    removeEventListener: (ev, fn) => {
+      if (docListeners[ev] === fn) delete docListeners[ev];
+    },
+  };
+
+  const { default: FeedbackPopover } = loadFrontendModule('components/FeedbackPopover.tsx', {
+    react: reactProxy,
+    '@/lib/api': {
+      apiFetch: mockApiFetch,
+      ApiRequestLimitError: class ApiRequestLimitError extends Error {},
+    },
+  });
+
+  const harness = createHarness(FeedbackPopover);
+  lastHarness = harness;
+  const changed = [];
+  let props = {
+    userId: 'u-ac2',
+    roomId: 'room-ac2',
+    messageId: 'msg-ac2',
+    answerContent: 'Jawaban AC2 PBB-P2.',
+    onFeedbackChange: (next) => changed.push(next),
+  };
+
+  // Helper to attach mock DOM containers for outside-click and internal-focus checks
+  const insideNode = { id: 'inside' };
+  const outsideNode = { id: 'outside' };
+  const attachMockRefs = (tree) => {
+    const wrapEl = harness.findAll(tree, (n) => n.type === 'div' && n.props?.className === 'jst-fb-wrap')[0];
+    if (wrapEl?.ref && typeof wrapEl.ref === 'object') {
+      wrapEl.ref.current = { contains: (node) => node === insideNode };
+    }
+    const popEl = harness.findAll(tree, (n) => n.props?.role === 'dialog')[0];
+    if (popEl?.ref && typeof popEl.ref === 'object') {
+      popEl.ref.current = { contains: (node) => node === insideNode };
+    }
+  };
+
+  let tree = harness.render(props);
+  attachMockRefs(tree);
+
+  // 1. Rapid clicks: 👎 then immediately 👍 -> 1 POST + 1 serialized PATCH (no duplicate POST)
+  const downBtn = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
+  const upBtn = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban membantu')[0];
+  downBtn.props.onClick();
+  upBtn.props.onClick();
+  await new Promise((r) => setTimeout(r, 30));
+  tree = harness.rerender();
+  attachMockRefs(tree);
+  assert.equal(apiCalls.filter((c) => c.method === 'POST').length, 1, 'Rapid clicks must not create duplicate POST');
+  assert.equal(apiCalls.length, 2);
+  assert.equal(apiCalls[1].method, 'PATCH');
+  assert.equal(apiCalls[1].body.vote, 'up');
+
+  // 2. Comment-only save via blur out (focus leaving pop-up), while internal focus move does NOT close or save
+  const ta1 = harness.findAll(tree, (n) => n.type === 'textarea')[0];
+  ta1.props.onChange({ target: { value: 'Penjelasan sangat jelas' } });
+  tree = harness.rerender();
+  attachMockRefs(tree);
+  const dialog1 = harness.findAll(tree, (n) => n.props?.role === 'dialog')[0];
+  dialog1.props.onBlur({ relatedTarget: insideNode }); // internal focus -> must NOT save or close!
+  tree = harness.rerender();
+  assert.equal(apiCalls.length, 2, 'Moving focus inside pop-up must not send PATCH');
+  assert.equal(harness.findAll(tree, (n) => n.props?.role === 'dialog').length, 1);
+
+  dialog1.props.onBlur({ relatedTarget: outsideNode }); // focus leaves pop-up -> saves comment-only once!
+  await new Promise((r) => setTimeout(r, 20));
+  tree = harness.rerender();
+  assert.equal(apiCalls.length, 3);
+  assert.equal(apiCalls[2].method, 'PATCH');
+  assert.equal(apiCalls[2].body.category, null);
+  assert.equal(apiCalls[2].body.comment, 'Penjelasan sangat jelas');
+  assert.equal(harness.findAll(tree, (n) => n.props?.role === 'dialog').length, 0);
+
+  // 3. Vote switch 👍 -> 👎 resets old comment & opens pop-up; select category-only & close via outside click (mousedown)
+  const downBtn2 = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
+  downBtn2.props.onClick();
+  await new Promise((r) => setTimeout(r, 20));
+  tree = harness.rerender();
+  attachMockRefs(tree);
+  assert.equal(apiCalls.length, 4);
+  assert.equal(apiCalls[3].body.vote, 'down');
+  // Old comment cleared on vote switch
+  assert.equal(harness.findAll(tree, (n) => n.type === 'textarea')[0].props.value, '');
+
+  const catChip = harness.findAll(tree, (n) => n.type === 'button' && harness.textOf(n) === 'Dasar hukum salah')[0];
+  catChip.props.onClick();
+  tree = harness.rerender();
+  attachMockRefs(tree);
+
+  // Test Cancel pointer press-and-drag-away (onMouseDown -> onMouseLeave / mouseup without onClick) MUST NOT lock pop-up!
+  const cancelDrag = harness.findAll(tree, (n) => n.type === 'button' && harness.textOf(n) === 'Cancel')[0];
+  cancelDrag.props.onMouseDown();
+  cancelDrag.props.onMouseLeave();
+  docListeners.mouseup?.();
+  // Inside mousedown must NOT close pop-up
+  docListeners.mousedown({ target: insideNode });
+  tree = harness.rerender();
+  assert.equal(harness.findAll(tree, (n) => n.props?.role === 'dialog').length, 1);
+
+  // Outside mousedown closes pop-up & saves category-only!
+  docListeners.mousedown({ target: outsideNode });
+  await new Promise((r) => setTimeout(r, 20));
+  tree = harness.rerender();
+  assert.equal(apiCalls.length, 5);
+  assert.equal(apiCalls[4].method, 'PATCH');
+  assert.equal(apiCalls[4].body.category, 'Dasar hukum salah');
+  assert.equal(apiCalls[4].body.comment, null);
+
+  // 4. Clearing saved category (hapus isi) -> PATCH sends category: null
+  harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0].props.onClick();
+  tree = harness.rerender();
+  attachMockRefs(tree);
+  harness.findAll(tree, (n) => n.type === 'button' && harness.textOf(n) === 'Dasar hukum salah')[0].props.onClick();
+  tree = harness.rerender();
+  docListeners.keydown({ key: 'Escape' });
+  await new Promise((r) => setTimeout(r, 20));
+  tree = harness.rerender();
+  assert.equal(apiCalls.length, 6);
+  assert.equal(apiCalls[5].method, 'PATCH');
+  assert.equal(apiCalls[5].body.category, null);
+  assert.equal(apiCalls[5].body.comment, null);
+
+  // 5. PATCH failure preserves initial reaction and displays error briefly
+  failNextPatch = true;
+  harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0].props.onClick();
+  tree = harness.rerender();
+  harness.findAll(tree, (n) => n.type === 'textarea')[0].props.onChange({ target: { value: 'Detail gagal' } });
+  tree = harness.rerender();
+  docListeners.keydown({ key: 'Escape' });
+  await new Promise((r) => setTimeout(r, 20));
+  tree = harness.rerender();
+  assert.ok(harness.textOf(tree).includes('Server detail error'));
+  const downAfterPatchErr = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
+  assert.equal(downAfterPatchErr.props['aria-pressed'], true, 'PATCH failure must preserve saved vote');
+
+  // 6. DELETE failure on Cancel restores actual server state (no fake cancellation)
+  failNextDelete = true;
+  downAfterPatchErr.props.onClick();
+  await new Promise((r) => setTimeout(r, 20));
+  tree = harness.rerender();
+  const cancelFail = harness.findAll(tree, (n) => n.type === 'button' && harness.textOf(n) === 'Cancel')[0];
+  cancelFail.props.onMouseDown();
+  cancelFail.props.onClick();
+  await new Promise((r) => setTimeout(r, 25));
+  tree = harness.rerender();
+  assert.ok(harness.textOf(tree).includes('Gagal menghapus di server'));
+  const downAfterDelErr = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban perlu diperbaiki')[0];
+  assert.equal(downAfterDelErr.props['aria-pressed'], true, 'DELETE failure must restore server vote state');
+
+  // 7. Account/room switch during slow POST prevents stale response from leaking into new account/room
+  deferPost = true;
+  const changedCountBeforeSwitch = changed.length;
+  props = {
+    userId: 'u-old',
+    roomId: 'room-old',
+    messageId: 'msg-old',
+    answerContent: 'Jawaban akun lama.',
+    initialFeedback: null,
+    onFeedbackChange: (next) => changed.push(next),
+  };
+  tree = harness.render(props);
+  harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban membantu')[0].props.onClick();
+  for (let i = 0; i < 20 && !pendingPostResolve; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(pendingPostResolve, 'Slow POST for old account should be in-flight');
+
+  // Switch to another account & room before old POST resolves
+  props = {
+    userId: 'u-new',
+    roomId: 'room-new',
+    messageId: 'msg-new',
+    answerContent: 'Jawaban akun baru.',
+    initialFeedback: null,
+    onFeedbackChange: (next) => changed.push(next),
+  };
+  tree = harness.render(props);
+  pendingPostResolve();
+  await new Promise((r) => setTimeout(r, 25));
+  tree = harness.rerender();
+
+  assert.equal(changed.length, changedCountBeforeSwitch, 'Stale POST from old account must not fire onFeedbackChange on new account');
+  const upNewAcc = harness.findAll(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Jawaban membantu')[0];
+  assert.equal(upNewAcc.props['aria-pressed'], false, 'Stale POST from old account must not mark new account active');
 });
 
 test('AC4: FeedbackInbox displays 3 stat cards (4 reactions: 75% 👍 / 25% 👎, 1 uncategorized), filters, read-only plain-text detail, and zero admin mutation buttons', async () => {

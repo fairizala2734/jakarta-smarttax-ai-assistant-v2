@@ -699,7 +699,7 @@ test('AC04 / AC06: FeedbackPopover renders honest local-only notice and page.tsx
             answer_version: '2.0.0',
             answer_version_source: 'client_metadata',
             submit_app_version: '2.0.0',
-            notice_version: '1.2',
+            notice_version: '1.3',
             revision: 1,
             clicked_at: '2026-12-22T05:00:00.000Z',
             updated_at: '2026-12-22T05:00:00.000Z',
@@ -727,9 +727,12 @@ test('AC04 / AC06: FeedbackPopover renders honest local-only notice and page.tsx
 
     fbTree = harness.render(FeedbackPopover, fbProps);
     const fbHtml = renderToStaticMarkup(fbTree);
-    assert.ok(fbHtml.includes('Menyimpan'));
     assert.ok(fbHtml.includes('Apa yang membantu?'));
+    assert.ok(fbHtml.includes('Cancel'));
     assert.ok(!/opsional/i.test(fbHtml));
+    assert.ok(!fbHtml.includes('Klik 👍/👎'));
+    assert.ok(!fbHtml.includes('Simpan detail'));
+    assert.ok(!fbHtml.includes('Tarik masukan'));
   } finally {
     global.window = prevWin;
   }
